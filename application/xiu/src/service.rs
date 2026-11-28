@@ -21,6 +21,7 @@ use {
     streamhub::{notify::http::HttpNotifier, notify::Notifier, StreamsHub},
     tokio,
     tokio::sync::mpsc,
+    xiu_core::hub::{Hub, WebhookConfig},
     xrtsp::rtsp::RtspServer,
     xwebrtc::webrtc::WebRTCServer,
 };
@@ -79,11 +80,23 @@ impl Service {
             None
         };
 
+        let hub = match &self.cfg.httpnotify {
+            Some(n) if n.enabled => Hub::with_webhooks(WebhookConfig {
+                on_publish: n.on_publish.clone(),
+                on_unpublish: n.on_unpublish.clone(),
+                on_play: n.on_play.clone(),
+                on_stop: n.on_stop.clone(),
+                on_hls: n.on_hls.clone(),
+                timeout_ms: 3_000,
+            }),
+            _ => Hub::new(),
+        };
+
         let mut stream_hub = StreamsHub::new(notifier, event_producer, event_consumer);
 
-        self.start_httpflv(&mut stream_hub).await?;
+        self.start_httpflv(Arc::clone(&hub)).await?;
         self.start_hls(&mut stream_hub).await?;
-        self.start_rtmp(&mut stream_hub).await?;
+        self.start_rtmp(Arc::clone(&hub), &mut stream_hub).await?;
         self.start_rtsp(&mut stream_hub).await?;
         self.start_webrtc(&mut stream_hub).await?;
         self.start_http_api_server(&mut stream_hub).await?;
@@ -97,13 +110,12 @@ impl Service {
     }
 
     async fn start_http_api_server(&mut self, stream_hub: &mut StreamsHub) -> Result<()> {
-        let producer = stream_hub.get_hub_event_sender();
-
-        let http_api_port = if let Some(httpapi) = &self.cfg.httpapi {
-            httpapi.port
-        } else {
-            8000
+        let http_api_port = match &self.cfg.httpapi {
+            Some(httpapi) if !httpapi.enabled || httpapi.port == 0 => return Ok(()),
+            Some(httpapi) => httpapi.port,
+            None => 8000,
         };
+        let producer = stream_hub.get_hub_event_sender();
 
         tokio::spawn(async move {
             api::run(producer, http_api_port).await;
@@ -111,7 +123,7 @@ impl Service {
         Ok(())
     }
 
-    async fn start_rtmp(&mut self, stream_hub: &mut StreamsHub) -> Result<()> {
+    async fn start_rtmp(&mut self, hub: Arc<Hub>, stream_hub: &mut StreamsHub) -> Result<()> {
         let rtmp_cfg = &self.cfg.rtmp;
 
         if let Some(rtmp_cfg_value) = rtmp_cfg {
@@ -185,7 +197,7 @@ impl Service {
 
             let auth = Self::gen_auth(&rtmp_cfg_value.auth, &self.cfg.authsecret);
             let mut rtmp_server =
-                RtmpServer::new(address, producer, gop_num, gop_max_frame_num, auth);
+                RtmpServer::new(address, hub, producer, gop_num, gop_max_frame_num, auth);
             tokio::spawn(async move {
                 if let Err(err) = rtmp_server.run().await {
                     log::error!("rtmp server error: {}", err);
@@ -302,7 +314,7 @@ impl Service {
         Ok(())
     }
 
-    async fn start_httpflv(&mut self, stream_hub: &mut StreamsHub) -> Result<()> {
+    async fn start_httpflv(&mut self, hub: Arc<Hub>) -> Result<()> {
         let httpflv_cfg = &self.cfg.httpflv;
 
         if let Some(httpflv_cfg_value) = httpflv_cfg {
@@ -310,11 +322,10 @@ impl Service {
                 return Ok(());
             }
             let port = httpflv_cfg_value.port;
-            let event_producer = stream_hub.get_hub_event_sender();
 
             let auth = Self::gen_auth(&httpflv_cfg_value.auth, &self.cfg.authsecret);
             tokio::spawn(async move {
-                if let Err(err) = httpflv_server::run(event_producer, port, auth).await {
+                if let Err(err) = httpflv_server::run(hub, port, auth).await {
                     log::error!("httpflv server error: {}", err);
                 }
             });

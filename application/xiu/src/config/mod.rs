@@ -174,8 +174,19 @@ pub struct LogFile {
     pub rotate: String,
     pub path: String,
 }
+fn default_httpapi_enabled() -> bool {
+    true
+}
+
+fn default_httpapi_port() -> usize {
+    8000
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct HttpApiConfig {
+    #[serde(default = "default_httpapi_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_httpapi_port")]
     pub port: usize,
 }
 

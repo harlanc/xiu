@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use commonlib::auth::SecretCarrier;
 
 use crate::chunk::{errors::UnpackErrorValue, packetizer::ChunkPacketizer};
@@ -8,6 +9,7 @@ use {
         define,
         define::SessionType,
         errors::{SessionError, SessionErrorValue},
+        publish::RtmpPublisher,
     },
     crate::{
         chunk::{
@@ -23,25 +25,56 @@ use {
         user_control_messages::writer::EventMessagesWriter,
         utils::RtmpUrlParser,
     },
-    bytes::BytesMut,
+    bytes::{Bytes, BytesMut},
     bytesio::{
         bytes_writer::AsyncBytesWriter,
-        bytesio::{TNetIO, TcpIO},
+        bytesio::{NetType, TNetIO},
+        bytesio_errors::{BytesIOError, BytesIOErrorValue},
     },
     commonlib::auth::Auth,
     indexmap::IndexMap,
-    std::{sync::Arc, time::Duration},
+    std::{net::SocketAddr, sync::Arc, time::Duration},
     streamhub::define::StreamHubEventSender,
-    tokio::{net::TcpStream, sync::Mutex},
+    tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{
+            tcp::{OwnedReadHalf, OwnedWriteHalf},
+            TcpStream,
+        },
+        sync::Mutex,
+    },
     xflv::amf0::Amf0ValueType,
+    xiu_core::{hub::Hub, ring::DEFAULT_RING_CAPACITY},
 };
+
+struct WriteOnlyNetIO(OwnedWriteHalf);
+
+#[async_trait]
+impl TNetIO for WriteOnlyNetIO {
+    fn get_net_type(&self) -> NetType {
+        NetType::TCP
+    }
+
+    async fn write(&mut self, bytes: Bytes) -> Result<(), BytesIOError> {
+        self.0.write_all(&bytes).await?;
+        self.0.flush().await?;
+        Ok(())
+    }
+
+    async fn read(&mut self) -> Result<BytesMut, BytesIOError> {
+        Err(BytesIOError {
+            value: BytesIOErrorValue::NoneReturn,
+        })
+    }
+
+    async fn read_timeout(&mut self, _duration: Duration) -> Result<BytesMut, BytesIOError> {
+        self.read().await
+    }
+}
 
 enum ServerSessionState {
     Handshake,
     ReadChunk,
-    // OnConnect,
-    // OnCreateStream,
-    //Publish,
     DeleteStream,
     Play,
 }
@@ -50,6 +83,7 @@ pub struct ServerSession {
     pub app_name: String,
     pub stream_name: String,
     pub query: Option<String>,
+    reader: OwnedReadHalf,
     io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
     handshaker: HandshakeServer,
     unpacketizer: ChunkUnpacketizer,
@@ -58,10 +92,10 @@ pub struct ServerSession {
     has_remaing_data: bool,
     connect_properties: ConnectProperties,
     pub common: Common,
-    /*configure how many gops will be cached.*/
+    hub: Arc<Hub>,
+    publisher: Option<RtmpPublisher>,
+    remote_addr: Option<SocketAddr>,
     gop_num: usize,
-    /*configure the maximum number of frames cached per gop (bounds memory for
-    audio-only streams that never produce a video key frame).*/
     gop_max_frame_num: Option<usize>,
     auth: Option<Auth>,
 }
@@ -69,25 +103,29 @@ pub struct ServerSession {
 impl ServerSession {
     pub fn new(
         stream: TcpStream,
+        hub: Arc<Hub>,
         event_producer: StreamHubEventSender,
         gop_num: usize,
         gop_max_frame_num: Option<usize>,
         auth: Option<Auth>,
     ) -> Self {
         let remote_addr = if let Ok(addr) = stream.peer_addr() {
-            log::info!("server session: {}", addr.to_string());
+            log::info!("server session: {}", addr);
             Some(addr)
         } else {
             None
         };
+        let _ = stream.set_nodelay(true);
+        let (reader, writer) = stream.into_split();
 
-        let tcp_io: Box<dyn TNetIO + Send + Sync> = Box::new(TcpIO::new(stream));
+        let tcp_io: Box<dyn TNetIO + Send + Sync> = Box::new(WriteOnlyNetIO(writer));
         let net_io = Arc::new(Mutex::new(tcp_io));
 
         Self {
             app_name: String::from(""),
             stream_name: String::from(""),
             query: None,
+            reader,
             io: Arc::clone(&net_io),
             handshaker: HandshakeServer::new(Arc::clone(&net_io)),
             unpacketizer: ChunkUnpacketizer::new(),
@@ -98,13 +136,45 @@ impl ServerSession {
                 SessionType::Server,
                 remote_addr,
             ),
-
-            bytesio_data: BytesMut::new(),
+            hub,
+            publisher: None,
+            remote_addr,
+            bytesio_data: BytesMut::with_capacity(8192),
             has_remaing_data: false,
             connect_properties: ConnectProperties::default(),
             gop_num,
             gop_max_frame_num,
             auth,
+        }
+    }
+
+    async fn read_into_buf(&mut self, timeout_dur: Duration) -> Result<(), SessionError> {
+        self.bytesio_data.clear();
+        match tokio::time::timeout(timeout_dur, self.reader.read_buf(&mut self.bytesio_data)).await
+        {
+            Ok(Ok(0)) => {
+                self.publisher = None;
+                Err(SessionError {
+                    value: SessionErrorValue::Finish,
+                })
+            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(io_err)) => {
+                self.publisher = None;
+                Err(SessionError {
+                    value: SessionErrorValue::BytesIOError(BytesIOError {
+                        value: BytesIOErrorValue::IOError(io_err),
+                    }),
+                })
+            }
+            Err(elapsed) => {
+                self.publisher = None;
+                Err(SessionError {
+                    value: SessionErrorValue::BytesIOError(BytesIOError {
+                        value: BytesIOErrorValue::TimeoutError(elapsed),
+                    }),
+                })
+            }
         }
     }
 
@@ -121,19 +191,18 @@ impl ServerSession {
                     self.play().await?;
                 }
                 ServerSessionState::DeleteStream => {
+                    self.publisher = None;
                     return Ok(());
                 }
             }
         }
-
-        //Ok(())
     }
 
     async fn handshake(&mut self) -> Result<(), SessionError> {
         let mut bytes_len = 0;
 
         while bytes_len < handshake::define::RTMP_HANDSHAKE_SIZE {
-            self.bytesio_data = self.io.lock().await.read().await?;
+            self.read_into_buf(Duration::from_secs(10)).await?;
             bytes_len += self.bytesio_data.len();
             self.handshaker.extend_data(&self.bytesio_data[..]);
         }
@@ -157,27 +226,7 @@ impl ServerSession {
 
     async fn read_parse_chunks(&mut self) -> Result<(), SessionError> {
         if !self.has_remaing_data {
-            match self
-                .io
-                .lock()
-                .await
-                .read_timeout(Duration::from_secs(2))
-                .await
-            {
-                Ok(data) => {
-                    self.bytesio_data = data;
-                }
-                Err(err) => {
-                    self.common
-                        .unpublish_to_stream_hub(self.app_name.clone(), self.stream_name.clone())
-                        .await?;
-
-                    return Err(SessionError {
-                        value: SessionErrorValue::BytesIOError(err),
-                    });
-                }
-            }
-
+            self.read_into_buf(Duration::from_secs(30)).await?;
             self.unpacketizer.extend_data(&self.bytesio_data[..]);
         }
 
@@ -200,9 +249,7 @@ impl ServerSession {
                 }
                 Err(err) => {
                     if let UnpackErrorValue::CannotParse = err.value {
-                        self.common
-                            .unpublish_to_stream_hub(self.app_name.clone(), self.stream_name.clone())
-                            .await?;
+                        self.publisher = None;
                         return Err(err)?;
                     }
                     break;
@@ -260,13 +307,19 @@ impl ServerSession {
                 self.on_set_chunk_size(*chunk_size as usize)?;
             }
             RtmpMessageData::AudioData { data } => {
-                self.common.on_audio_data(data, timestamp).await?;
+                if let Some(pub_ctx) = &mut self.publisher {
+                    pub_ctx.on_audio_data(std::mem::take(data).freeze(), *timestamp);
+                }
             }
             RtmpMessageData::VideoData { data } => {
-                self.common.on_video_data(data, timestamp).await?;
+                if let Some(pub_ctx) = &mut self.publisher {
+                    pub_ctx.on_video_data(std::mem::take(data).freeze(), *timestamp);
+                }
             }
             RtmpMessageData::AmfData { raw_data } => {
-                self.common.on_meta_data(raw_data, timestamp).await?;
+                if let Some(pub_ctx) = &mut self.publisher {
+                    pub_ctx.on_meta_data(std::mem::take(raw_data).freeze(), *timestamp);
+                }
             }
 
             _ => {}
@@ -493,9 +546,7 @@ impl ServerSession {
         transaction_id: &f64,
         stream_id: &f64,
     ) -> Result<(), SessionError> {
-        self.common
-            .unpublish_to_stream_hub(self.app_name.clone(), self.stream_name.clone())
-            .await?;
+        self.publisher = None;
 
         let mut netstream = NetStreamWriter::new(Arc::clone(&self.io));
         netstream
@@ -507,7 +558,6 @@ impl ServerSession {
             )
             .await?;
 
-        //self.unsubscribe_from_channels().await?;
         log::info!(
             "[ S->C ] [delete stream success]  app_name: {}, stream_name: {}",
             self.app_name,
@@ -755,6 +805,20 @@ impl ServerSession {
             query
         );
 
+        let ring_cap = self
+            .gop_max_frame_num
+            .unwrap_or(DEFAULT_RING_CAPACITY)
+            .max(DEFAULT_RING_CAPACITY);
+        let publisher = RtmpPublisher::start(
+            &self.hub,
+            &self.app_name,
+            &self.stream_name,
+            ring_cap,
+            self.remote_addr,
+        )
+        .await?;
+        self.publisher = Some(publisher);
+
         let mut event_messages = EventMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
         event_messages.write_stream_begin(*stream_id).await?;
 
@@ -768,14 +832,7 @@ impl ServerSession {
             self.stream_name
         );
 
-        self.common
-            .publish_to_stream_hub(
-                self.app_name.clone(),
-                self.stream_name.clone(),
-                self.gop_num,
-                self.gop_max_frame_num,
-            )
-            .await?;
+        let _ = self.gop_num;
 
         Ok(())
     }

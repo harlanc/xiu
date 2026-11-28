@@ -81,6 +81,8 @@ pub enum SessionErrorValue {
 
     #[fail(display = "session is finished.")]
     Finish,
+    #[fail(display = "publish rejected: {}", _0)]
+    PublishRejected(String),
     #[fail(display = "Auth err: {}", _0)]
     AuthError(#[cause] AuthError),
 }

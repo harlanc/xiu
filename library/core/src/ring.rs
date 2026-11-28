@@ -1,0 +1,209 @@
+use arc_swap::ArcSwap;
+use parking_lot::RwLock;
+use smallvec::SmallVec;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+use crate::media::{AudioCodecConfig, SharedFrame, VideoCodecConfig};
+
+pub const DEFAULT_RING_CAPACITY: usize = 2048;
+
+#[derive(Clone, Default, Debug)]
+pub struct TrackCatalog {
+    pub version: u64,
+    pub video: Option<Arc<VideoCodecConfig>>,
+    pub audio: Option<Arc<AudioCodecConfig>>,
+    pub metadata: Option<SharedFrame>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LagPolicy {
+    RealTime { max_lag_frames: u64 },
+    LiveSmooth { initial_gops: usize },
+}
+
+type RingSlot = RwLock<Option<(u64, SharedFrame)>>;
+
+pub struct GopRingBuffer {
+    capacity: usize,
+    mask: usize,
+    slots: Box<[RingSlot]>,
+    write_seq: AtomicU64,
+    recent_gop_seqs: RwLock<SmallVec<[u64; 8]>>,
+    pub tracks: ArcSwap<TrackCatalog>,
+    notify: Notify,
+    closed: AtomicBool,
+    readers: AtomicUsize,
+    pub in_bytes: AtomicU64,
+    pub in_frames: AtomicU64,
+}
+
+impl GopRingBuffer {
+    pub fn new(capacity_pow2: usize) -> Arc<Self> {
+        let cap = capacity_pow2.max(8).next_power_of_two();
+        let slots = (0..cap).map(|_| RwLock::new(None)).collect::<Vec<_>>().into_boxed_slice();
+        Arc::new(Self {
+            capacity: cap,
+            mask: cap - 1,
+            slots,
+            write_seq: AtomicU64::new(0),
+            recent_gop_seqs: RwLock::new(SmallVec::new()),
+            tracks: ArcSwap::from_pointee(TrackCatalog::default()),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            readers: AtomicUsize::new(0),
+            in_bytes: AtomicU64::new(0),
+            in_frames: AtomicU64::new(0),
+        })
+    }
+
+    pub fn set_video_config(&self, cfg: VideoCodecConfig) {
+        let cfg = Arc::new(cfg);
+        self.tracks.rcu(|c| TrackCatalog {
+            version: c.version + 1,
+            video: Some(Arc::clone(&cfg)),
+            audio: c.audio.clone(),
+            metadata: c.metadata.clone(),
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub fn set_audio_config(&self, cfg: AudioCodecConfig) {
+        let cfg = Arc::new(cfg);
+        self.tracks.rcu(|c| TrackCatalog {
+            version: c.version + 1,
+            video: c.video.clone(),
+            audio: Some(Arc::clone(&cfg)),
+            metadata: c.metadata.clone(),
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub fn set_metadata(&self, metadata: SharedFrame) {
+        self.tracks.rcu(|c| TrackCatalog {
+            version: c.version + 1,
+            video: c.video.clone(),
+            audio: c.audio.clone(),
+            metadata: Some(Arc::clone(&metadata)),
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub fn push(&self, frame: SharedFrame) {
+        let seq = self.write_seq.load(Ordering::Relaxed);
+        self.in_bytes.fetch_add(frame.byte_len() as u64, Ordering::Relaxed);
+        self.in_frames.fetch_add(1, Ordering::Relaxed);
+        if frame.is_video_keyframe() {
+            let mut gops = self.recent_gop_seqs.write();
+            if gops.len() >= 4 {
+                gops.remove(0);
+            }
+            gops.push(seq);
+        }
+        *self.slots[(seq as usize) & self.mask].write() = Some((seq, frame));
+        self.write_seq.store(seq + 1, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
+
+    #[inline]
+    pub fn reader_count(&self) -> usize { self.readers.load(Ordering::Acquire) }
+
+    pub fn subscribe(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        let head = self.write_seq.load(Ordering::Acquire);
+        let min_valid = head.saturating_sub(self.capacity as u64);
+        let gops = self.recent_gop_seqs.read();
+        let start_seq = match policy {
+            LagPolicy::LiveSmooth { initial_gops } if initial_gops > 0 && !gops.is_empty() => {
+                gops[gops.len().saturating_sub(initial_gops)].max(min_valid)
+            }
+            _ => gops.last().copied().map(|s| s.max(min_valid)).unwrap_or(head),
+        };
+        drop(gops);
+        RingReader { ring: Arc::clone(self), cursor: start_seq, seen_version: 0, policy }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum ReadBatch {
+    TracksUpdated(Arc<TrackCatalog>),
+    Frames { items: SmallVec<[SharedFrame; 32]>, skipped: u64 },
+    Closed,
+}
+
+pub struct RingReader {
+    ring: Arc<GopRingBuffer>,
+    cursor: u64,
+    seen_version: u64,
+    policy: LagPolicy,
+}
+
+impl Drop for RingReader {
+    fn drop(&mut self) {
+        self.ring.readers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl RingReader {
+    pub async fn next_batch(&mut self, max_batch: usize) -> ReadBatch {
+        let batch_cap = max_batch.max(1) as u64;
+        let cap_u64 = self.ring.capacity as u64;
+        let margin = (cap_u64 / 8).clamp(1, 32);
+        let keep_window = cap_u64.saturating_sub(margin / 2).max(1);
+
+        loop {
+            let notified = self.ring.notify.notified();
+            let snap = self.ring.tracks.load_full();
+            if snap.version != self.seen_version && snap.version > 0 {
+                self.seen_version = snap.version;
+                return ReadBatch::TracksUpdated(snap);
+            }
+
+            let head = self.ring.write_seq.load(Ordering::Acquire);
+            if self.cursor < head {
+                let mut skipped = 0;
+                let max_lag = match self.policy {
+                    LagPolicy::RealTime { max_lag_frames } => max_lag_frames.min(cap_u64 - 1),
+                    LagPolicy::LiveSmooth { .. } => cap_u64.saturating_sub(margin),
+                };
+                if head - self.cursor > max_lag {
+                    let min_valid = head.saturating_sub(keep_window);
+                    let jump = self.ring.recent_gop_seqs.read().last().copied()
+                        .filter(|&s| s >= min_valid && s > self.cursor)
+                        .unwrap_or(min_valid);
+                    skipped = jump.saturating_sub(self.cursor);
+                    self.cursor = jump;
+                }
+
+                let mut items = SmallVec::new();
+                let limit = head.min(self.cursor + batch_cap);
+                while self.cursor < limit {
+                    let slot = self.ring.slots[(self.cursor as usize) & self.ring.mask].read();
+                    match *slot {
+                        Some((seq, ref f)) if seq == self.cursor => items.push(Arc::clone(f)),
+                        _ => skipped += 1,
+                    }
+                    self.cursor += 1;
+                }
+                if !items.is_empty() {
+                    return ReadBatch::Frames { items, skipped };
+                }
+            }
+
+            if self.ring.closed.load(Ordering::Acquire) {
+                return ReadBatch::Closed;
+            }
+            notified.await;
+        }
+    }
+}
