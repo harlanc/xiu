@@ -17,6 +17,7 @@ failure = "0.1.8"
 serde = { version = "1.0", features = ["derive", "rc"] }
 log = "0.4"
 indexmap = "2.13.0"
+serde_json = "1"
 
 bytesio = { path = "../../bytesio/" }
-h264-decoder = { path = "../../codec/h264/" }
+xiu-codec = { path = "../../codec/" }

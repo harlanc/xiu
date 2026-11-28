@@ -1,0 +1,10 @@
+[package]
+name = "xiu-codec"
+description = "Stateless codec bitstream parsers, sequence header builders, and audio framing for xiu"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+
+[dependencies]
+bytes = "1.11.1"
+smallvec = "1.15.1"

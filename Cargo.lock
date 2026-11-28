@@ -1820,17 +1820,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "h264-decoder"
-version = "0.2.0"
-dependencies = [
- "byteorder",
- "bytes",
- "bytesio",
- "failure",
- "log",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1891,6 +1880,7 @@ dependencies = [
  "log",
  "tokio",
  "tokio-util",
+ "xiu-codec",
  "xiu-core",
  "xmpegts",
 ]
@@ -1996,6 +1986,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "xflv",
+ "xiu-codec",
  "xiu-core",
 ]
 
@@ -3294,7 +3285,6 @@ dependencies = [
  "chrono",
  "commonlib",
  "failure",
- "h264-decoder",
  "hex",
  "hmac",
  "indexmap",
@@ -3306,6 +3296,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "xflv",
+ "xiu-codec",
  "xiu-core",
 ]
 
@@ -5185,10 +5176,11 @@ dependencies = [
  "bytes",
  "bytesio",
  "failure",
- "h264-decoder",
  "indexmap",
  "log",
  "serde",
+ "serde_json",
+ "xiu-codec",
 ]
 
 [[package]]
@@ -5219,6 +5211,14 @@ dependencies = [
  "xiu-core",
  "xrtsp",
  "xwebrtc",
+]
+
+[[package]]
+name = "xiu-codec"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "smallvec",
 ]
 
 [[package]]
@@ -5275,6 +5275,7 @@ dependencies = [
  "smallvec",
  "streamhub",
  "tokio",
+ "xiu-codec",
  "xiu-core",
 ]
 

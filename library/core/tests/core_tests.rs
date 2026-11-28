@@ -86,6 +86,8 @@ fn timeline_normalizer_handles_wrap_and_discontinuity() {
     assert_eq!(norm.normalize(0, 1_000), 40_000);
     // Slight A/V interleave (-17ms) preserves exact lip-sync without triggering discontinuity reset
     assert_eq!(norm.normalize(u32::MAX - 16, 1_000), 23_000);
+    // Monotonic variant clamps minor interleave backward drift to high-water mark
+    assert_eq!(norm.normalize_monotonic(u32::MAX - 20, 1_000), 40_000);
     // Large forward jump (+60s) smooths to last_out + 1ms
     let smoothed = norm.normalize(60_000, 1_000);
     assert_eq!(smoothed, 41_000);
@@ -95,6 +97,18 @@ fn timeline_normalizer_handles_wrap_and_discontinuity() {
 #[tokio::test]
 async fn gop_ring_instant_gop_and_slow_consumer_keyframe_jump() {
     let ring = GopRingBuffer::new(16);
+    ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
+        pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),
+        width: 64,
+        height: 64,
+    });
+    ring.set_audio_config(AudioCodecConfig::Aac {
+        asc: Bytes::from_static(&[0x11, 0x90]),
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    // Setting identical configs must be idempotent (no spurious version bump)
     ring.set_video_config(VideoCodecConfig::H264 {
         sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
         pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),

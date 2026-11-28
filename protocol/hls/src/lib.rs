@@ -1,4 +1,3 @@
-pub mod aac;
 pub mod config;
 pub mod errors;
 pub mod m3u8;

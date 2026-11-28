@@ -7,7 +7,6 @@ use {
 };
 
 use super::errors::MpegErrorValue;
-use h264_decoder::sps::SpsParser;
 
 const H264_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
@@ -173,16 +172,15 @@ impl Mpeg4AvcProcessor {
                 data: bytes_reader.read_bytes(sps_data_size as usize)?,
             };
 
-            let mut sps_reader = BytesReader::new(sps_data.clone().data);
-            /*parse SPS data to get video resolution(widthxheight) */
-            let nal_type = sps_reader.read_u8()?;
-            if (nal_type & 0x1f) != h264_nal_type::H264_NAL_SPS {
+            if sps_data.data.is_empty()
+                || (sps_data.data[0] & 0x1f) != h264_nal_type::H264_NAL_SPS
+            {
                 return Err(Mpeg4AvcHevcError {
                     value: MpegErrorValue::SPSNalunitTypeNotCorrect,
                 });
             }
-            let mut sps_parser = SpsParser::new(sps_reader);
-            (self.mpeg4_avc.width, self.mpeg4_avc.height) = sps_parser.parse()?;
+            (self.mpeg4_avc.width, self.mpeg4_avc.height) =
+                xiu_codec::h264::parse_sps_dimensions(&sps_data.data);
 
             log::info!("mpeg4 avc profile: {}", self.mpeg4_avc.profile);
             log::info!("mpeg4 avc compatibility: {}", self.mpeg4_avc.compatibility);

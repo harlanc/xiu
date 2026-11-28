@@ -42,7 +42,10 @@ pub struct GopRingBuffer {
 impl GopRingBuffer {
     pub fn new(capacity_pow2: usize) -> Arc<Self> {
         let cap = capacity_pow2.max(8).next_power_of_two();
-        let slots = (0..cap).map(|_| RwLock::new(None)).collect::<Vec<_>>().into_boxed_slice();
+        let slots = (0..cap)
+            .map(|_| RwLock::new(None))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Arc::new(Self {
             capacity: cap,
             mask: cap - 1,
@@ -59,6 +62,9 @@ impl GopRingBuffer {
     }
 
     pub fn set_video_config(&self, cfg: VideoCodecConfig) {
+        if self.tracks.load().video.as_deref() == Some(&cfg) {
+            return;
+        }
         let cfg = Arc::new(cfg);
         self.tracks.rcu(|c| TrackCatalog {
             version: c.version + 1,
@@ -70,6 +76,9 @@ impl GopRingBuffer {
     }
 
     pub fn set_audio_config(&self, cfg: AudioCodecConfig) {
+        if self.tracks.load().audio.as_deref() == Some(&cfg) {
+            return;
+        }
         let cfg = Arc::new(cfg);
         self.tracks.rcu(|c| TrackCatalog {
             version: c.version + 1,
@@ -92,7 +101,8 @@ impl GopRingBuffer {
 
     pub fn push(&self, frame: SharedFrame) {
         let seq = self.write_seq.load(Ordering::Relaxed);
-        self.in_bytes.fetch_add(frame.byte_len() as u64, Ordering::Relaxed);
+        self.in_bytes
+            .fetch_add(frame.byte_len() as u64, Ordering::Relaxed);
         self.in_frames.fetch_add(1, Ordering::Relaxed);
         if frame.is_video_keyframe() {
             let mut gops = self.recent_gop_seqs.write();
@@ -112,10 +122,14 @@ impl GopRingBuffer {
     }
 
     #[inline]
-    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 
     #[inline]
-    pub fn reader_count(&self) -> usize { self.readers.load(Ordering::Acquire) }
+    pub fn reader_count(&self) -> usize {
+        self.readers.load(Ordering::Acquire)
+    }
 
     pub fn subscribe(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
         self.readers.fetch_add(1, Ordering::AcqRel);
@@ -126,10 +140,19 @@ impl GopRingBuffer {
             LagPolicy::LiveSmooth { initial_gops } if initial_gops > 0 && !gops.is_empty() => {
                 gops[gops.len().saturating_sub(initial_gops)].max(min_valid)
             }
-            _ => gops.last().copied().map(|s| s.max(min_valid)).unwrap_or(head),
+            _ => gops
+                .last()
+                .copied()
+                .map(|s| s.max(min_valid))
+                .unwrap_or(head),
         };
         drop(gops);
-        RingReader { ring: Arc::clone(self), cursor: start_seq, seen_version: 0, policy }
+        RingReader {
+            ring: Arc::clone(self),
+            cursor: start_seq,
+            seen_version: 0,
+            policy,
+        }
     }
 }
 
@@ -137,7 +160,10 @@ impl GopRingBuffer {
 #[derive(Debug)]
 pub enum ReadBatch {
     TracksUpdated(Arc<TrackCatalog>),
-    Frames { items: SmallVec<[SharedFrame; 32]>, skipped: u64 },
+    Frames {
+        items: SmallVec<[SharedFrame; 32]>,
+        skipped: u64,
+    },
     Closed,
 }
 
@@ -178,7 +204,12 @@ impl RingReader {
                 };
                 if head - self.cursor > max_lag {
                     let min_valid = head.saturating_sub(keep_window);
-                    let jump = self.ring.recent_gop_seqs.read().last().copied()
+                    let jump = self
+                        .ring
+                        .recent_gop_seqs
+                        .read()
+                        .last()
+                        .copied()
                         .filter(|&s| s >= min_valid && s > self.cursor)
                         .unwrap_or(min_valid);
                     skipped = jump.saturating_sub(self.cursor);

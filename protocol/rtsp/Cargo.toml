@@ -35,4 +35,5 @@ tokio = { version = "1.49.0", features = [
 bytesio = { path = "../../library/bytesio/" }
 commonlib = { path = "../../library/common/" }
 streamhub = { path = "../../library/streamhub/" }
+xiu-codec = { path = "../../library/codec/" }
 xiu-core = { path = "../../library/core/" }

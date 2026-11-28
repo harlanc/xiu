@@ -15,7 +15,7 @@ use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
 use xmpegts::ts::TsMuxer;
 
-use crate::aac::adts_frame;
+use xiu_codec::aac::adts_frame;
 use crate::config::HlsRemuxerConfig;
 use crate::errors::MediaError;
 use crate::m3u8::M3u8;

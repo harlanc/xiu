@@ -11,7 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex;
-use xflv::amf0::{amf0_writer::Amf0Writer, Amf0ValueType};
+use xflv::amf0::{amf0_writer::Amf0Writer, json_to_amf0, Amf0ValueType};
+use xiu_codec::{h264::build_avcc, h265::build_hvcc};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodec, VideoCodecConfig,
@@ -236,25 +237,6 @@ pub fn encode_rtmp_message(
     }
 }
 
-fn json_to_amf0(val: &serde_json::Value) -> Option<Amf0ValueType> {
-    match val {
-        serde_json::Value::Null => Some(Amf0ValueType::Null),
-        serde_json::Value::Bool(b) => Some(Amf0ValueType::Boolean(*b)),
-        serde_json::Value::Number(n) => n.as_f64().map(Amf0ValueType::Number),
-        serde_json::Value::String(s) => Some(Amf0ValueType::UTF8String(s.clone())),
-        serde_json::Value::Object(map) => {
-            let mut obj = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                if let Some(av) = json_to_amf0(v) {
-                    obj.insert(k.clone(), av);
-                }
-            }
-            Some(Amf0ValueType::Object(obj))
-        }
-        serde_json::Value::Array(_) => None,
-    }
-}
-
 fn encode_metadata_msg(
     frame: &MediaFrame,
     timestamp_ms: u32,
@@ -299,38 +281,12 @@ pub fn encode_video_seq_msg(
     parts.clear();
     match cfg {
         VideoCodecConfig::H264 { sps, pps, .. } => {
-            let profile_idc = sps.get(1).copied().unwrap_or(0x42);
-            let profile_compat = sps.get(2).copied().unwrap_or(0x00);
-            let level_idc = sps.get(3).copied().unwrap_or(0x1f);
-            let mut body = Vec::with_capacity(21 + sps.len() + pps.len());
-            body.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
-            body.extend_from_slice(&[0x01, profile_idc, profile_compat, level_idc, 0xff, 0xe1]);
-            body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-            body.extend_from_slice(sps);
-            body.push(0x01);
-            body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-            body.extend_from_slice(pps);
-            if matches!(
-                profile_idc,
-                100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134
-            ) {
-                body.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0x00]);
-            }
-            parts.push(Bytes::from(body));
+            parts.push(Bytes::from_static(&[0x17, 0x00, 0x00, 0x00, 0x00]));
+            parts.push(build_avcc(sps, pps));
         }
         VideoCodecConfig::H265 { vps, sps, pps, .. } => {
-            let mut body = Vec::with_capacity(53 + vps.len() + sps.len() + pps.len());
-            body.extend_from_slice(&[0x1c, 0x00, 0x00, 0x00, 0x00, 0x01]);
-            body.extend_from_slice(&[
-                0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
-            ]);
-            body.extend_from_slice(&[0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x03]);
-            for (nalu_type, unit) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
-                body.extend_from_slice(&[0x80 | nalu_type, 0x00, 0x01]);
-                body.extend_from_slice(&(unit.len() as u16).to_be_bytes());
-                body.extend_from_slice(unit);
-            }
-            parts.push(Bytes::from(body));
+            parts.push(Bytes::from_static(&[0x1C, 0x00, 0x00, 0x00, 0x00]));
+            parts.push(build_hvcc(vps, sps, pps));
         }
         VideoCodecConfig::Av1 { raw_av1c, .. } => {
             parts.push(Bytes::from_static(&[0x90, b'a', b'v', b'0', b'1']));

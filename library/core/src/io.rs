@@ -29,7 +29,11 @@ impl TimelineNormalizer {
         let rate = clock_rate.max(1);
         let extended = self.extender.extend(raw_ts);
         let origin = *self.origin_ticks.get_or_insert(extended);
-        let raw_us = Rational::rescale(extended - origin, Rational { num: 1, den: rate }, Rational::US);
+        let raw_us = Rational::rescale(
+            extended - origin,
+            Rational { num: 1, den: rate },
+            Rational::US,
+        );
 
         if let Some(prev_raw) = self.last_raw_us {
             let delta = raw_us - prev_raw;
@@ -43,6 +47,13 @@ impl TimelineNormalizer {
             self.last_out_us = out;
         }
         out
+    }
+
+    /// Normalizes `raw_ts` into microseconds while clamping against backward jitter so `dts_us` is strictly non-decreasing.
+    #[inline]
+    pub fn normalize_monotonic(&mut self, raw_ts: u32, clock_rate: u32) -> i64 {
+        let _ = self.normalize(raw_ts, clock_rate);
+        self.last_out_us
     }
 }
 
@@ -98,7 +109,11 @@ impl VectoredPacketQueue {
                 let mut iov: [IoSlice<'_>; 64] = [IoSlice::new(&[]); 64];
                 let n_slices = (chunks.len() - idx).min(64);
                 for (i, c) in chunks[idx..idx + n_slices].iter().enumerate() {
-                    iov[i] = if i == 0 { IoSlice::new(&c[off..]) } else { IoSlice::new(c) };
+                    iov[i] = if i == 0 {
+                        IoSlice::new(&c[off..])
+                    } else {
+                        IoSlice::new(c)
+                    };
                 }
                 let written = writer.write_vectored(&iov[..n_slices]).await?;
                 if written == 0 {
