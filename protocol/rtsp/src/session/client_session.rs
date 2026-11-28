@@ -1,85 +1,64 @@
-use super::define;
-use super::define::ClientSessionType;
-
-use crate::global_trait::Marshal;
-use crate::global_trait::Unmarshal;
-use crate::rtsp_codec;
-
-use crate::rtsp_transport::CastType;
-
-use super::server_session::InterleavedBinaryData;
-use commonlib::http::HttpRequest as RtspRequest;
-use commonlib::http::HttpResponse as RtspResponse;
-use commonlib::http::Marshal as RtspMarshal;
-use commonlib::http::Unmarshal as RtspUnmarshal;
-use commonlib::http::Uri;
-use streamhub::define::SubscriberInfo;
-
-use crate::rtp::RtpPacket;
-
-use crate::rtsp_codec::RtspCodecInfo;
-use crate::rtsp_track::RtspTrack;
-use crate::rtsp_track::TrackType;
-use crate::rtsp_transport::ProtocolType;
-use crate::rtsp_transport::RtspTransport;
-
-use bytes::BytesMut;
-use bytesio::bytes_reader::BytesReader;
-use bytesio::bytes_writer::AsyncBytesWriter;
-
-use super::errors::SessionError;
-use super::errors::SessionErrorValue;
-
-use tokio::sync::oneshot;
-
-use crate::rtp::errors::UnPackerError;
-use crate::sdp::Sdp;
-
-use super::define::rtsp_method_name;
-
-use bytesio::bytesio::TNetIO;
-use bytesio::bytesio::TcpIO;
-
-use std::collections::HashMap;
-
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
-use super::define::USER_AGENT;
-
-use streamhub::{
-    define::{
-        FrameData, NotifyInfo, PublishType, PublisherInfo, StreamHubEvent, StreamHubEventSender,
-        SubscribeType,
-    },
-    stream::StreamIdentifier,
-    utils::{RandomDigitCount, Uuid},
+use super::define::{rtsp_method_name, ClientSessionType, USER_AGENT};
+use super::errors::{SessionError, SessionErrorValue};
+use super::server_session::{send_track_pieces, spawn_udp_drain, spawn_udp_reader};
+use super::{
+    get_header_ci, push_unpacked_items, read_wire_frame, write_interleaved_packet, write_rtsp_text,
+    RtspWireFrame, UdpInboundPacket, RTSP_IO_TIMEOUT,
 };
+use crate::global_trait::{Marshal, Unmarshal};
+use crate::rtp::utils::UnpackedItem;
+use crate::rtp::{RtpPacket, RtpPiece};
+use crate::rtsp_track::{bind_udp_pair, RtspTrack, TrackType};
+use crate::rtsp_transport::{CastType, ProtocolType, RtspTransport};
+use crate::sdp::Sdp;
+use bytes::{Bytes, BytesMut};
+use commonlib::http::{
+    HttpRequest as RtspRequest, HttpResponse as RtspResponse, Marshal as RtspMarshal,
+    Unmarshal as RtspUnmarshal, Uri,
+};
+use smallvec::SmallVec;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
-
-use super::server_session::RtspStreamHandler;
-
-use bytesio::bytesio::new_udpio_pair;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::AbortHandle;
+use xiu_core::hub::{Hub, PublisherGuard};
+use xiu_core::io::VectoredPacketQueue;
+use xiu_core::media::{FramePayload, Rational, StreamKey};
+use xiu_core::ring::{LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
 
 pub struct RtspClientSession {
     address: String,
     stream_name: String,
-
-    io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-    reader: BytesReader,
-    writer: AsyncBytesWriter,
-
+    remote_addr: SocketAddr,
+    read_half: OwnedReadHalf,
+    write_half: OwnedWriteHalf,
+    read_buf: BytesMut,
     protocol_type: ProtocolType,
     tracks: HashMap<TrackType, RtspTrack>,
     sdp: Sdp,
-    pub session_id: Option<Uuid>,
-    pub client_type: super::define::ClientSessionType,
+    pub session_id: Option<String>,
+    pub client_type: ClientSessionType,
     cseq: u16,
-    stream_handler: Arc<RtspStreamHandler>,
-
-    event_producer: StreamHubEventSender,
+    hub: Arc<Hub>,
+    publisher: Option<PublisherGuard>,
     pub is_running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    udp_tx: mpsc::Sender<UdpInboundPacket>,
+    udp_rx: mpsc::Receiver<UdpInboundPacket>,
+    udp_tasks: Vec<AbortHandle>,
+}
+
+impl Drop for RtspClientSession {
+    fn drop(&mut self) {
+        for handle in self.udp_tasks.drain(..) {
+            handle.abort();
+        }
+    }
 }
 
 impl RtspClientSession {
@@ -87,520 +66,564 @@ impl RtspClientSession {
         address: String,
         stream_name: String,
         protocol_type: ProtocolType,
-        event_producer: StreamHubEventSender,
+        hub: Arc<Hub>,
         client_type: ClientSessionType,
     ) -> Result<Self, SessionError> {
-        let stream = TcpStream::connect(address.clone()).await?;
+        Self::with_shutdown(
+            address,
+            stream_name,
+            protocol_type,
+            hub,
+            client_type,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Notify::new()),
+        )
+        .await
+    }
 
-        let net_io: Box<dyn TNetIO + Send + Sync> = Box::new(TcpIO::new(stream));
-        let io = Arc::new(Mutex::new(net_io));
+    pub async fn with_shutdown(
+        address: String,
+        stream_name: String,
+        protocol_type: ProtocolType,
+        hub: Arc<Hub>,
+        client_type: ClientSessionType,
+        is_running: Arc<AtomicBool>,
+        stop_notify: Arc<Notify>,
+    ) -> Result<Self, SessionError> {
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&address))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "rtsp connect timeout"))??;
+        let remote_addr = stream
+            .peer_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let _ = stream.set_nodelay(true);
+        let (read_half, write_half) = stream.into_split();
+        let (udp_tx, udp_rx) = mpsc::channel(512);
 
         Ok(Self {
             address,
-            stream_name,
-            io: io.clone(),
-            reader: BytesReader::new(BytesMut::default()),
-            writer: AsyncBytesWriter::new(io),
+            stream_name: stream_name.trim_matches('/').to_string(),
+            remote_addr,
+            read_half,
+            write_half,
+            read_buf: BytesMut::with_capacity(8192),
             protocol_type,
             tracks: HashMap::new(),
             sdp: Sdp::default(),
             session_id: None,
             client_type,
-            event_producer,
-
             cseq: 1,
-
-            stream_handler: Arc::new(RtspStreamHandler::new()),
-            is_running: Arc::new(AtomicBool::new(true)),
+            hub,
+            publisher: None,
+            is_running,
+            stop_notify,
+            udp_tx,
+            udp_rx,
+            udp_tasks: Vec::new(),
         })
     }
 
-    //publish stream: OPTIONS->ANNOUNCE->SETUP->RECORD->TEARDOWN
-    //subscribe stream: OPTIONS->DESCRIBE->SETUP->PLAY->TEARDOWN
     pub async fn run(&mut self) -> Result<(), SessionError> {
         self.send_options().await?;
 
         match self.client_type {
             ClientSessionType::Pull => {
                 self.send_describe().await?;
-                self.send_setup().await?;
+                self.send_setup(false).await?;
                 self.send_play().await?;
+                self.run_pull_loop().await
             }
             ClientSessionType::Push => {
+                let key = StreamKey::from_path(&self.stream_name)?;
+                let (stream, mut reader) = self
+                    .hub
+                    .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+                    .ok_or_else(|| SessionError::protocol("source stream not found in Hub"))?;
+
+                let mut catalog = stream.ring.tracks.load_full();
+                if catalog.video.is_none() && catalog.audio.is_none() {
+                    if let Ok(ReadBatch::TracksUpdated(updated)) =
+                        tokio::time::timeout(Duration::from_millis(1500), reader.next_batch(1))
+                            .await
+                    {
+                        catalog = updated;
+                    } else {
+                        catalog = stream.ring.tracks.load_full();
+                    }
+                }
+                self.sdp =
+                    Sdp::from_track_catalog(catalog.video.as_deref(), catalog.audio.as_deref());
+                self.rebuild_tracks_from_sdp();
+
                 self.send_announce().await?;
-                self.send_setup().await?;
+                self.send_setup(true).await?;
                 self.send_record().await?;
+                self.run_push_loop(stream, reader).await
             }
         }
+    }
 
-        while self.is_running.load(std::sync::atomic::Ordering::Acquire) {
-            while self.reader.len() < 4 {
-                let data = self.io.lock().await.read().await?;
-                self.reader.extend_from_slice(&data[..]);
-            }
+    async fn run_pull_loop(&mut self) -> Result<(), SessionError> {
+        let mut unpacked: SmallVec<[UnpackedItem; 4]> = SmallVec::new();
 
-            if let Ok(Some(a)) = InterleavedBinaryData::new(&mut self.reader) {
-                if self.reader.len() < a.length as usize {
-                    let data = self.io.lock().await.read().await?;
-                    self.reader.extend_from_slice(&data[..]);
+        while self.is_running.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = self.stop_notify.notified() => {
+                    break;
                 }
-                self.on_rtp_over_rtsp_message(a.channel_identifier, a.length as usize)
-                    .await?;
+                wire = read_wire_frame(&mut self.read_half, &mut self.read_buf) => {
+                    match wire? {
+                        None => {
+                            return Err(SessionError::protocol("upstream rtsp server closed connection"));
+                        }
+                        Some(RtspWireFrame::Interleaved { channel, payload }) => {
+                            self.on_interleaved_packet(channel, payload, &mut unpacked).await?;
+                        }
+                        Some(RtspWireFrame::Message(_)) => {}
+                    }
+                }
+                Some(udp_pkt) = self.udp_rx.recv() => {
+                    self.on_udp_packet(udp_pkt, &mut unpacked).await?;
+                }
             }
         }
 
-        self.send_teardown().await?;
-
+        let _ = self.send_teardown().await;
+        self.publisher = None;
         Ok(())
     }
 
-    async fn on_rtp_over_rtsp_message(
+    async fn run_push_loop(
         &mut self,
-        channel_identifier: u8,
-        length: usize,
+        stream: Arc<xiu_core::hub::Stream>,
+        mut reader: xiu_core::ring::RingReader,
     ) -> Result<(), SessionError> {
-        let mut cur_reader = BytesReader::new(self.reader.read_bytes(length)?);
+        let mut current_tracks = stream.ring.tracks.load_full();
+        let mut origin_us: Option<i64> = None;
+        let mut tcp_queue = VectoredPacketQueue::new();
+        let mut pieces: SmallVec<[RtpPiece; 16]> = SmallVec::new();
 
+        while self.is_running.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = self.stop_notify.notified() => {
+                    break;
+                }
+                batch = reader.next_batch(32) => {
+                    match batch {
+                        ReadBatch::Closed => break,
+                        ReadBatch::TracksUpdated(snap) => {
+                            current_tracks = snap;
+                        }
+                        ReadBatch::Frames { items, .. } => {
+                            for frame in items {
+                                let base = *origin_us.get_or_insert_with(|| frame.dts_us.min(frame.pts_us));
+                                let rel_pts_us = (frame.pts_us - base).max(0);
+                                match &frame.payload {
+                                    FramePayload::Video { is_keyframe, units, .. } => {
+                                        if let Some(vt) = self.tracks.get_mut(&TrackType::Video) {
+                                            if vt.is_setup {
+                                                let clock = vt.rtp_channel.codec_info.sample_rate.max(1);
+                                                let rtp_ts = Rational::rescale(
+                                                    rel_pts_us,
+                                                    Rational::US,
+                                                    Rational { num: 1, den: clock },
+                                                ) as u32;
+                                                pieces.clear();
+                                                vt.rtp_channel.pack_video(
+                                                    units,
+                                                    *is_keyframe,
+                                                    current_tracks.video.as_deref(),
+                                                    rtp_ts,
+                                                    &mut pieces,
+                                                );
+                                                send_track_pieces(vt, &pieces, &mut tcp_queue).await;
+                                            }
+                                        }
+                                    }
+                                    FramePayload::Audio { data, .. } => {
+                                        if let Some(at) = self.tracks.get_mut(&TrackType::Audio) {
+                                            if at.is_setup {
+                                                let clock = at.rtp_channel.codec_info.sample_rate.max(1);
+                                                let rtp_ts = Rational::rescale(
+                                                    rel_pts_us,
+                                                    Rational::US,
+                                                    Rational { num: 1, den: clock },
+                                                ) as u32;
+                                                pieces.clear();
+                                                at.rtp_channel.pack_audio(data, rtp_ts, &mut pieces);
+                                                send_track_pieces(at, &pieces, &mut tcp_queue).await;
+                                            }
+                                        }
+                                    }
+                                    FramePayload::MetaData { .. } => {}
+                                }
+                            }
+                            if !tcp_queue.is_empty() {
+                                tcp_queue
+                                    .flush_vectored(&mut self.write_half, RTSP_IO_TIMEOUT)
+                                    .await?;
+                            }
+                        }
+                    }
+                }
+                wire = read_wire_frame(&mut self.read_half, &mut self.read_buf) => {
+                    if matches!(wire, Ok(None) | Err(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let _ = self.send_teardown().await;
+        Ok(())
+    }
+
+    async fn on_interleaved_packet(
+        &mut self,
+        channel_id: u8,
+        payload: Bytes,
+        unpacked: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), SessionError> {
+        let mut rtcp_reply: Option<(u8, Bytes)> = None;
         for track in self.tracks.values_mut() {
-            if let Some(interleaveds) = track.transport.interleaved {
-                let rtp_identifier = interleaveds[0];
-                let rtcp_identifier = interleaveds[1];
+            let Some(interleaved) = track.transport.interleaved else {
+                continue;
+            };
+            if channel_id == interleaved[0] {
+                let Ok(pkt) = RtpPacket::parse(payload) else {
+                    return Ok(());
+                };
+                unpacked.clear();
+                track.rtp_channel.unpack_packet(&pkt, unpacked)?;
+                track.rtcp_channel.on_rtp(pkt);
+                if let Some(pub_guard) = &self.publisher {
+                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                }
+                break;
+            } else if channel_id == interleaved[1] {
+                if let Some(rr) = track.rtcp_channel.on_rtcp_bytes(payload) {
+                    rtcp_reply = Some((interleaved[1], rr));
+                }
+                break;
+            }
+        }
+        if let Some((ch, rr)) = rtcp_reply {
+            write_interleaved_packet(&mut self.write_half, ch, &rr).await?;
+        }
+        Ok(())
+    }
 
-                if channel_identifier == rtp_identifier {
-                    track.on_rtp(&mut cur_reader).await?;
-                } else if channel_identifier == rtcp_identifier {
-                    track.on_rtcp(&mut cur_reader, self.io.clone()).await;
+    async fn on_udp_packet(
+        &mut self,
+        pkt_in: UdpInboundPacket,
+        unpacked: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), SessionError> {
+        let Some(track) = self.tracks.get_mut(&pkt_in.track_type) else {
+            return Ok(());
+        };
+        if pkt_in.is_rtcp {
+            if let Some(rr) = track.rtcp_channel.on_rtcp_bytes(pkt_in.data) {
+                let target = track.udp_peer_rtcp.unwrap_or(pkt_in.peer_addr);
+                if let Some(sock) = &track.udp_rtcp_sock {
+                    let _ = sock.send_to(&rr, target).await;
+                }
+            }
+        } else if let Ok(pkt) = RtpPacket::parse(pkt_in.data) {
+            unpacked.clear();
+            if track.rtp_channel.unpack_packet(&pkt, unpacked).is_ok() {
+                track.rtcp_channel.on_rtp(pkt);
+                if let Some(pub_guard) = &self.publisher {
+                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
                 }
             }
         }
         Ok(())
     }
+
     async fn send_options(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_options");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
         let request = self.gen_request(rtsp_method_name::OPTIONS, uri_path);
-        self.send_resquest(&request).await?;
-        self.receive_response(rtsp_method_name::OPTIONS).await
+        self.send_request(&request).await?;
+        let _ = self.receive_response().await?;
+        Ok(())
     }
 
     async fn send_announce(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_announce");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
-        let request = self.gen_request(rtsp_method_name::ANNOUNCE, uri_path);
-        self.send_resquest(&request).await
+        let sdp_body = self.sdp.marshal();
+        let mut request = self.gen_request(rtsp_method_name::ANNOUNCE, uri_path);
+        request
+            .headers
+            .insert("Content-Type".to_string(), "application/sdp".to_string());
+        request
+            .headers
+            .insert("Content-Length".to_string(), sdp_body.len().to_string());
+        request.body = Some(sdp_body);
+        self.send_request(&request).await?;
+        let _ = self.receive_response().await?;
+        Ok(())
     }
 
     async fn send_describe(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_describe");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
         let mut request = self.gen_request(rtsp_method_name::DESCRIBE, uri_path);
         request
             .headers
             .insert("Accept".to_string(), "application/sdp".to_string());
-        self.send_resquest(&request).await?;
-        self.receive_response(rtsp_method_name::DESCRIBE).await
+        self.send_request(&request).await?;
+        let resp = self.receive_response().await?;
+
+        let body = resp
+            .body
+            .as_deref()
+            .ok_or_else(|| SessionError::protocol("missing sdp in DESCRIBE response"))?;
+        let sdp = Sdp::unmarshal(body)
+            .ok_or_else(|| SessionError::protocol("invalid sdp in DESCRIBE response"))?;
+
+        self.sdp = sdp;
+        self.rebuild_tracks_from_sdp();
+        let (video_cfg, audio_cfg) = self.sdp.extract_codec_configs();
+        if let (Some(vcfg), Some(vt)) = (&video_cfg, self.tracks.get_mut(&TrackType::Video)) {
+            vt.rtp_channel.seed_video_config(vcfg);
+        }
+
+        let key = StreamKey::from_path(&self.stream_name)?;
+        let guard = self
+            .hub
+            .publish(
+                key.clone(),
+                "rtsp",
+                DEFAULT_RING_CAPACITY,
+                Some(&self.address),
+            )
+            .await?;
+
+        if let Some(vcfg) = video_cfg {
+            guard.stream.ring.set_video_config(vcfg);
+        }
+        if let Some(acfg) = audio_cfg {
+            guard.stream.ring.set_audio_config(acfg);
+        }
+
+        log::info!("transceiver run success, identifier: RTSP - stream_name: {key}");
+        self.publisher = Some(guard);
+        Ok(())
     }
 
-    async fn send_setup(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_setup");
+    async fn send_setup(&mut self, is_push: bool) -> Result<(), SessionError> {
         let sdp_medias = self.sdp.medias.clone();
 
-        for media in sdp_medias {
-            let media_control = if let Some(media_control_val) = media.attributes.get("control") {
-                media_control_val.clone()
+        for (idx, media) in sdp_medias.iter().enumerate() {
+            let track_type = match media.media_type.as_str() {
+                "video" => TrackType::Video,
+                "audio" => TrackType::Audio,
+                _ => continue,
+            };
+            if !self.tracks.contains_key(&track_type) {
+                continue;
+            }
+
+            let media_control = media
+                .attributes
+                .get("control")
+                .map(|s| s.trim())
+                .unwrap_or("");
+
+            let uri_path = if media_control.starts_with("rtsp://")
+                || media_control.starts_with("rtsps://")
+            {
+                media_control.to_string()
+            } else if media_control.is_empty() || media_control == "*" {
+                format!("rtsp://{}/{}", self.address, self.stream_name)
             } else {
-                log::error!("cannot get media control!!");
-                String::from("")
+                format!(
+                    "rtsp://{}/{}/{}",
+                    self.address,
+                    self.stream_name,
+                    media_control.trim_start_matches('/')
+                )
             };
 
-            let uri_path = format!(
-                "rtsp://{}/{}/{}",
-                self.address, self.stream_name, media_control
-            );
-
             let mut request = self.gen_request(rtsp_method_name::SETUP, uri_path);
+            let mut local_transport = RtspTransport {
+                protocol_type: self.protocol_type.clone(),
+                cast_type: CastType::Unicast,
+                transport_mod: is_push.then(|| "record".to_string()),
+                ..Default::default()
+            };
 
             match self.protocol_type {
                 ProtocolType::TCP => {
-                    let kv: Vec<&str> = media_control.trim().splitn(2, '=').collect();
-
-                    let mut media_transport = RtspTransport::default();
-                    if let Ok(interleaved_idx) = kv[1].parse::<u8>() {
-                        media_transport.interleaved =
-                            Some([interleaved_idx * 2, interleaved_idx * 2 + 1]);
-                    } else {
-                        log::error!("cannot get interleaved_idx: {}", kv[1]);
-                    }
-
-                    media_transport.protocol_type = ProtocolType::TCP;
-                    media_transport.cast_type = CastType::Unicast;
+                    let ch = (idx * 2) as u8;
+                    local_transport.interleaved = Some([ch, ch + 1]);
                     request
                         .headers
-                        .insert("Transport".to_string(), media_transport.marshal());
+                        .insert("Transport".to_string(), local_transport.marshal());
+                }
+                ProtocolType::UDP => {
+                    let (rtp_sock, rtcp_sock, c_rtp, c_rtcp) =
+                        bind_udp_pair(self.remote_addr.is_ipv6()).await?;
+                    local_transport.client_port = Some([c_rtp, c_rtcp]);
+                    request
+                        .headers
+                        .insert("Transport".to_string(), local_transport.marshal());
 
-                    if media.media_type == "audio" {
-                        if let Some(track) = self.tracks.get_mut(&TrackType::Audio) {
-                            track.transport.interleaved = media_transport.interleaved;
-                        }
-                    } else if media.media_type == "video" {
-                        if let Some(track) = self.tracks.get_mut(&TrackType::Video) {
-                            track.transport.interleaved = media_transport.interleaved;
+                    if let Some(track) = self.tracks.get_mut(&track_type) {
+                        track.udp_rtp_sock = Some(Arc::clone(&rtp_sock));
+                        track.udp_rtcp_sock = Some(Arc::clone(&rtcp_sock));
+                        if is_push {
+                            self.udp_tasks.push(spawn_udp_drain(rtcp_sock));
+                        } else {
+                            self.udp_tasks.push(spawn_udp_reader(
+                                rtp_sock,
+                                track_type,
+                                false,
+                                self.udp_tx.clone(),
+                            ));
+                            self.udp_tasks.push(spawn_udp_reader(
+                                rtcp_sock,
+                                track_type,
+                                true,
+                                self.udp_tx.clone(),
+                            ));
                         }
                     }
                 }
-                ProtocolType::UDP => {
-                    if let Some((socket_rtp, socket_rtcp)) = new_udpio_pair().await {
-                        let media_transport = RtspTransport {
-                            protocol_type: ProtocolType::UDP,
-                            cast_type: CastType::Unicast,
-                            client_port: Some([
-                                socket_rtp.get_local_port().unwrap(),
-                                socket_rtcp.get_local_port().unwrap(),
-                            ]),
-                            ..Default::default()
-                        };
+            }
 
-                        request
-                            .headers
-                            .insert("Transport".to_string(), media_transport.marshal());
+            self.send_request(&request).await?;
+            let resp = self.receive_response().await?;
 
-                        if media.media_type == "audio" {
-                            if let Some(track) = self.tracks.get_mut(&TrackType::Audio) {
-                                let box_rtp_io: Box<dyn TNetIO + Send + Sync> =
-                                    Box::new(socket_rtp);
-                                track.rtp_receive_loop(box_rtp_io).await;
+            if self.session_id.is_none() {
+                if let Some(sid_hdr) = get_header_ci(&resp.headers, "Session") {
+                    let clean_sid = sid_hdr.split(';').next().unwrap_or(sid_hdr).trim();
+                    if !clean_sid.is_empty() {
+                        self.session_id = Some(clean_sid.to_string());
+                    }
+                }
+            }
 
-                                let box_rtcp_io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>> =
-                                    Arc::new(Mutex::new(Box::new(socket_rtcp)));
-                                track.rtcp_receive_loop(box_rtcp_io).await;
+            if let Some(resp_trans_str) = get_header_ci(&resp.headers, "Transport") {
+                if let Some(server_trans) = RtspTransport::unmarshal(resp_trans_str) {
+                    if server_trans.interleaved.is_some() {
+                        local_transport.interleaved = server_trans.interleaved;
+                    }
+                    if let Some(sp) = server_trans.server_port {
+                        local_transport.server_port = Some(sp);
+                        if let Some(track) = self.tracks.get_mut(&track_type) {
+                            if sp[0] > 0 {
+                                track.udp_peer_rtp =
+                                    Some(SocketAddr::new(self.remote_addr.ip(), sp[0]));
                             }
-                        } else if media.media_type == "video" {
-                            if let Some(track) = self.tracks.get_mut(&TrackType::Video) {
-                                let box_rtp_io: Box<dyn TNetIO + Send + Sync> =
-                                    Box::new(socket_rtp);
-                                track.rtp_receive_loop(box_rtp_io).await;
-
-                                let box_rtcp_io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>> =
-                                    Arc::new(Mutex::new(Box::new(socket_rtcp)));
-                                track.rtcp_receive_loop(box_rtcp_io).await;
+                            if sp[1] > 0 {
+                                track.udp_peer_rtcp =
+                                    Some(SocketAddr::new(self.remote_addr.ip(), sp[1]));
                             }
                         }
                     }
                 }
             }
 
-            self.send_resquest(&request).await?;
-            self.receive_response(rtsp_method_name::SETUP).await?;
+            if let Some(track) = self.tracks.get_mut(&track_type) {
+                track.set_transport(local_transport);
+            }
         }
         Ok(())
     }
 
     async fn send_play(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_play");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
         let mut request = self.gen_request(rtsp_method_name::PLAY, uri_path);
         request
             .headers
-            .insert("Range".to_string(), "npt=0.000".to_string());
-
-        self.send_resquest(&request).await?;
-        self.receive_response(rtsp_method_name::PLAY).await?;
-
+            .insert("Range".to_string(), "npt=0.000-".to_string());
+        self.send_request(&request).await?;
+        let _ = self.receive_response().await?;
         Ok(())
     }
 
     async fn send_record(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_record");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
         let mut request = self.gen_request(rtsp_method_name::RECORD, uri_path);
         request
             .headers
-            .insert("Transport".to_string(), "application/sdp".to_string());
-        self.send_resquest(&request).await
+            .insert("Range".to_string(), "npt=0.000-".to_string());
+        self.send_request(&request).await?;
+        let _ = self.receive_response().await?;
+        Ok(())
     }
 
     async fn send_teardown(&mut self) -> Result<(), SessionError> {
-        log::info!("rtsp client: send_teardown");
         let uri_path = format!("rtsp://{}/{}", self.address, self.stream_name);
         let request = self.gen_request(rtsp_method_name::TEARDOWN, uri_path);
-        self.send_resquest(&request).await?;
-        self.exit()
+        write_rtsp_text(&mut self.write_half, &request.marshal()).await
     }
 
     fn gen_request(&mut self, method_name: &str, uri_path: String) -> RtspRequest {
-        let uri = Uri::unmarshal(&uri_path).unwrap();
-
+        let uri = Uri::unmarshal(&uri_path).unwrap_or_default();
         let mut request = RtspRequest {
             method: method_name.to_string(),
             uri,
             version: "RTSP/1.0".to_string(),
             ..Default::default()
         };
-
         request
             .headers
             .insert("CSeq".to_string(), self.cseq.to_string());
-        self.cseq += 1;
+        self.cseq = self.cseq.wrapping_add(1);
         request
             .headers
             .insert("User-Agent".to_string(), USER_AGENT.to_string());
-
-        if let Some(session_id) = self.session_id {
-            request
-                .headers
-                .insert("Session".to_string(), session_id.to_string());
+        if let Some(sid) = &self.session_id {
+            request.headers.insert("Session".to_string(), sid.clone());
         }
-
         request
     }
 
-    fn get_subscriber_info(&mut self) -> SubscriberInfo {
-        let id = if let Some(session_id) = &self.session_id {
-            *session_id
-        } else {
-            Uuid::new(RandomDigitCount::Zero)
-        };
-
-        SubscriberInfo {
-            id,
-            sub_type: SubscribeType::RtspRelay,
-            sub_data_type: streamhub::define::SubDataType::Frame,
-            notify_info: NotifyInfo {
-                request_url: String::from(""),
-                remote_addr: String::from(""),
-            },
-        }
+    async fn send_request(&mut self, request: &RtspRequest) -> Result<(), SessionError> {
+        write_rtsp_text(&mut self.write_half, &request.marshal()).await
     }
 
-    fn get_publisher_info(&mut self) -> PublisherInfo {
-        let id = if let Some(session_id) = &self.session_id {
-            *session_id
-        } else {
-            Uuid::new(RandomDigitCount::Zero)
-        };
-
-        PublisherInfo {
-            id,
-            pub_type: PublishType::RtspRelay,
-            pub_data_type: streamhub::define::PubDataType::Frame,
-            notify_info: NotifyInfo {
-                request_url: String::from(""),
-                remote_addr: String::from(""),
-            },
-        }
-    }
-
-    fn new_tracks(&mut self) -> Result<(), SessionError> {
-        for media in &self.sdp.medias {
-            let media_control = if let Some(media_control_val) = media.attributes.get("control") {
-                media_control_val.clone()
-            } else {
-                String::from("")
-            };
-
-            let media_name = &media.media_type;
-            match media_name.as_str() {
-                "audio" => {
-                    let codec_id = rtsp_codec::RTSP_CODEC_NAME_2_ID
-                        .get(&media.rtpmap.encoding_name.to_lowercase().as_str())
-                        .unwrap()
-                        .clone();
-                    let codec_info = RtspCodecInfo {
-                        codec_id,
-                        payload_type: media.rtpmap.payload_type as u8,
-                        sample_rate: media.rtpmap.clock_rate,
-                        channel_count: media.rtpmap.encoding_param.parse().unwrap(),
-                    };
-
-                    log::info!("audio codec info: {:?}", codec_info);
-
-                    let track = RtspTrack::new(TrackType::Audio, codec_info, media_control);
-                    self.tracks.insert(TrackType::Audio, track);
-                }
-                "video" => {
-                    let codec_id = rtsp_codec::RTSP_CODEC_NAME_2_ID
-                        .get(&media.rtpmap.encoding_name.to_lowercase().as_str())
-                        .unwrap()
-                        .clone();
-                    let codec_info = RtspCodecInfo {
-                        codec_id,
-                        payload_type: media.rtpmap.payload_type as u8,
-                        sample_rate: media.rtpmap.clock_rate,
-                        ..Default::default()
-                    };
-                    log::info!("video codec info: {:?}", codec_info);
-                    let track = RtspTrack::new(TrackType::Video, codec_info, media_control);
-                    self.tracks.insert(TrackType::Video, track);
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    async fn send_resquest(&mut self, request: &RtspRequest) -> Result<(), SessionError> {
-        self.writer.write(request.marshal().as_bytes())?;
-        self.writer.flush().await?;
-
-        Ok(())
-    }
-
-    async fn receive_response(&mut self, method_name: &str) -> Result<(), SessionError> {
-        let data = self.io.lock().await.read().await?;
-        self.reader.extend_from_slice(&data[..]);
-
-        let mut retry_count = 0;
-        let rtsp_response;
-
-        loop {
-            let data = self.reader.get_remaining_bytes();
-            if let Some(rtsp_response_data) = RtspResponse::unmarshal(std::str::from_utf8(&data)?) {
-                // TCP packet sticking issue, if have content_length in header.
-                // should check the body
-                if let Some(content_length) =
-                    rtsp_response_data.get_header(&String::from("Content-Length"))
-                {
-                    if let Ok(uint_num) = content_length.parse::<usize>() {
-                        if rtsp_response_data.body.is_none()
-                            || uint_num > rtsp_response_data.body.clone().unwrap().len()
-                        {
-                            if retry_count >= 5 {
-                                log::error!(
-                                    "corrupted rtsp message={}",
-                                    std::str::from_utf8(&data)?
-                                );
-                                return Ok(());
-                            }
-                            retry_count += 1;
-                            let data_recv = self.io.lock().await.read().await?;
-                            self.reader.extend_from_slice(&data_recv[..]);
-                            continue;
-                        }
+    async fn receive_response(&mut self) -> Result<RtspResponse, SessionError> {
+        let fut = async {
+            loop {
+                match read_wire_frame(&mut self.read_half, &mut self.read_buf).await? {
+                    None => {
+                        return Err(SessionError::protocol(
+                            "eof while waiting for rtsp response",
+                        ));
                     }
-                }
-                rtsp_response = rtsp_response_data;
-                self.reader.extract_remaining_bytes();
-                break;
-            } else {
-                log::error!("corrupted rtsp message={}", std::str::from_utf8(&data)?);
-                return Ok(());
-            }
-        }
-
-        if rtsp_response.status_code != http::StatusCode::OK {
-            log::error!("rtsp response error: {}", rtsp_response.marshal());
-            return Err(SessionError {
-                value: SessionErrorValue::RtspResponseStatusError,
-            });
-        }
-
-        match method_name {
-            rtsp_method_name::OPTIONS => {
-                if let Some(public) = rtsp_response.get_header(&"Public".to_string()) {
-                    log::info!("support methods: {}", public);
-                }
-            }
-            rtsp_method_name::ANNOUNCE => {}
-            rtsp_method_name::DESCRIBE => {
-                if let Some(request_body) = &rtsp_response.body {
-                    if let Some(sdp) = Sdp::unmarshal(request_body) {
-                        self.sdp = sdp.clone();
-                        self.stream_handler.set_sdp(sdp).await;
-
-                        self.new_tracks()?;
-
-                        let (event_result_sender, event_result_receiver) = oneshot::channel();
-                        let identifier = StreamIdentifier::Rtsp {
-                            stream_path: self.stream_name.clone(),
-                        };
-
-                        let publish_event = StreamHubEvent::Publish {
-                            identifier,
-                            result_sender: event_result_sender,
-                            info: self.get_publisher_info(),
-                            stream_handler: self.stream_handler.clone(),
-                        };
-
-                        if self.event_producer.send(publish_event).is_err() {
+                    Some(RtspWireFrame::Interleaved { .. }) => continue,
+                    Some(RtspWireFrame::Message(raw)) => {
+                        let resp_str = std::str::from_utf8(&raw)?;
+                        let resp = RtspResponse::unmarshal(resp_str)
+                            .ok_or_else(|| SessionError::protocol("malformed rtsp response"))?;
+                        if resp.status_code != http::StatusCode::OK.as_u16() {
                             return Err(SessionError {
-                                value: SessionErrorValue::StreamHubEventSendErr,
+                                value: SessionErrorValue::RtspResponseStatusError,
                             });
                         }
-
-                        let sender = event_result_receiver.await??.0.unwrap();
-
-                        for track in self.tracks.values_mut() {
-                            let sender_out = sender.clone();
-
-                            let mut rtp_channel_guard = track.rtp_channel.lock().await;
-                            rtp_channel_guard.on_frame_handler(Box::new(
-                                move |msg: FrameData| -> Result<(), UnPackerError> {
-                                    if let Err(err) = sender_out.send(msg) {
-                                        log::error!("send frame error: {}", err);
-                                    }
-                                    Ok(())
-                                },
-                            ));
-
-                            let rtcp_channel = Arc::clone(&track.rtcp_channel);
-                            rtp_channel_guard.on_packet_for_rtcp_handler(Box::new(
-                                move |packet: RtpPacket| {
-                                    let rtcp_channel_in = Arc::clone(&rtcp_channel);
-                                    Box::pin(async move {
-                                        rtcp_channel_in.lock().await.on_packet(packet);
-                                    })
-                                },
-                            ));
-                        }
+                        return Ok(resp);
                     }
                 }
             }
-            rtsp_method_name::SETUP => {
-                if self.session_id.is_none() {
-                    if let Some(session_id) = rtsp_response.get_header(&"Session".to_string()) {
-                        self.session_id = Uuid::from_str2(session_id);
-                    }
-                }
+        };
 
-                if let Some(transport_str) = rtsp_response.get_header(&"Transport".to_string()) {
-                    log::info!("setup response: transport {}", transport_str);
-                }
-            }
-            rtsp_method_name::PLAY => {}
-            rtsp_method_name::RECORD => {}
-            _ => {}
-        }
-        Ok(())
+        tokio::time::timeout(RTSP_IO_TIMEOUT, fut)
+            .await
+            .map_err(|_| {
+                SessionError::from(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "rtsp response timeout",
+                ))
+            })?
     }
 
-    pub fn exit(&mut self) -> Result<(), SessionError> {
-        let identifier = StreamIdentifier::Rtsp {
-            stream_path: self.stream_name.clone(),
-        };
-        let event = match self.client_type {
-            define::ClientSessionType::Push => StreamHubEvent::UnSubscribe {
-                identifier,
-                info: self.get_subscriber_info(),
-            },
-            define::ClientSessionType::Pull => StreamHubEvent::UnPublish {
-                identifier,
-                info: self.get_publisher_info(),
-            },
-        };
-
-        let event_json_str = serde_json::to_string(&event).unwrap();
-
-        let rv = self.event_producer.send(event);
-        match rv {
-            Err(err) => {
-                log::error!("session exit: send event error: {err} for event: {event_json_str}");
-                Err(SessionError {
-                    value: SessionErrorValue::StreamHubEventSendErr,
-                })
-            }
-            Ok(()) => {
-                log::info!("session exit: send event success: {event_json_str}");
-                Ok(())
+    fn rebuild_tracks_from_sdp(&mut self) {
+        self.tracks.clear();
+        for media in &self.sdp.medias {
+            if let Some((t_type, track)) = RtspTrack::from_sdp_media(media) {
+                self.tracks.insert(t_type, track);
             }
         }
     }

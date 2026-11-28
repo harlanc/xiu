@@ -1,167 +1,195 @@
-use super::errors::PackerError;
 use super::errors::UnPackerError;
-use super::utils::OnFrameFn;
-use super::utils::OnRtpPacketFn;
-use super::utils::OnRtpPacketFn2;
-use super::utils::TPacker;
+use super::rtp_header::RtpHeader;
+use super::utils::UnpackedItem;
+use super::{RtpPacket, RtpPiece};
+use bytes::Bytes;
+use smallvec::{smallvec, SmallVec};
+use xiu_core::io::TimelineNormalizer;
+use xiu_core::media::{AudioCodec, FramePayload, MediaFrame};
 
-use super::utils::TRtpReceiverForRtcp;
-use super::utils::TUnPacker;
-use super::utils::Unmarshal;
-use super::RtpHeader;
-use super::RtpPacket;
-use async_trait::async_trait;
-use byteorder::BigEndian;
-use bytes::{BufMut, BytesMut};
-
-use bytesio::bytes_reader::BytesReader;
-use bytesio::bytesio::TNetIO;
-use std::sync::Arc;
-use streamhub::define::FrameData;
-use tokio::sync::Mutex;
-
-// pub type OnPacketFn = fn(BytesMut) -> Result<(), PackerError>;
-
+/// Zero-copy RFC 3640 (`AAC-hbr`) RTP packetizer.
 pub struct RtpAacPacker {
     header: RtpHeader,
-    on_packet_handler: Option<OnRtpPacketFn>,
-    on_packet_for_rtcp_handler: Option<OnRtpPacketFn2>,
-    io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
 }
 
 impl RtpAacPacker {
-    pub fn new(
-        payload_type: u8,
-        ssrc: u32,
-        init_seq: u16,
-        io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-    ) -> Self {
-        RtpAacPacker {
+    pub fn new(payload_type: u8, ssrc: u32, init_seq: u16) -> Self {
+        Self {
             header: RtpHeader {
+                version: 2,
+                marker: 1,
                 payload_type,
                 seq_number: init_seq,
                 ssrc,
-                version: 2,
-                marker: 1,
                 ..Default::default()
             },
-            io,
-            on_packet_handler: None,
-            on_packet_for_rtcp_handler: None,
         }
     }
-}
-#[async_trait]
-impl TPacker for RtpAacPacker {
-    async fn pack(&mut self, data: &mut BytesMut, timestamp: u32) -> Result<(), PackerError> {
-        self.header.timestamp = timestamp;
 
-        let data_len = data.len();
-        let mut packet = RtpPacket::new(self.header.clone());
-        packet.payload.put_u16(16);
-        packet.payload.put_u8((data_len >> 5) as u8);
-        packet.payload.put_u8(((data_len & 0x1F) << 3) as u8);
-        packet.payload.put(data);
-
-        if let Some(f) = &self.on_packet_for_rtcp_handler {
-            f(packet.clone()).await;
+    pub fn pack_frame(&mut self, raw_aac: &Bytes, timestamp: u32, out: &mut SmallVec<[RtpPiece; 16]>) {
+        if raw_aac.is_empty() {
+            return;
         }
-
-        if let Some(f) = &self.on_packet_handler {
-            f(self.io.clone(), packet).await?;
-        }
-
+        let len = raw_aac.len();
+        let mut hdr = self.header.clone();
+        hdr.timestamp = timestamp;
         self.header.seq_number = self.header.seq_number.wrapping_add(1);
 
-        Ok(())
-    }
-
-    fn on_packet_handler(&mut self, f: OnRtpPacketFn) {
-        self.on_packet_handler = Some(f);
+        // RFC 3640 AU-Header-Section: 16-bit AU-headers-length (= 16 bits) + 13-bit AU-size + 3-bit AU-Index(0).
+        let prefix = smallvec![
+            0x00,
+            0x10,
+            ((len >> 5) & 0xFF) as u8,
+            ((len & 0x1F) << 3) as u8,
+        ];
+        out.push(RtpPiece {
+            header: hdr,
+            prefix,
+            payload: raw_aac.clone(),
+        });
     }
 }
 
-impl TRtpReceiverForRtcp for RtpAacPacker {
-    fn on_packet_for_rtcp_handler(&mut self, f: OnRtpPacketFn2) {
-        self.on_packet_for_rtcp_handler = Some(f);
-    }
-}
-
-#[derive(Default)]
+/// Zero-copy RFC 3640 (`AAC-hbr`) RTP depacketizer.
 pub struct RtpAacUnPacker {
-    on_frame_handler: Option<OnFrameFn>,
-    on_packet_for_rtcp_handler: Option<OnRtpPacketFn2>,
+    clock_rate: u32,
+    normalizer: TimelineNormalizer,
+    last_dts_us: Option<i64>,
 }
 
-// +---------+-----------+-----------+---------------+
-// | RTP     | AU Header | Auxiliary | Access Unit   |
-// | Header  | Section   | Section   | Data Section  |
-// +---------+-----------+-----------+---------------+
-// 	<----------RTP Packet Payload----------->
-//
-// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+- .. -+-+-+-+-+-+-+-+-+-+
-// |AU-headers-length|AU-header|AU-header|      |AU-header|padding|
-// |                 |   (1)   |   (2)   |      |   (n)   | bits  |
-// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+- .. -+-+-+-+-+-+-+-+-+-+
-
-// Au-headers-length 2 bytes
+impl Default for RtpAacUnPacker {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
 
 impl RtpAacUnPacker {
-    pub fn new() -> Self {
+    pub fn new(clock_rate: u32) -> Self {
         Self {
-            ..Default::default()
+            clock_rate: if clock_rate > 0 { clock_rate } else { 48_000 },
+            normalizer: TimelineNormalizer::new(),
+            last_dts_us: None,
         }
     }
-}
 
-#[async_trait]
-impl TUnPacker for RtpAacUnPacker {
-    async fn unpack(&mut self, reader: &mut BytesReader) -> Result<(), UnPackerError> {
-        let rtp_packet = RtpPacket::unmarshal(reader)?;
-
-        if let Some(f) = &self.on_packet_for_rtcp_handler {
-            f(rtp_packet.clone()).await;
+    pub fn unpack(
+        &mut self,
+        pkt: &RtpPacket,
+        out: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), UnPackerError> {
+        let payload = &pkt.payload;
+        if payload.len() < 4 {
+            return Err(UnPackerError::malformed("truncated rtp aac au-headers-length"));
         }
-
-        let mut reader_payload = BytesReader::new(rtp_packet.payload);
-
-        let au_headers_length = (reader_payload.read_u16::<BigEndian>()? + 7) / 8;
-        let au_header_length = 2;
-        let aus_number = au_headers_length / au_header_length;
-
-        let mut au_lengths = Vec::new();
-        for _ in 0..aus_number {
-            let au_length = (((reader_payload.read_u8()? as u16) << 8)
-                | ((reader_payload.read_u8()? as u16) & 0xF8)) as usize;
-            au_lengths.push(au_length / 8);
+        let au_headers_bits = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let au_headers_bytes = au_headers_bits.div_ceil(8);
+        if payload.len() < 2 + au_headers_bytes {
+            return Err(UnPackerError::malformed("truncated rtp aac au-header section"));
         }
+        let au_count = au_headers_bytes / 2;
+        let mut data_off = 2 + au_headers_bytes;
 
-        log::debug!(
-            "send audio : au_headers_length :{}, aus_number: {}, au_lengths: {:?}",
-            au_headers_length,
-            aus_number,
-            au_lengths,
-        );
-
-        for (i, item) in au_lengths.iter().enumerate() {
-            let au_data = reader_payload.read_bytes(*item)?;
-            if let Some(f) = &self.on_frame_handler {
-                f(FrameData::Audio {
-                    timestamp: rtp_packet.header.timestamp + i as u32 * 1024,
-                    data: au_data,
-                })?;
+        for i in 0..au_count {
+            let hdr_off = 2 + i * 2;
+            let au_hdr = u16::from_be_bytes([payload[hdr_off], payload[hdr_off + 1]]);
+            let au_size = (au_hdr >> 3) as usize;
+            if data_off + au_size > payload.len() {
+                return Err(UnPackerError::malformed("truncated rtp aac access unit"));
             }
+            if au_size > 0 {
+                let au_data = payload.slice(data_off..data_off + au_size);
+                let rtp_ts = pkt.header.timestamp.wrapping_add((i as u32) * 1024);
+                let norm_us = self.normalizer.normalize(rtp_ts, self.clock_rate);
+                let ts_us = match self.last_dts_us {
+                    Some(prev) if norm_us < prev => prev,
+                    _ => norm_us,
+                };
+                self.last_dts_us = Some(ts_us);
+                out.push(UnpackedItem::Frame(MediaFrame {
+                    dts_us: ts_us,
+                    pts_us: ts_us,
+                    payload: FramePayload::Audio {
+                        codec: AudioCodec::Aac,
+                        data: au_data,
+                    },
+                }));
+            }
+            data_off += au_size;
         }
 
         Ok(())
     }
-    fn on_frame_handler(&mut self, f: OnFrameFn) {
-        self.on_frame_handler = Some(f);
+}
+
+/// Zero-copy raw single-frame audio RTP packetizer (PCMA / PCMU / Opus).
+pub struct RtpRawAudioPacker {
+    header: RtpHeader,
+}
+
+impl RtpRawAudioPacker {
+    pub fn new(payload_type: u8, ssrc: u32, init_seq: u16) -> Self {
+        Self {
+            header: RtpHeader {
+                version: 2,
+                marker: 1,
+                payload_type,
+                seq_number: init_seq,
+                ssrc,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn pack_frame(&mut self, data: &Bytes, timestamp: u32, out: &mut SmallVec<[RtpPiece; 16]>) {
+        if data.is_empty() {
+            return;
+        }
+        let mut hdr = self.header.clone();
+        hdr.timestamp = timestamp;
+        self.header.seq_number = self.header.seq_number.wrapping_add(1);
+        out.push(RtpPiece {
+            header: hdr,
+            prefix: SmallVec::new(),
+            payload: data.clone(),
+        });
     }
 }
 
-impl TRtpReceiverForRtcp for RtpAacUnPacker {
-    fn on_packet_for_rtcp_handler(&mut self, f: OnRtpPacketFn2) {
-        self.on_packet_for_rtcp_handler = Some(f);
+/// Zero-copy raw single-frame audio RTP depacketizer (PCMA / PCMU / Opus).
+pub struct RtpRawAudioUnPacker {
+    codec: AudioCodec,
+    clock_rate: u32,
+    normalizer: TimelineNormalizer,
+    last_dts_us: Option<i64>,
+}
+
+impl RtpRawAudioUnPacker {
+    pub fn new(codec: AudioCodec, clock_rate: u32) -> Self {
+        Self {
+            codec,
+            clock_rate: clock_rate.max(1),
+            normalizer: TimelineNormalizer::new(),
+            last_dts_us: None,
+        }
+    }
+
+    pub fn unpack(&mut self, pkt: &RtpPacket, out: &mut SmallVec<[UnpackedItem; 4]>) {
+        if pkt.payload.is_empty() {
+            return;
+        }
+        let norm_us = self.normalizer.normalize(pkt.header.timestamp, self.clock_rate);
+        let ts_us = match self.last_dts_us {
+            Some(prev) if norm_us < prev => prev,
+            _ => norm_us,
+        };
+        self.last_dts_us = Some(ts_us);
+        out.push(UnpackedItem::Frame(MediaFrame {
+            dts_us: ts_us,
+            pts_us: ts_us,
+            payload: FramePayload::Audio {
+                codec: self.codec,
+                data: pkt.payload.clone(),
+            },
+        }));
     }
 }

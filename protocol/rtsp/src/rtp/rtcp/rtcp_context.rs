@@ -50,7 +50,7 @@ impl RtcpSource {
 
         if self.probation > 0 {
             /* packet is in sequence */
-            if seq == self.max_seq + 1 {
+            if seq == self.max_seq.wrapping_add(1) {
                 self.probation -= 1;
                 self.max_seq = seq;
                 if self.probation == 0 {
@@ -129,7 +129,7 @@ impl RtcpContext {
         RtcpContext {
             ssrc,
             source: RtcpSource {
-                max_seq: seq - 1,
+                max_seq: seq.wrapping_sub(1),
                 probation: MIN_SEQUENTIAL,
                 ..Default::default()
             },
@@ -165,13 +165,13 @@ impl RtcpContext {
 
     //int rtcp_report_block(struct rtp_member* sender, uint8_t* ptr, int bytes)
     fn gen_report_block(&mut self) -> ReportBlock {
-        let extend_max = self.source.cycles + self.source.max_seq as u32;
-        let expected = extend_max - self.source.base_seq + 1;
-        let lost = expected - self.source.received;
-        let expected_interval = expected - self.source.expected_prior;
+        let extend_max = self.source.cycles.wrapping_add(self.source.max_seq as u32);
+        let expected = extend_max.saturating_sub(self.source.base_seq).saturating_add(1);
+        let lost = expected.saturating_sub(self.source.received);
+        let expected_interval = expected.saturating_sub(self.source.expected_prior);
         self.source.expected_prior = expected;
 
-        let received_interval = self.source.received - self.source.received_prior;
+        let received_interval = self.source.received.saturating_sub(self.source.received_prior);
         self.source.received_prior = self.source.received;
         let lost_interval = expected_interval as i64 - received_interval as i64;
 
@@ -181,8 +181,8 @@ impl RtcpContext {
             ((lost_interval as u32) << 8) / expected_interval
         };
 
-        let delay = utils::current_time() - self.sr_clock_time;
-        let lsr = self.sr_ntp_lsr >> 8 & 0xFFFFFFFF;
+        let delay = utils::current_time().saturating_sub(self.sr_clock_time);
+        let lsr = (self.sr_ntp_lsr >> 8) & 0xFFFFFFFF;
         let dlsr = (delay as f64 / 1000000. * 65535.) as u32;
 
         ReportBlock {
@@ -234,13 +234,11 @@ impl RtcpContext {
         if self.last_rtp_clock == 0 {
             self.source.jitter = 0.;
         } else {
-            let mut d = ((rtp_clock - self.last_rtp_clock) * self.sample_rate as u64 / 1000000)
-                as i64
-                - (pkt.header.timestamp - self.last_rtp_timestamp) as i64;
-
-            if d < 0 {
-                d = -d;
-            }
+            let wall_ticks =
+                (rtp_clock.saturating_sub(self.last_rtp_clock) * self.sample_rate as u64 / 1_000_000)
+                    as i64;
+            let rtp_delta = (pkt.header.timestamp.wrapping_sub(self.last_rtp_timestamp) as i32) as i64;
+            let d = (wall_ticks - rtp_delta).abs();
             self.source.jitter += (d as f64 - self.source.jitter) / 16.;
         }
 

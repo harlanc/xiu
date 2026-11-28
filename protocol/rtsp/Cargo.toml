@@ -3,28 +3,36 @@ name = "xrtsp"
 version = "0.1.1"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
-rand = "0.10"
+async-trait = "0.1.89"
+base64 = "0.22.1"
 byteorder = "1.5.0"
-tokio = "1.49.0"
 bytes = "1.11.1"
-log = "0.4"
+chrono = "0.4"
 failure = "0.1.8"
+hex = "0.4.3"
 http = "1.4.0"
 indexmap = "2.13.0"
 lazy_static = "1.5.0"
-chrono = "0.4"
-async-trait = "0.1.89"
-base64 = "0.22.1"
-hex = "0.4.3"
+log = "0.4"
+rand = "0.10"
 serde_json = { version = "1", default-features = false, features = [
     "alloc",
     "raw_value",
     "std",
 ] }
+smallvec = "1.15.1"
+tokio = { version = "1.49.0", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 
 bytesio = { path = "../../library/bytesio/" }
-streamhub = { path = "../../library/streamhub/" }
 commonlib = { path = "../../library/common/" }
+streamhub = { path = "../../library/streamhub/" }
+xiu-core = { path = "../../library/core/" }
