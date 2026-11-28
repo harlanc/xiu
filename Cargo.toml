@@ -1,6 +1,7 @@
 [workspace]
 resolver = "1"
 members = [
+  "library/core",
   "protocol/rtmp",
   "protocol/httpflv",
   "protocol/hls",

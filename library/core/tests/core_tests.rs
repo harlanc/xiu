@@ -1,0 +1,221 @@
+use bytes::Bytes;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+use xiu_core::hub::{Hub, HubError};
+use xiu_core::io::{TimelineNormalizer, VectoredPacketQueue};
+use xiu_core::media::{
+    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, RtpMediaClock, StreamKey,
+    StreamKeyError, TimeError, VideoCodec, VideoCodecConfig,
+};
+use xiu_core::ring::{GopRingBuffer, LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
+
+fn make_video_frame(dts_us: i64, is_keyframe: bool, marker: u8) -> Arc<MediaFrame> {
+    let unit = Bytes::from(vec![marker; 16]);
+    Arc::new(MediaFrame {
+        dts_us,
+        pts_us: dts_us,
+        payload: FramePayload::Video {
+            codec: VideoCodec::H264,
+            is_keyframe,
+            total_bytes: unit.len(),
+            units: Arc::from([unit]),
+        },
+    })
+}
+
+fn make_audio_frame(dts_us: i64) -> Arc<MediaFrame> {
+    Arc::new(MediaFrame {
+        dts_us,
+        pts_us: dts_us,
+        payload: FramePayload::Audio {
+            codec: AudioCodec::Aac,
+            data: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
+        },
+    })
+}
+
+#[test]
+fn stream_key_validation_blocks_path_traversal() {
+    let key = StreamKey::from_path("/live/camera_01/").unwrap();
+    assert_eq!(key.app(), "live");
+    assert_eq!(key.stream(), "camera_01");
+    assert_eq!(key.to_string(), "live/camera_01");
+
+    assert_eq!(StreamKey::new("..", "test"), Err(StreamKeyError::InvalidSegment));
+    assert_eq!(StreamKey::new("live", "."), Err(StreamKeyError::InvalidSegment));
+    assert_eq!(StreamKey::new("", "test"), Err(StreamKeyError::InvalidSegment));
+    assert_eq!(StreamKey::new("live", "%2e%2e"), Err(StreamKeyError::InvalidCharacter));
+    assert_eq!(StreamKey::new("live", "a\\b"), Err(StreamKeyError::InvalidCharacter));
+    assert_eq!(StreamKey::new("live", "a/b"), Err(StreamKeyError::InvalidCharacter));
+    assert_eq!(StreamKey::new("live", "a?token=1"), Err(StreamKeyError::InvalidCharacter));
+    assert_eq!(StreamKey::from_path("only_one_segment"), Err(StreamKeyError::InvalidFormat));
+}
+
+#[test]
+fn exact_audio_and_video_clock_conversion_and_rtp_wrap() {
+    for rate in [44_100_u32, 48_000, 90_000] {
+        let clock = Rational::new(1, rate).unwrap();
+        assert_eq!(Rational::checked_rescale(i64::from(rate), clock, Rational::MS), Ok(1000));
+    }
+    let c44k = Rational::new(1, 44_100).unwrap();
+    assert_eq!(Rational::checked_rescale(44, c44k, Rational::MS), Ok(1));
+    assert_eq!(Rational::checked_rescale(-44, c44k, Rational::MS), Ok(-1));
+
+    let c90k = Rational::MPEG_90K;
+    assert_eq!(Rational::checked_rescale(9_000, c90k, Rational::MS), Ok(100));
+    assert_eq!(Rational::checked_rescale(6_000, c90k, Rational::MS), Ok(67));
+    assert_eq!(
+        Rational::checked_rescale(i64::MAX, Rational::new(u32::MAX, 1).unwrap(), Rational::MS),
+        Err(TimeError::Overflow)
+    );
+
+    let mut clock = RtpMediaClock::default();
+    assert_eq!(clock.milliseconds(u32::MAX - 89, 90_000), Ok(0));
+    assert_eq!(clock.milliseconds(90, 90_000), Ok(2));
+    assert_eq!(clock.milliseconds(0, 90_000), Ok(1));
+    assert_eq!(clock.milliseconds(180, 90_000), Ok(3));
+    assert_eq!(RtpMediaClock::default().milliseconds(180, 90_000), Ok(0));
+}
+
+#[test]
+fn timeline_normalizer_handles_wrap_and_discontinuity() {
+    let mut norm = TimelineNormalizer::new();
+    assert_eq!(norm.normalize(u32::MAX - 39, 1_000), 0);
+    assert_eq!(norm.normalize(0, 1_000), 40_000);
+    // Slight A/V interleave (-17ms) preserves exact lip-sync without triggering discontinuity reset
+    assert_eq!(norm.normalize(u32::MAX - 16, 1_000), 23_000);
+    // Large forward jump (+60s) smooths to last_out + 1ms
+    let smoothed = norm.normalize(60_000, 1_000);
+    assert_eq!(smoothed, 41_000);
+    assert_eq!(norm.normalize(60_040, 1_000), 81_000);
+}
+
+#[tokio::test]
+async fn gop_ring_instant_gop_and_slow_consumer_keyframe_jump() {
+    let ring = GopRingBuffer::new(16);
+    ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
+        pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),
+        width: 64,
+        height: 64,
+    });
+    ring.set_audio_config(AudioCodecConfig::Aac {
+        asc: Bytes::from_static(&[0x11, 0x90]),
+        sample_rate: 48_000,
+        channels: 2,
+    });
+
+    // Push GOP #1 at seq 0..4, GOP #2 at seq 4..7
+    ring.push(make_video_frame(0, true, 1));
+    ring.push(make_audio_frame(10_000));
+    ring.push(make_video_frame(40_000, false, 2));
+    ring.push(make_video_frame(80_000, false, 3));
+    ring.push(make_video_frame(120_000, true, 10));
+    ring.push(make_video_frame(160_000, false, 11));
+
+    let mut reader = ring.subscribe(LagPolicy::LiveSmooth { initial_gops: 1 });
+    assert_eq!(ring.reader_count(), 1);
+
+    // First batch delivers current TrackCatalog snapshot
+    match reader.next_batch(8).await {
+        ReadBatch::TracksUpdated(cat) => {
+            assert!(cat.video.is_some());
+            assert!(cat.audio.is_some());
+            assert_eq!(cat.version, 2);
+        }
+        other => panic!("expected TracksUpdated, got {other:?}"),
+    }
+
+    // Second batch starts immediately at latest keyframe (marker 10, dts 120_000)
+    match reader.next_batch(8).await {
+        ReadBatch::Frames { items, skipped } => {
+            assert_eq!(skipped, 0);
+            assert_eq!(items.len(), 2);
+            assert!(items[0].is_video_keyframe());
+            assert_eq!(items[0].dts_us, 120_000);
+        }
+        other => panic!("expected Frames, got {other:?}"),
+    }
+
+    // Overflow ring while reader lags -> reader jumps to newest GOP keyframe
+    for i in 0..18 {
+        let is_key = i == 15;
+        ring.push(make_video_frame(200_000 + i * 40_000, is_key, 50 + i as u8));
+    }
+
+    match reader.next_batch(8).await {
+        ReadBatch::Frames { items, skipped } => {
+            assert!(skipped > 0);
+            assert!(items[0].is_video_keyframe());
+            assert_eq!(items[0].dts_us, 200_000 + 15 * 40_000);
+        }
+        other => panic!("expected jumped Frames, got {other:?}"),
+    }
+
+    ring.close();
+    // Drain remaining frames then verify Closed
+    loop {
+        match reader.next_batch(8).await {
+            ReadBatch::Frames { .. } => continue,
+            ReadBatch::Closed => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drop(reader);
+    assert_eq!(ring.reader_count(), 0);
+}
+
+#[tokio::test]
+async fn hub_generation_guard_prevents_stale_drop_from_evicting_reconnected_stream() {
+    let hub = Hub::new();
+    let key = StreamKey::new("live", "reconnect").unwrap();
+
+    let guard_old = hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await.unwrap();
+    let old_gen = guard_old.stream.generation;
+
+    // Duplicate publish while active is rejected
+    assert!(matches!(
+        hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await,
+        Err(HubError::AlreadyPublished(_))
+    ));
+
+    drop(guard_old);
+    assert!(hub.get(&key).is_none());
+
+    // Reconnect publishes a new generation
+    let guard_new = hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await.unwrap();
+    assert!(guard_new.stream.generation > old_gen);
+    assert!(hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 }).is_some());
+
+    drop(guard_new);
+    assert!(hub.get(&key).is_none());
+}
+
+#[tokio::test]
+async fn vectored_packet_queue_flushes_all_slices_across_partial_writes() {
+    let (mut client, mut server) = tokio::io::duplex(64);
+    let mut queue = VectoredPacketQueue::new();
+    for i in 0..80_u8 {
+        queue.push(Bytes::from(vec![i; 17]));
+    }
+    let expected_len = 80 * 17;
+    assert_eq!(queue.queued_bytes(), expected_len);
+
+    let reader_task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        received
+    });
+
+    let written = queue.flush_vectored(&mut client, Duration::from_secs(2)).await.unwrap();
+    drop(client);
+
+    assert_eq!(written, expected_len);
+    assert!(queue.is_empty());
+    let received = reader_task.await.unwrap();
+    assert_eq!(received.len(), expected_len);
+    assert_eq!(&received[0..17], &[0_u8; 17]);
+    assert_eq!(&received[79 * 17..80 * 17], &[79_u8; 17]);
+}

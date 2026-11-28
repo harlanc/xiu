@@ -1,13 +1,16 @@
 use streamhub::define::StreamHubEventSender;
+use xiu_core::hub::Hub;
 
 use super::session::server_session;
 use commonlib::auth::Auth;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::Error;
 use tokio::net::TcpListener;
 
 pub struct RtmpServer {
     address: String,
+    hub: Arc<Hub>,
     event_producer: StreamHubEventSender,
     gop_num: usize,
     gop_max_frame_num: Option<usize>,
@@ -17,6 +20,7 @@ pub struct RtmpServer {
 impl RtmpServer {
     pub fn new(
         address: String,
+        hub: Arc<Hub>,
         event_producer: StreamHubEventSender,
         gop_num: usize,
         gop_max_frame_num: Option<usize>,
@@ -24,6 +28,7 @@ impl RtmpServer {
     ) -> Self {
         Self {
             address,
+            hub,
             event_producer,
             gop_num,
             gop_max_frame_num,
@@ -39,10 +44,10 @@ impl RtmpServer {
 
         loop {
             let (tcp_stream, _) = listener.accept().await?;
-            //tcp_stream.set_keepalive(Some(Duration::from_secs(30)))?;
 
             let mut session = server_session::ServerSession::new(
                 tcp_stream,
+                Arc::clone(&self.hub),
                 self.event_producer.clone(),
                 self.gop_num,
                 self.gop_max_frame_num,
