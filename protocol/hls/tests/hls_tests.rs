@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hls::config::HlsRemuxerConfig;
+use hls::config::{HlsRemuxerConfig, HlsTriggerMode};
 use hls::remuxer::HlsManager;
-use xiu_core::hub::{HlsTriggerMode, Hub};
+use xiu_core::hub::Hub;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey, VideoCodec, VideoCodecConfig,
 };

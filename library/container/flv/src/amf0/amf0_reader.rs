@@ -165,7 +165,7 @@ impl Amf0Reader {
             let val = self.read_any()?;
             properties.push(val);
         }
-         
+
         Ok(Amf0ValueType::StrictArray(properties))
     }
 
@@ -389,11 +389,13 @@ mod tests {
         // Format: [0x0a, length_bytes, element1_marker, element1_data, element2_marker, element2_data, ...]
         // This test includes: Number(42.0), String("hello"), Null
         let data: [u8; 23] = [
-            0x0a,                                          // STRICT_ARRAY marker
-            0x00, 0x00, 0x00, 0x03,                        // length = 3
-            0x00, 0x40, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // NUMBER marker + 42.0 (1+8 bytes)
-            0x02, 0x00, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, // STRING marker + "hello" (1+2+5 bytes)
-            0x05,                                          // NULL marker
+            0x0a, // STRICT_ARRAY marker
+            0x00, 0x00, 0x00, 0x03, // length = 3
+            0x00, 0x40, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, // NUMBER marker + 42.0 (1+8 bytes)
+            0x02, 0x00, 0x05, 0x68, 0x65, 0x6c, 0x6c,
+            0x6f, // STRING marker + "hello" (1+2+5 bytes)
+            0x05, // NULL marker
         ];
 
         let mut bytes_reader = BytesReader::new(BytesMut::new());
@@ -403,10 +405,11 @@ mod tests {
         let strict_array = amf_reader.read_any().unwrap();
 
         // Build expected IndexMap with string keys for array indices
-        let mut expected = Vec::with_capacity(3);
-        expected.push(Amf0ValueType::Number(42.0));
-        expected.push(Amf0ValueType::UTF8String(String::from("hello")));
-        expected.push(Amf0ValueType::Null);
+        let expected = vec![
+            Amf0ValueType::Number(42.0),
+            Amf0ValueType::UTF8String(String::from("hello")),
+            Amf0ValueType::Null,
+        ];
 
         assert_eq!(strict_array, Amf0ValueType::StrictArray(expected));
     }

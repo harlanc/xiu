@@ -19,14 +19,14 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtmp-auto-pull-") as folder:
     downstream_dir = root / "downstream"
     upstream_dir.mkdir()
     downstream_dir.mkdir()
-    common = '[httpapi]\nenabled = false\n[authsecret]\nkey = ""\npassword = ""\n[log]\nlevel = "info"\n'
+    common = '[log]\nlevel = "info"\n'
     (upstream_dir / "xiu.toml").write_text(
-        f"[rtmp]\nenabled = true\nport = {upstream_rtmp}\n" + common
+        f"[rtmp]\nport = {upstream_rtmp}\n" + common
     )
     (downstream_dir / "xiu.toml").write_text(
-        f"[rtmp]\nenabled = true\nport = {downstream_rtmp}\n"
-        f"[rtmp.pull]\nenabled = true\naddress = \"127.0.0.1\"\nport = {upstream_rtmp}\n"
-        f"[httpflv]\nenabled = true\nport = {downstream_flv}\n" + common
+        f"[rtmp]\nport = {downstream_rtmp}\n"
+        f'[rtmp.pull]\naddress = "127.0.0.1"\nport = {upstream_rtmp}\n'
+        f"[httpflv]\nport = {downstream_flv}\n" + common
     )
     with (root / "upstream.log").open("w+") as upstream_log, (root / "downstream.log").open("w+") as downstream_log, (root / "push.log").open("w+") as push_log:
         upstream = subprocess.Popen([str(XIU), "-c", str(upstream_dir / "xiu.toml")], cwd=upstream_dir, stdout=upstream_log, stderr=subprocess.STDOUT)

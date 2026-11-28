@@ -43,7 +43,9 @@ mod tests {
         // Convert the timestamp string into an i64
         let timestamp = "1524820690".parse::<i64>().unwrap();
         // Create a NaiveDateTime from the timestamp
-        let naive = chrono::DateTime::from_timestamp(timestamp, 0).unwrap().naive_utc();
+        let naive = chrono::DateTime::from_timestamp(timestamp, 0)
+            .unwrap()
+            .naive_utc();
         // Create a normal DateTime from the NaiveDateTime
         let datetime: DateTime<Utc> = Utc.from_utc_datetime(&naive);
         // Format the datetime how you want
@@ -62,8 +64,6 @@ mod tests {
         println!("{newdate}");
         println!("{cur_number}");
     }
-
-
 
     // #[test]
     // fn test_job_scheduler_ng() {

@@ -1,34 +1,33 @@
-#![allow(non_local_definitions)]
 use {
     bytesio::bytes_errors::{BytesReadError, BytesWriteError},
-    failure::{Backtrace, Fail},
-    std::fmt,
-    std::io::Error,
+    std::{fmt, io::Error},
 };
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum MpegTsErrorValue {
-    #[fail(display = "bytes read error")]
     BytesReadError(BytesReadError),
-
-    #[fail(display = "bytes write error")]
     BytesWriteError(BytesWriteError),
-
-    #[fail(display = "io error")]
     IOError(Error),
-
-    #[fail(display = "program number exists")]
     ProgramNumberExists,
-
-    #[fail(display = "pmt count execeed")]
     PmtCountExeceed,
-
-    #[fail(display = "stream count execeed")]
     StreamCountExeceed,
-
-    #[fail(display = "stream not found")]
     StreamNotFound,
 }
+
+impl fmt::Display for MpegTsErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
+            Self::IOError(e) => write!(f, "io error: {e}"),
+            Self::ProgramNumberExists => f.write_str("program number exists"),
+            Self::PmtCountExeceed => f.write_str("pmt count execeed"),
+            Self::StreamCountExeceed => f.write_str("stream count execeed"),
+            Self::StreamNotFound => f.write_str("stream not found"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MpegTsError {
     pub value: MpegTsErrorValue,
@@ -36,7 +35,7 @@ pub struct MpegTsError {
 
 impl From<BytesReadError> for MpegTsError {
     fn from(error: BytesReadError) -> Self {
-        MpegTsError {
+        Self {
             value: MpegTsErrorValue::BytesReadError(error),
         }
     }
@@ -44,7 +43,7 @@ impl From<BytesReadError> for MpegTsError {
 
 impl From<BytesWriteError> for MpegTsError {
     fn from(error: BytesWriteError) -> Self {
-        MpegTsError {
+        Self {
             value: MpegTsErrorValue::BytesWriteError(error),
         }
     }
@@ -52,24 +51,16 @@ impl From<BytesWriteError> for MpegTsError {
 
 impl From<Error> for MpegTsError {
     fn from(error: Error) -> Self {
-        MpegTsError {
+        Self {
             value: MpegTsErrorValue::IOError(error),
         }
     }
 }
 
 impl fmt::Display for MpegTsError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for MpegTsError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for MpegTsError {}

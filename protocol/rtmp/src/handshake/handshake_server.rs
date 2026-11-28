@@ -5,17 +5,13 @@ use {
     },
     byteorder::BigEndian,
     bytes::BytesMut,
-    bytesio::{
-        bytes_reader::BytesReader, bytes_writer::AsyncBytesWriter, bytes_writer::BytesWriter,
-        bytesio::TNetIO,
-    },
-    std::sync::Arc,
-    tokio::sync::Mutex,
+    bytesio::{bytes_reader::BytesReader, bytes_writer::BytesWriter},
+    tokio::io::{AsyncWrite, AsyncWriteExt},
 };
 
 pub struct SimpleHandshakeServer {
     pub reader: BytesReader,
-    pub writer: AsyncBytesWriter,
+    pub writer: BytesWriter,
     pub state: ServerHandshakeState,
 
     c1_bytes: BytesMut,
@@ -24,18 +20,24 @@ pub struct SimpleHandshakeServer {
 
 pub struct ComplexHandshakeServer {
     pub reader: BytesReader,
-    pub writer: AsyncBytesWriter,
+    pub writer: BytesWriter,
     pub state: ServerHandshakeState,
 
     c1_digest: BytesMut,
     c1_timestamp: u32,
 }
 
+impl Default for SimpleHandshakeServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimpleHandshakeServer {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+    pub fn new() -> Self {
         Self {
             reader: BytesReader::new(BytesMut::new()),
-            writer: AsyncBytesWriter::new(io),
+            writer: BytesWriter::new(),
             state: ServerHandshakeState::ReadC0C1,
 
             c1_bytes: BytesMut::new(),
@@ -46,7 +48,10 @@ impl SimpleHandshakeServer {
         self.reader.extend_from_slice(data);
     }
 
-    pub async fn handshake(&mut self) -> Result<(), HandshakeError> {
+    pub async fn handshake<W: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut W,
+    ) -> Result<(), HandshakeError> {
         loop {
             match self.state {
                 ServerHandshakeState::ReadC0C1 => {
@@ -61,7 +66,9 @@ impl SimpleHandshakeServer {
                     self.write_s0()?;
                     self.write_s1()?;
                     self.write_s2()?;
-                    self.writer.flush().await?;
+                    let out = self.writer.extract_current_bytes();
+                    io.write_all(&out).await?;
+                    io.flush().await?;
                     self.state = ServerHandshakeState::ReadC2;
                     break;
                 }
@@ -83,11 +90,17 @@ impl SimpleHandshakeServer {
     }
 }
 
+impl Default for ComplexHandshakeServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ComplexHandshakeServer {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+    pub fn new() -> Self {
         Self {
             reader: BytesReader::new(BytesMut::new()),
-            writer: AsyncBytesWriter::new(io),
+            writer: BytesWriter::new(),
             state: ServerHandshakeState::ReadC0C1,
 
             c1_digest: BytesMut::new(),
@@ -99,7 +112,10 @@ impl ComplexHandshakeServer {
         self.reader.extend_from_slice(data);
     }
 
-    pub async fn handshake(&mut self) -> Result<(), HandshakeError> {
+    pub async fn handshake<W: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut W,
+    ) -> Result<(), HandshakeError> {
         loop {
             match self.state {
                 ServerHandshakeState::ReadC0C1 => {
@@ -114,7 +130,9 @@ impl ComplexHandshakeServer {
                     self.write_s0()?;
                     self.write_s1()?;
                     self.write_s2()?;
-                    self.writer.flush().await?;
+                    let out = self.writer.extract_current_bytes();
+                    io.write_all(&out).await?;
+                    io.flush().await?;
                     log::info!("[ S->C ] [complex handshake] write S0S1S2 finish");
                     self.state = ServerHandshakeState::ReadC2;
                     break;
@@ -274,11 +292,17 @@ pub struct HandshakeServer {
     saved_data: BytesMut,
 }
 
+impl Default for HandshakeServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandshakeServer {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+    pub fn new() -> Self {
         Self {
-            simple_handshaker: SimpleHandshakeServer::new(io.clone()),
-            complex_handshaker: ComplexHandshakeServer::new(io),
+            simple_handshaker: SimpleHandshakeServer::new(),
+            complex_handshaker: ComplexHandshakeServer::new(),
             is_complex: true,
 
             saved_data: BytesMut::new(),
@@ -308,25 +332,22 @@ impl HandshakeServer {
             false => self.simple_handshaker.reader.get_remaining_bytes(),
         }
     }
-    pub async fn handshake(&mut self) -> Result<(), HandshakeError> {
+    pub async fn handshake<W: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut W,
+    ) -> Result<(), HandshakeError> {
         match self.is_complex {
             true => {
-                let result = self.complex_handshaker.handshake().await;
-                match result {
-                    Ok(_) => {
-                        //println!("Complex handshake is successfully!!")
-                    }
-                    Err(err) => {
-                        log::warn!("complex handshake failed.. err:{}", err);
-                        self.is_complex = false;
-                        let data = self.saved_data.clone();
-                        self.extend_data(&data[..]);
-                        self.simple_handshaker.handshake().await?;
-                    }
+                if let Err(err) = self.complex_handshaker.handshake(io).await {
+                    log::warn!("complex handshake failed.. err:{err}");
+                    self.is_complex = false;
+                    let data = self.saved_data.clone();
+                    self.extend_data(&data[..]);
+                    self.simple_handshaker.handshake(io).await?;
                 }
             }
             false => {
-                self.simple_handshaker.handshake().await?;
+                self.simple_handshaker.handshake(io).await?;
             }
         }
 

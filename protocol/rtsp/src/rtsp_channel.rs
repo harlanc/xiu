@@ -3,9 +3,7 @@ use crate::rtp::rtcp::rtcp_context::RtcpContext;
 use crate::rtp::rtcp::rtcp_header::RtcpHeader;
 use crate::rtp::rtcp::rtcp_sr::RtcpSenderReport;
 use crate::rtp::rtcp::{RTCP_RR, RTCP_SR};
-use crate::rtp::rtp_aac::{
-    RtpAacPacker, RtpAacUnPacker, RtpRawAudioPacker, RtpRawAudioUnPacker,
-};
+use crate::rtp::rtp_aac::{RtpAacPacker, RtpAacUnPacker, RtpRawAudioPacker, RtpRawAudioUnPacker};
 use crate::rtp::rtp_h264::{RtpH264Packer, RtpH264UnPacker};
 use crate::rtp::rtp_h265::{RtpH265Packer, RtpH265UnPacker};
 use crate::rtp::utils::{Marshal, Unmarshal, UnpackedItem};
@@ -84,7 +82,12 @@ impl RtpChannel {
             ),
         };
 
-        Self { codec_info, ssrc, packer, unpacker }
+        Self {
+            codec_info,
+            ssrc,
+            packer,
+            unpacker,
+        }
     }
 
     pub fn seed_video_config(&mut self, cfg: &VideoCodecConfig) {
@@ -152,8 +155,9 @@ impl RtpChannel {
             RtpPacker::H265(p) => {
                 if is_keyframe {
                     if let Some(VideoCodecConfig::H265 { vps, sps, pps, .. }) = video_cfg {
-                        let has_vps =
-                            units.iter().any(|u| !u.is_empty() && ((u[0] >> 1) & 0x3F) == 32);
+                        let has_vps = units
+                            .iter()
+                            .any(|u| !u.is_empty() && ((u[0] >> 1) & 0x3F) == 32);
                         if !has_vps && !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
                             let mut with_hdrs: SmallVec<[Bytes; 12]> =
                                 SmallVec::with_capacity(3 + units.len());

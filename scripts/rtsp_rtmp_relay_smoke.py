@@ -20,14 +20,14 @@ with tempfile.TemporaryDirectory(prefix="xiu-relay-smoke-") as folder:
     target_dir = root / "target"
     source_dir.mkdir()
     target_dir.mkdir()
-    common = '[httpapi]\nenabled = false\n[authsecret]\nkey = ""\npassword = ""\n[log]\nlevel = "info"\n'
+    common = '[log]\nlevel = "info"\n'
     (source_dir / "xiu.toml").write_text(
-        f'[rtsp]\nenabled = true\nport = {rtsp}\nrelay_enabled = false\n'
-        f'[rtmp]\nenabled = true\nport = {source_rtmp}\n'
-        f'[[rtmp.push]]\nenabled = true\naddress = "127.0.0.1"\nport = {target_rtmp}\n' + common
+        f'[rtsp]\nport = {rtsp}\n'
+        f'[rtmp]\nport = {source_rtmp}\n'
+        f'[[rtmp.push]]\naddress = "127.0.0.1"\nport = {target_rtmp}\n' + common
     )
     (target_dir / "xiu.toml").write_text(
-        f'[rtmp]\nenabled = true\nport = {target_rtmp}\n' + common
+        f'[rtmp]\nport = {target_rtmp}\n' + common
     )
     with (source_dir / "server.log").open("w+") as source_log, (target_dir / "server.log").open("w+") as target_log, (root / "push.log").open("w+") as push_log:
         target = subprocess.Popen([str(XIU), "-c", str(target_dir / "xiu.toml")], cwd=target_dir, stdout=target_log, stderr=subprocess.STDOUT)

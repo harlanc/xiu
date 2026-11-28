@@ -33,7 +33,10 @@ pub struct RtpPacket {
 
 impl RtpPacket {
     pub fn new(header: RtpHeader) -> Self {
-        Self { header, ..Default::default() }
+        Self {
+            header,
+            ..Default::default()
+        }
     }
 
     /// Zero-copy parse of a raw RTP datagram / interleaved frame into `RtpPacket`.
@@ -64,7 +67,12 @@ impl RtpPacket {
         }
         let mut csrcs = Vec::with_capacity(cc as usize);
         for _ in 0..cc {
-            csrcs.push(u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]));
+            csrcs.push(u32::from_be_bytes([
+                raw[pos],
+                raw[pos + 1],
+                raw[pos + 2],
+                raw[pos + 3],
+            ]));
             pos += 4;
         }
 

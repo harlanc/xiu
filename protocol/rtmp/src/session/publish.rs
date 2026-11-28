@@ -3,7 +3,10 @@ use bytesio::bytes_reader::BytesReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use xflv::amf0::{amf0_reader::Amf0Reader, amf0_to_json, Amf0ValueType};
-use xiu_codec::{aac::parse_asc_with_fallback, h264::parse_avcc, h265::parse_hvcc, nalu::split_length_prefixed_nalus};
+use xiu_codec::{
+    aac::parse_asc_with_fallback, h264::parse_avcc, h265::parse_hvcc,
+    nalu::split_length_prefixed_nalus,
+};
 use xiu_core::hub::{Hub, PublisherGuard};
 use xiu_core::io::TimelineNormalizer;
 use xiu_core::media::{
@@ -47,6 +50,11 @@ impl RtmpPublisher {
             hevc_nalu_len_size: 4,
             g711_configured: false,
         })
+    }
+
+    #[inline]
+    pub fn stream(&self) -> &Arc<xiu_core::hub::Stream> {
+        &self.guard.stream
     }
 
     pub fn on_meta_data(&mut self, raw: Bytes, timestamp: u32) {
@@ -98,11 +106,14 @@ impl RtmpPublisher {
                     if let Some((sample_rate, channels)) =
                         parse_asc_with_fallback(&body, fallback_ch)
                     {
-                        self.guard.stream.ring.set_audio_config(AudioCodecConfig::Aac {
-                            asc: body,
-                            sample_rate,
-                            channels,
-                        });
+                        self.guard
+                            .stream
+                            .ring
+                            .set_audio_config(AudioCodecConfig::Aac {
+                                asc: body,
+                                sample_rate,
+                                channels,
+                            });
                     }
                 } else if pkt_type == 1 && !body.is_empty() {
                     let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
@@ -120,17 +131,24 @@ impl RtmpPublisher {
                 let is_alaw = sound_format == 7;
                 let channels = if sound_type == 1 { 2 } else { 1 };
                 if !self.g711_configured {
-                    self.guard.stream.ring.set_audio_config(AudioCodecConfig::G711 {
-                        is_alaw,
-                        sample_rate: 8_000,
-                        channels,
-                    });
+                    self.guard
+                        .stream
+                        .ring
+                        .set_audio_config(AudioCodecConfig::G711 {
+                            is_alaw,
+                            sample_rate: 8_000,
+                            channels,
+                        });
                     self.g711_configured = true;
                 }
                 let body = raw.slice(1..);
                 if !body.is_empty() {
                     let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-                    let codec = if is_alaw { AudioCodec::Pcma } else { AudioCodec::Pcmu };
+                    let codec = if is_alaw {
+                        AudioCodec::Pcma
+                    } else {
+                        AudioCodec::Pcmu
+                    };
                     self.guard.stream.ring.push(Arc::new(MediaFrame {
                         dts_us,
                         pts_us: dts_us,
@@ -177,12 +195,15 @@ impl RtmpPublisher {
                 if pkt_type == 0 {
                     if let Some((len_size, sps, pps, width, height)) = parse_avcc(&body) {
                         self.avc_nalu_len_size = len_size;
-                        self.guard.stream.ring.set_video_config(VideoCodecConfig::H264 {
-                            sps,
-                            pps,
-                            width,
-                            height,
-                        });
+                        self.guard
+                            .stream
+                            .ring
+                            .set_video_config(VideoCodecConfig::H264 {
+                                sps,
+                                pps,
+                                width,
+                                height,
+                            });
                     }
                 } else if pkt_type == 1 {
                     self.push_length_prefixed_video(
@@ -199,13 +220,16 @@ impl RtmpPublisher {
                 if pkt_type == 0 {
                     if let Some((len_size, vps, sps, pps)) = parse_hvcc(&body) {
                         self.hevc_nalu_len_size = len_size;
-                        self.guard.stream.ring.set_video_config(VideoCodecConfig::H265 {
-                            vps,
-                            sps,
-                            pps,
-                            width: 0,
-                            height: 0,
-                        });
+                        self.guard
+                            .stream
+                            .ring
+                            .set_video_config(VideoCodecConfig::H265 {
+                                vps,
+                                sps,
+                                pps,
+                                width: 0,
+                                height: 0,
+                            });
                     }
                 } else if pkt_type == 1 {
                     self.push_length_prefixed_video(

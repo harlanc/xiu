@@ -1,14 +1,9 @@
 use {
-    super::{
-        bytes_errors::{BytesWriteError, BytesWriteErrorValue},
-        bytesio::TNetIO,
-    },
+    super::bytes_errors::{BytesWriteError, BytesWriteErrorValue},
     byteorder::{ByteOrder, WriteBytesExt},
     bytes::BytesMut,
-    rand,
     rand::RngExt,
-    std::{io::Write, sync::Arc, time::Duration},
-    tokio::{sync::Mutex, time::timeout},
+    std::io::Write,
 };
 
 pub struct BytesWriter {
@@ -148,86 +143,6 @@ impl BytesWriter {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-pub struct AsyncBytesWriter {
-    pub bytes_writer: BytesWriter,
-    pub io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-}
-
-impl AsyncBytesWriter {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
-        Self {
-            bytes_writer: BytesWriter::new(),
-            io,
-        }
-    }
-
-    pub fn write_u8(&mut self, byte: u8) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_u8(byte)
-    }
-
-    pub fn write_u16<T: ByteOrder>(&mut self, bytes: u16) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_u16::<T>(bytes)
-    }
-
-    pub fn write_u24<T: ByteOrder>(&mut self, bytes: u32) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_u24::<T>(bytes)
-    }
-
-    pub fn write_u32<T: ByteOrder>(&mut self, bytes: u32) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_u32::<T>(bytes)
-    }
-
-    pub fn write_f64<T: ByteOrder>(&mut self, bytes: f64) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_f64::<T>(bytes)
-    }
-
-    pub fn write(&mut self, buf: &[u8]) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write(buf)
-    }
-
-    pub fn write_random_bytes(&mut self, length: u32) -> Result<(), BytesWriteError> {
-        self.bytes_writer.write_random_bytes(length)
-    }
-
-    pub fn extract_current_bytes(&mut self) -> BytesMut {
-        self.bytes_writer.extract_current_bytes()
-    }
-
-    pub async fn flush(&mut self) -> Result<(), BytesWriteError> {
-        self.io
-            .lock()
-            .await
-            .write(self.bytes_writer.bytes.clone().into())
-            .await?;
-        self.bytes_writer.bytes.clear();
-        Ok(())
-    }
-
-    pub async fn flush_timeout(&mut self, duration: Duration) -> Result<(), BytesWriteError> {
-        let message = timeout(
-            duration,
-            self.io
-                .lock()
-                .await
-                .write(self.bytes_writer.bytes.clone().into()),
-        )
-        .await;
-
-        match message {
-            Ok(_) => {
-                self.bytes_writer.bytes.clear();
-            }
-            Err(_) => {
-                return Err(BytesWriteError {
-                    value: BytesWriteErrorValue::Timeout,
-                })
-            }
-        }
-
-        Ok(())
     }
 }
 

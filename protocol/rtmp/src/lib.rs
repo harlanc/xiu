@@ -1,13 +1,3 @@
-extern crate byteorder;
-extern crate bytes;
-extern crate bytesio;
-extern crate chrono;
-extern crate failure;
-extern crate hmac;
-extern crate rand;
-extern crate sha2;
-extern crate tokio;
-
 pub mod chunk;
 pub mod config;
 pub mod handshake;

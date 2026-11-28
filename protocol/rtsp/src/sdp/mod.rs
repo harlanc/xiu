@@ -1,9 +1,9 @@
 pub mod fmtp;
 pub mod rtpmap;
 
+use crate::global_trait::{Marshal, Unmarshal};
 use base64::{engine::general_purpose, Engine as _};
 use bytes::{Bytes, BytesMut};
-use crate::global_trait::{Marshal, Unmarshal};
 use rtpmap::RtpMap;
 use std::collections::HashMap;
 use xiu_core::media::{AudioCodecConfig, VideoCodecConfig};
@@ -208,10 +208,8 @@ impl Unmarshal for Sdp {
                                 }
                                 "fmtp" => {
                                     if !cur_media.rtpmap.encoding_name.is_empty() {
-                                        cur_media.fmtp = Fmtp::new(
-                                            &cur_media.rtpmap.encoding_name,
-                                            attr_value,
-                                        );
+                                        cur_media.fmtp =
+                                            Fmtp::new(&cur_media.rtpmap.encoding_name, attr_value);
                                     } else {
                                         deferred_fmtp.push((media_idx, attr_value.to_string()));
                                     }
@@ -245,10 +243,26 @@ impl Unmarshal for Sdp {
 
 impl Marshal for Sdp {
     fn marshal(&self) -> String {
-        let origin = if self.origin.is_empty() { "- 0 1 IN IP4 0.0.0.0" } else { &self.origin };
-        let session = if self.session.is_empty() { "xiu" } else { &self.session };
-        let conn = if self.connection.is_empty() { "IN IP4 0.0.0.0" } else { &self.connection };
-        let timing = if self.timing.is_empty() { "0 0" } else { &self.timing };
+        let origin = if self.origin.is_empty() {
+            "- 0 1 IN IP4 0.0.0.0"
+        } else {
+            &self.origin
+        };
+        let session = if self.session.is_empty() {
+            "xiu"
+        } else {
+            &self.session
+        };
+        let conn = if self.connection.is_empty() {
+            "IN IP4 0.0.0.0"
+        } else {
+            &self.connection
+        };
+        let timing = if self.timing.is_empty() {
+            "0 0"
+        } else {
+            &self.timing
+        };
         let mut sdp_str = format!(
             "v={}\r\no={origin}\r\ns={session}\r\nc={conn}\r\nt={timing}\r\n",
             self.version
@@ -339,7 +353,11 @@ impl Sdp {
                                 .unwrap_or(2);
                             let asc =
                                 raw_asc.unwrap_or_else(|| build_aac_lc_asc(sample_rate, channels));
-                            audio_cfg = Some(AudioCodecConfig::Aac { asc, sample_rate, channels });
+                            audio_cfg = Some(AudioCodecConfig::Aac {
+                                asc,
+                                sample_rate,
+                                channels,
+                            });
                         }
                         "pcma" => {
                             let sample_rate = if rtpmap_rate > 0 { rtpmap_rate } else { 8_000 };
@@ -362,7 +380,10 @@ impl Sdp {
                         "opus" => {
                             let sample_rate = if rtpmap_rate > 0 { rtpmap_rate } else { 48_000 };
                             let channels = rtpmap_ch.unwrap_or(2);
-                            audio_cfg = Some(AudioCodecConfig::Opus { sample_rate, channels });
+                            audio_cfg = Some(AudioCodecConfig::Opus {
+                                sample_rate,
+                                channels,
+                            });
                         }
                         _ => {}
                     }
@@ -451,8 +472,16 @@ impl Sdp {
             let mut m_attrs = HashMap::new();
             m_attrs.insert("control".to_string(), format!("streamid={stream_idx}"));
             match a {
-                AudioCodecConfig::Aac { asc, sample_rate, channels } => {
-                    let sr = if *sample_rate > 0 { *sample_rate } else { 48_000 };
+                AudioCodecConfig::Aac {
+                    asc,
+                    sample_rate,
+                    channels,
+                } => {
+                    let sr = if *sample_rate > 0 {
+                        *sample_rate
+                    } else {
+                        48_000
+                    };
                     let ch = (*channels).max(1);
                     let asc_bytes = if asc.is_empty() {
                         build_aac_lc_asc(sr, ch)
@@ -483,9 +512,21 @@ impl Sdp {
                         attributes: m_attrs,
                     });
                 }
-                AudioCodecConfig::G711 { is_alaw, sample_rate, channels } => {
-                    let (pt, name) = if *is_alaw { (8u8, "PCMA") } else { (0u8, "PCMU") };
-                    let sr = if *sample_rate > 0 { *sample_rate } else { 8_000 };
+                AudioCodecConfig::G711 {
+                    is_alaw,
+                    sample_rate,
+                    channels,
+                } => {
+                    let (pt, name) = if *is_alaw {
+                        (8u8, "PCMA")
+                    } else {
+                        (0u8, "PCMU")
+                    };
+                    let sr = if *sample_rate > 0 {
+                        *sample_rate
+                    } else {
+                        8_000
+                    };
                     let ch = (*channels).max(1);
                     medias.push(SdpMediaInfo {
                         media_type: "audio".to_string(),
@@ -503,8 +544,15 @@ impl Sdp {
                         attributes: m_attrs,
                     });
                 }
-                AudioCodecConfig::Opus { sample_rate, channels } => {
-                    let sr = if *sample_rate > 0 { *sample_rate } else { 48_000 };
+                AudioCodecConfig::Opus {
+                    sample_rate,
+                    channels,
+                } => {
+                    let sr = if *sample_rate > 0 {
+                        *sample_rate
+                    } else {
+                        48_000
+                    };
                     let ch = (*channels).max(1);
                     medias.push(SdpMediaInfo {
                         media_type: "audio".to_string(),

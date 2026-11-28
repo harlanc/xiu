@@ -21,10 +21,9 @@ def test_rtmp_push_to_rtsp_tcp_and_udp():
         root = Path(folder)
         cfg = root / "xiu.toml"
         cfg.write_text(
-            f"[rtmp]\nenabled = true\nport = {rtmp_port}\n"
-            f"[rtsp]\nenabled = true\nport = {rtsp_port}\nrelay_enabled = false\n"
-            "[httpapi]\nenabled = false\n[authsecret]\nkey = \"\"\npassword = \"\"\n"
-            "[log]\nlevel = \"info\"\n"
+            f"[rtmp]\nport = {rtmp_port}\n"
+            f"[rtsp]\nport = {rtsp_port}\n"
+            '[log]\nlevel = "info"\n'
         )
         with (root / "server.log").open("w+") as srv_log, (root / "push.log").open("w+") as push_log:
             server = subprocess.Popen([str(XIU), "-c", str(cfg)], cwd=root, stdout=srv_log, stderr=subprocess.STDOUT)
@@ -69,10 +68,9 @@ def test_rtsp_udp_push_to_rtsp_udp_and_httpflv():
         root = Path(folder)
         cfg = root / "xiu.toml"
         cfg.write_text(
-            f"[rtsp]\nenabled = true\nport = {rtsp_port}\nrelay_enabled = false\n"
-            f"[httpflv]\nenabled = true\nport = {flv_port}\n"
-            "[httpapi]\nenabled = false\n[authsecret]\nkey = \"\"\npassword = \"\"\n"
-            "[log]\nlevel = \"info\"\n"
+            f"[rtsp]\nport = {rtsp_port}\n"
+            f"[httpflv]\nport = {flv_port}\n"
+            '[log]\nlevel = "info"\n'
         )
         with (root / "server.log").open("w+") as srv_log, (root / "push.log").open("w+") as push_log:
             server = subprocess.Popen([str(XIU), "-c", str(cfg)], cwd=root, stdout=srv_log, stderr=subprocess.STDOUT)

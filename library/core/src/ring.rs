@@ -39,10 +39,24 @@ pub struct GopRingBuffer {
     readers: AtomicUsize,
     pub in_bytes: AtomicU64,
     pub in_frames: AtomicU64,
+    pub out_bytes: Arc<AtomicU64>,
+    pub out_frames: Arc<AtomicU64>,
 }
 
 impl GopRingBuffer {
     pub fn new(capacity_pow2: usize) -> Arc<Self> {
+        Self::with_egress(
+            capacity_pow2,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    pub(crate) fn with_egress(
+        capacity_pow2: usize,
+        out_bytes: Arc<AtomicU64>,
+        out_frames: Arc<AtomicU64>,
+    ) -> Arc<Self> {
         let cap = capacity_pow2.max(8).next_power_of_two();
         let slots = (0..cap)
             .map(|_| RwLock::new(None))
@@ -61,6 +75,8 @@ impl GopRingBuffer {
             readers: AtomicUsize::new(0),
             in_bytes: AtomicU64::new(0),
             in_frames: AtomicU64::new(0),
+            out_bytes,
+            out_frames,
         })
     }
 
@@ -74,42 +90,40 @@ impl GopRingBuffer {
         Arc::clone(&self.idle_notify)
     }
 
-    pub fn set_video_config(&self, cfg: VideoCodecConfig) {
-        if self.tracks.load().video.as_deref() == Some(&cfg) {
-            return;
-        }
-        let cfg = Arc::new(cfg);
-        self.tracks.rcu(|c| TrackCatalog {
-            version: c.version + 1,
-            video: Some(Arc::clone(&cfg)),
-            audio: c.audio.clone(),
-            metadata: c.metadata.clone(),
+    fn update_tracks(&self, mut f: impl FnMut(&mut TrackCatalog)) {
+        self.tracks.rcu(|c| {
+            let mut next = (**c).clone();
+            next.version += 1;
+            f(&mut next);
+            next
         });
         self.notify.notify_waiters();
+    }
+
+    pub fn set_video_config(&self, cfg: VideoCodecConfig) {
+        if self.tracks.load().video.as_deref() != Some(&cfg) {
+            let cfg = Arc::new(cfg);
+            self.update_tracks(|c| c.video = Some(Arc::clone(&cfg)));
+        }
     }
 
     pub fn set_audio_config(&self, cfg: AudioCodecConfig) {
-        if self.tracks.load().audio.as_deref() == Some(&cfg) {
-            return;
+        if self.tracks.load().audio.as_deref() != Some(&cfg) {
+            let cfg = Arc::new(cfg);
+            self.update_tracks(|c| c.audio = Some(Arc::clone(&cfg)));
         }
-        let cfg = Arc::new(cfg);
-        self.tracks.rcu(|c| TrackCatalog {
-            version: c.version + 1,
-            video: c.video.clone(),
-            audio: Some(Arc::clone(&cfg)),
-            metadata: c.metadata.clone(),
-        });
-        self.notify.notify_waiters();
     }
 
     pub fn set_metadata(&self, metadata: SharedFrame) {
-        self.tracks.rcu(|c| TrackCatalog {
-            version: c.version + 1,
-            video: c.video.clone(),
-            audio: c.audio.clone(),
-            metadata: Some(Arc::clone(&metadata)),
-        });
-        self.notify.notify_waiters();
+        let unchanged = self
+            .tracks
+            .load()
+            .metadata
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m, &metadata));
+        if !unchanged {
+            self.update_tracks(|c| c.metadata = Some(Arc::clone(&metadata)));
+        }
     }
 
     pub fn push(&self, frame: SharedFrame) {
@@ -136,16 +150,14 @@ impl GopRingBuffer {
 
     /// Atomically marks the ring closed if and only if active reader count is 0.
     pub fn try_close_if_idle(&self) -> bool {
-        if self
+        let idle = self
             .readers
             .compare_exchange(0, IDLE_CLOSED_BIT, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+            .is_ok();
+        if idle {
             self.close();
-            true
-        } else {
-            false
         }
+        idle
     }
 
     #[inline]
@@ -160,7 +172,12 @@ impl GopRingBuffer {
 
     pub fn subscribe(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
         self.readers.fetch_add(1, Ordering::AcqRel);
-        self.build_reader(policy)
+        self.build_reader(policy, true)
+    }
+
+    pub(crate) fn subscribe_internal(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        self.build_reader(policy, false)
     }
 
     /// Subscribes only if the ring has not been closed or idle-retired.
@@ -176,13 +193,13 @@ impl GopRingBuffer {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(self.build_reader(policy)),
+                Ok(_) => return Some(self.build_reader(policy, true)),
                 Err(actual) => cur = actual,
             }
         }
     }
 
-    fn build_reader(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
+    fn build_reader(self: &Arc<Self>, policy: LagPolicy, track_egress: bool) -> RingReader {
         let head = self.write_seq.load(Ordering::Acquire);
         let min_valid = head.saturating_sub(self.capacity as u64);
         let gops = self.recent_gop_seqs.read();
@@ -202,6 +219,7 @@ impl GopRingBuffer {
             cursor: start_seq,
             seen_version: 0,
             policy,
+            track_egress,
         }
     }
 }
@@ -222,6 +240,7 @@ pub struct RingReader {
     cursor: u64,
     seen_version: u64,
     policy: LagPolicy,
+    track_egress: bool,
 }
 
 impl Drop for RingReader {
@@ -279,7 +298,7 @@ impl RingReader {
                     self.cursor = jump;
                 }
 
-                let mut items = SmallVec::new();
+                let mut items: SmallVec<[SharedFrame; 32]> = SmallVec::new();
                 let limit = head.min(self.cursor + batch_cap);
                 while self.cursor < limit {
                     let slot = self.ring.slots[(self.cursor as usize) & self.ring.mask].read();
@@ -290,6 +309,13 @@ impl RingReader {
                     self.cursor += 1;
                 }
                 if !items.is_empty() {
+                    if self.track_egress {
+                        let bytes: u64 = items.iter().map(|f| f.byte_len() as u64).sum();
+                        self.ring.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        self.ring
+                            .out_frames
+                            .fetch_add(items.len() as u64, Ordering::Relaxed);
+                    }
                     return ReadBatch::Frames { items, skipped };
                 }
             }

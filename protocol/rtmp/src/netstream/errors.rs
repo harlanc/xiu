@@ -1,29 +1,32 @@
-#![allow(non_local_definitions)]
-use {
-    crate::chunk::errors::PackError,
-    failure::{Backtrace, Fail},
-    std::fmt,
-    xflv::amf0::errors::Amf0WriteError,
-};
+use {crate::chunk::errors::PackError, std::fmt, xflv::amf0::errors::Amf0WriteError};
 
 #[derive(Debug)]
 pub struct NetStreamError {
     pub value: NetStreamErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum NetStreamErrorValue {
-    #[fail(display = "amf0 write error: {}", _0)]
     Amf0WriteError(Amf0WriteError),
-    #[fail(display = "invalid max chunk size")]
     InvalidMaxChunkSize { chunk_size: usize },
-    #[fail(display = "pack error")]
     PackError(PackError),
+}
+
+impl fmt::Display for NetStreamErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Amf0WriteError(e) => write!(f, "amf0 write error: {e}"),
+            Self::InvalidMaxChunkSize { chunk_size } => {
+                write!(f, "invalid max chunk size: {chunk_size}")
+            }
+            Self::PackError(e) => write!(f, "pack error: {e}"),
+        }
+    }
 }
 
 impl From<Amf0WriteError> for NetStreamError {
     fn from(error: Amf0WriteError) -> Self {
-        NetStreamError {
+        Self {
             value: NetStreamErrorValue::Amf0WriteError(error),
         }
     }
@@ -31,24 +34,16 @@ impl From<Amf0WriteError> for NetStreamError {
 
 impl From<PackError> for NetStreamError {
     fn from(error: PackError) -> Self {
-        NetStreamError {
+        Self {
             value: NetStreamErrorValue::PackError(error),
         }
     }
 }
 
 impl fmt::Display for NetStreamError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for NetStreamError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for NetStreamError {}

@@ -20,10 +20,10 @@ rtmp, flv, hls = free_ports(3)
 with tempfile.TemporaryDirectory(prefix="xiu-native-rtmp-") as folder:
     root = Path(folder)
     (root / "xiu.toml").write_text(
-        f'[rtmp]\nenabled = true\nport = {rtmp}\n'
-        f'[httpflv]\nenabled = true\nport = {flv}\n'
-        f'[hls]\nenabled = true\nport = {hls}\nneed_record = false\nfragment = 2\n'
-        '[httpapi]\nenabled = false\n[authsecret]\nkey = ""\npassword = ""\n[log]\nlevel = "info"\n'
+        f"[rtmp]\nport = {rtmp}\n"
+        f"[httpflv]\nport = {flv}\n"
+        f"[hls]\nport = {hls}\nfragment = 2\n"
+        '[log]\nlevel = "info"\n'
     )
     with (root / "server.log").open("w+") as server_log, (root / "push.log").open("w+") as push_log:
         server = subprocess.Popen([str(XIU), "-c", str(root / "xiu.toml")], cwd=root, stdout=server_log, stderr=subprocess.STDOUT)

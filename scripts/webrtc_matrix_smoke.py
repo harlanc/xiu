@@ -99,13 +99,12 @@ def test_whip_to_all_five_outputs():
 
         cfg = root / "xiu.toml"
         cfg.write_text(
-            f"[rtmp]\nenabled = true\nport = {rtmp_port}\n"
-            f"[rtsp]\nenabled = true\nport = {rtsp_port}\nrelay_enabled = false\n"
-            f"[webrtc]\nenabled = true\nport = {webrtc_port}\n"
-            f"[httpflv]\nenabled = true\nport = {flv_port}\n"
-            f"[hls]\nenabled = true\nport = {hls_port}\nneed_record = false\nfragment = 1\n"
-            "[httpapi]\nenabled = false\n[authsecret]\nkey = \"\"\npassword = \"\"\n"
-            "[log]\nlevel = \"info\"\n"
+            f"[rtmp]\nport = {rtmp_port}\n"
+            f"[rtsp]\nport = {rtsp_port}\n"
+            f"[webrtc]\nport = {webrtc_port}\n"
+            f"[httpflv]\nport = {flv_port}\n"
+            f"[hls]\nport = {hls_port}\nfragment = 1\n"
+            '[log]\nlevel = "info"\n'
         )
 
         whip_log_path = root / "whip.log"
@@ -169,11 +168,10 @@ def test_rtmp_and_rtsp_to_whep():
         root = Path(folder)
         cfg = root / "xiu.toml"
         cfg.write_text(
-            f"[rtmp]\nenabled = true\nport = {rtmp_port}\n"
-            f"[rtsp]\nenabled = true\nport = {rtsp_port}\nrelay_enabled = false\n"
-            f"[webrtc]\nenabled = true\nport = {webrtc_port}\n"
-            "[httpapi]\nenabled = false\n[authsecret]\nkey = \"\"\npassword = \"\"\n"
-            "[log]\nlevel = \"info\"\n"
+            f"[rtmp]\nport = {rtmp_port}\n"
+            f"[rtsp]\nport = {rtsp_port}\n"
+            f"[webrtc]\nport = {webrtc_port}\n"
+            '[log]\nlevel = "info"\n'
         )
 
         with (

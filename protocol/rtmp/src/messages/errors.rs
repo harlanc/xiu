@@ -1,29 +1,36 @@
-#![allow(non_local_definitions)]
 use {
     crate::{
         protocol_control_messages::errors::ProtocolControlMessageReaderError,
         user_control_messages::errors::EventMessagesError,
     },
     bytesio::bytes_errors::BytesReadError,
-    failure::{Backtrace, Fail},
     std::fmt,
     xflv::amf0::errors::Amf0ReadError,
 };
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum MessageErrorValue {
-    #[fail(display = "bytes read error: {}", _0)]
     BytesReadError(BytesReadError),
-    #[fail(display = "unknow read state")]
     UnknowReadState,
-    #[fail(display = "amf0 read error: {}", _0)]
     Amf0ReadError(Amf0ReadError),
-    #[fail(display = "unknown message type")]
     UnknowMessageType,
-    #[fail(display = "protocol control message read error: {}", _0)]
     ProtocolControlMessageReaderError(ProtocolControlMessageReaderError),
-    #[fail(display = "user control message read error: {}", _0)]
     EventMessagesError(EventMessagesError),
+}
+
+impl fmt::Display for MessageErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::UnknowReadState => f.write_str("unknow read state"),
+            Self::Amf0ReadError(e) => write!(f, "amf0 read error: {e}"),
+            Self::UnknowMessageType => f.write_str("unknown message type"),
+            Self::ProtocolControlMessageReaderError(e) => {
+                write!(f, "protocol control message read error: {e}")
+            }
+            Self::EventMessagesError(e) => write!(f, "user control message read error: {e}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -32,14 +39,14 @@ pub struct MessageError {
 }
 
 impl From<MessageErrorValue> for MessageError {
-    fn from(val: MessageErrorValue) -> Self {
-        MessageError { value: val }
+    fn from(value: MessageErrorValue) -> Self {
+        Self { value }
     }
 }
 
 impl From<BytesReadError> for MessageError {
     fn from(error: BytesReadError) -> Self {
-        MessageError {
+        Self {
             value: MessageErrorValue::BytesReadError(error),
         }
     }
@@ -47,7 +54,7 @@ impl From<BytesReadError> for MessageError {
 
 impl From<Amf0ReadError> for MessageError {
     fn from(error: Amf0ReadError) -> Self {
-        MessageError {
+        Self {
             value: MessageErrorValue::Amf0ReadError(error),
         }
     }
@@ -55,7 +62,7 @@ impl From<Amf0ReadError> for MessageError {
 
 impl From<ProtocolControlMessageReaderError> for MessageError {
     fn from(error: ProtocolControlMessageReaderError) -> Self {
-        MessageError {
+        Self {
             value: MessageErrorValue::ProtocolControlMessageReaderError(error),
         }
     }
@@ -63,24 +70,16 @@ impl From<ProtocolControlMessageReaderError> for MessageError {
 
 impl From<EventMessagesError> for MessageError {
     fn from(error: EventMessagesError) -> Self {
-        MessageError {
+        Self {
             value: MessageErrorValue::EventMessagesError(error),
         }
     }
 }
 
 impl fmt::Display for MessageError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for MessageError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for MessageError {}

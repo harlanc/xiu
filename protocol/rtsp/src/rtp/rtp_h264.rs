@@ -58,12 +58,7 @@ impl RtpH264Packer {
     }
 
     #[inline]
-    fn pack_single(
-        &mut self,
-        nalu: Bytes,
-        is_last_nalu: bool,
-        out: &mut SmallVec<[RtpPiece; 16]>,
-    ) {
+    fn pack_single(&mut self, nalu: Bytes, is_last_nalu: bool, out: &mut SmallVec<[RtpPiece; 16]>) {
         let mut hdr = self.header.clone();
         hdr.marker = u8::from(is_last_nalu);
         self.header.seq_number = self.header.seq_number.wrapping_add(1);
@@ -74,12 +69,7 @@ impl RtpH264Packer {
         });
     }
 
-    fn pack_fu_a(
-        &mut self,
-        nalu: Bytes,
-        is_last_nalu: bool,
-        out: &mut SmallVec<[RtpPiece; 16]>,
-    ) {
+    fn pack_fu_a(&mut self, nalu: Bytes, is_last_nalu: bool, out: &mut SmallVec<[RtpPiece; 16]>) {
         let nal_hdr = nalu[0];
         let fu_indicator = (nal_hdr & 0xE0) | define::FU_A;
         let nal_type = nal_hdr & 0x1F;

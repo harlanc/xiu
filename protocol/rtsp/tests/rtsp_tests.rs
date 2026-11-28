@@ -50,7 +50,9 @@ fn h264_rtp_zero_copy_single_stap_and_fua_roundtrip() {
     assert_eq!(out.len(), 1);
     match &out[0] {
         UnpackedItem::Frame(f) => match &f.payload {
-            FramePayload::Video { is_keyframe, units, .. } => {
+            FramePayload::Video {
+                is_keyframe, units, ..
+            } => {
                 assert!(*is_keyframe);
                 assert_eq!(units.len(), 1);
                 assert_eq!(units[0], small_idr);
@@ -71,10 +73,17 @@ fn h264_rtp_zero_copy_single_stap_and_fua_roundtrip() {
     let big_idr = Bytes::from(big_idr_vec);
 
     pieces.clear();
-    packer.pack_units(&[sps.clone(), pps.clone(), sei.clone(), big_idr.clone()], 180_000, &mut pieces);
+    packer.pack_units(
+        &[sps.clone(), pps.clone(), sei.clone(), big_idr.clone()],
+        180_000,
+        &mut pieces,
+    );
     assert!(pieces.len() >= 6);
     for p in &pieces[..pieces.len() - 1] {
-        assert_eq!(p.header.marker, 0, "only the final packet of AU may carry M=1");
+        assert_eq!(
+            p.header.marker, 0,
+            "only the final packet of AU may carry M=1"
+        );
     }
     assert_eq!(pieces.last().unwrap().header.marker, 1);
 
@@ -92,7 +101,12 @@ fn h264_rtp_zero_copy_single_stap_and_fua_roundtrip() {
     ));
     match &out[1] {
         UnpackedItem::Frame(f) => match &f.payload {
-            FramePayload::Video { is_keyframe, units, total_bytes, .. } => {
+            FramePayload::Video {
+                is_keyframe,
+                units,
+                total_bytes,
+                ..
+            } => {
                 assert!(*is_keyframe);
                 assert_eq!(units.len(), 2);
                 assert_eq!(units[0], sei);
@@ -155,7 +169,12 @@ fn h265_fu_fragmentation_preserves_6bit_nal_type() {
     assert_eq!(out.len(), 1);
     match &out[0] {
         UnpackedItem::Frame(f) => match &f.payload {
-            FramePayload::Video { codec, is_keyframe, units, .. } => {
+            FramePayload::Video {
+                codec,
+                is_keyframe,
+                units,
+                ..
+            } => {
                 assert_eq!(*codec, VideoCodec::H265);
                 assert!(*is_keyframe);
                 assert_eq!(units.len(), 1);
@@ -447,13 +466,16 @@ async fn rtsp_pull_relay_manager_reconnects_and_stops_cleanly() {
     let downstream_hub = Hub::new();
     let upstream_addr = spawn_test_rtsp_server(Arc::clone(&upstream_hub)).await;
 
-    let (_tx, rx) = tokio::sync::broadcast::channel(8);
-    let mut manager = RtspPullClientManager::new(rx, Arc::clone(&downstream_hub));
+    let manager = RtspPullClientManager::new(Arc::clone(&downstream_hub));
     let key = StreamKey::new("live", "relay").unwrap();
     let mut down_watch = downstream_hub.watch_publish();
 
     manager
-        .start_pull("relay-1".to_string(), "live/relay".to_string(), upstream_addr)
+        .start_pull(
+            "relay-1".to_string(),
+            "live/relay".to_string(),
+            upstream_addr,
+        )
         .unwrap();
 
     // Round 1 publication on upstream

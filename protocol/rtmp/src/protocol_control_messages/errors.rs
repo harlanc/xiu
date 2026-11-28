@@ -1,8 +1,6 @@
-#![allow(non_local_definitions)]
 use {
-    failure::{Backtrace, Fail},
     bytesio::bytes_errors::{BytesReadError, BytesWriteError},
-    std::fmt,
+    std::{fmt, io},
 };
 
 #[derive(Debug)]
@@ -10,68 +8,75 @@ pub struct ControlMessagesError {
     pub value: ControlMessagesErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum ControlMessagesErrorValue {
-    //Amf0WriteError(Amf0WriteError),
-    #[fail(display = "bytes write error: {}", _0)]
     BytesWriteError(BytesWriteError),
+    Io(io::Error),
+}
+
+impl fmt::Display for ControlMessagesErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
+            Self::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
 }
 
 impl From<BytesWriteError> for ControlMessagesError {
     fn from(error: BytesWriteError) -> Self {
-        ControlMessagesError {
+        Self {
             value: ControlMessagesErrorValue::BytesWriteError(error),
         }
     }
 }
 
+impl From<io::Error> for ControlMessagesError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            value: ControlMessagesErrorValue::Io(error),
+        }
+    }
+}
+
 impl fmt::Display for ControlMessagesError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for ControlMessagesError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for ControlMessagesError {}
 
 #[derive(Debug)]
 pub struct ProtocolControlMessageReaderError {
     pub value: ProtocolControlMessageReaderErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum ProtocolControlMessageReaderErrorValue {
-    #[fail(display = "bytes read error: {}", _0)]
     BytesReadError(BytesReadError),
+}
+
+impl fmt::Display for ProtocolControlMessageReaderErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+        }
+    }
 }
 
 impl From<BytesReadError> for ProtocolControlMessageReaderError {
     fn from(error: BytesReadError) -> Self {
-        ProtocolControlMessageReaderError {
+        Self {
             value: ProtocolControlMessageReaderErrorValue::BytesReadError(error),
         }
     }
 }
 
 impl fmt::Display for ProtocolControlMessageReaderError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for ProtocolControlMessageReaderError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for ProtocolControlMessageReaderError {}

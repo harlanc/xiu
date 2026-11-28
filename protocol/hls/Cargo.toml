@@ -17,7 +17,6 @@ audio-transcode = ["xiu-codec/audio-transcode"]
 [dependencies]
 byteorder = "1.5.0"
 bytes = "1.11.1"
-failure = "0.1.8"
 log = "0.4"
 axum = { version = "0.8.8" }
 tokio-util = { version = "0.7.18", features = ["codec"] }

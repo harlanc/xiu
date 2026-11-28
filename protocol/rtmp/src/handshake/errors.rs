@@ -1,31 +1,36 @@
-#![allow(non_local_definitions)]
 use {
     bytesio::bytes_errors::{BytesReadError, BytesWriteError},
-    failure::{Backtrace, Fail},
     std::{fmt, io::Error, time::SystemTimeError},
 };
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum HandshakeErrorValue {
-    #[fail(display = "bytes read error: {}", _0)]
     BytesReadError(BytesReadError),
-    #[fail(display = "bytes write error: {}", _0)]
     BytesWriteError(BytesWriteError),
-    #[fail(display = "system time error: {}", _0)]
     SysTimeError(SystemTimeError),
-    #[fail(display = "digest error: {}", _0)]
     DigestError(DigestError),
-    #[fail(display = "Digest not found error")]
     DigestNotFound,
-    #[fail(display = "s0 version not correct error")]
     S0VersionNotCorrect,
-    #[fail(display = "io error")]
     IOError(Error),
+}
+
+impl fmt::Display for HandshakeErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
+            Self::SysTimeError(e) => write!(f, "system time error: {e}"),
+            Self::DigestError(e) => write!(f, "digest error: {e}"),
+            Self::DigestNotFound => f.write_str("Digest not found error"),
+            Self::S0VersionNotCorrect => f.write_str("s0 version not correct error"),
+            Self::IOError(e) => write!(f, "io error: {e}"),
+        }
+    }
 }
 
 impl From<Error> for HandshakeError {
     fn from(error: Error) -> Self {
-        HandshakeError {
+        Self {
             value: HandshakeErrorValue::IOError(error),
         }
     }
@@ -37,14 +42,14 @@ pub struct HandshakeError {
 }
 
 impl From<HandshakeErrorValue> for HandshakeError {
-    fn from(val: HandshakeErrorValue) -> Self {
-        HandshakeError { value: val }
+    fn from(value: HandshakeErrorValue) -> Self {
+        Self { value }
     }
 }
 
 impl From<BytesReadError> for HandshakeError {
     fn from(error: BytesReadError) -> Self {
-        HandshakeError {
+        Self {
             value: HandshakeErrorValue::BytesReadError(error),
         }
     }
@@ -52,7 +57,7 @@ impl From<BytesReadError> for HandshakeError {
 
 impl From<BytesWriteError> for HandshakeError {
     fn from(error: BytesWriteError) -> Self {
-        HandshakeError {
+        Self {
             value: HandshakeErrorValue::BytesWriteError(error),
         }
     }
@@ -60,7 +65,7 @@ impl From<BytesWriteError> for HandshakeError {
 
 impl From<SystemTimeError> for HandshakeError {
     fn from(error: SystemTimeError) -> Self {
-        HandshakeError {
+        Self {
             value: HandshakeErrorValue::SysTimeError(error),
         }
     }
@@ -68,65 +73,56 @@ impl From<SystemTimeError> for HandshakeError {
 
 impl From<DigestError> for HandshakeError {
     fn from(error: DigestError) -> Self {
-        HandshakeError {
+        Self {
             value: HandshakeErrorValue::DigestError(error),
         }
     }
 }
 
 impl fmt::Display for HandshakeError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for HandshakeError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for HandshakeError {}
 
 #[derive(Debug)]
 pub struct DigestError {
     pub value: DigestErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum DigestErrorValue {
-    #[fail(display = "bytes read error: {}", _0)]
     BytesReadError(BytesReadError),
-    #[fail(display = "digest length not correct")]
     DigestLengthNotCorrect,
-    #[fail(display = "cannot generate digest")]
     CannotGenerate,
-    #[fail(display = "unknow schema")]
     UnknowSchema,
+}
+
+impl fmt::Display for DigestErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::DigestLengthNotCorrect => f.write_str("digest length not correct"),
+            Self::CannotGenerate => f.write_str("cannot generate digest"),
+            Self::UnknowSchema => f.write_str("unknow schema"),
+        }
+    }
 }
 
 impl From<BytesReadError> for DigestError {
     fn from(error: BytesReadError) -> Self {
-        DigestError {
+        Self {
             value: DigestErrorValue::BytesReadError(error),
         }
     }
 }
 
 impl fmt::Display for DigestError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for DigestError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for DigestError {}

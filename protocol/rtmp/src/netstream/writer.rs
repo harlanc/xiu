@@ -4,20 +4,18 @@ use {
         chunk::{define as chunk_define, packetizer::ChunkPacketizer, ChunkInfo},
         messages::define as messages_define,
     },
-    bytesio::bytesio::TNetIO,
     indexmap::IndexMap,
-    std::sync::Arc,
-    tokio::sync::Mutex,
+    tokio::io::AsyncWrite,
     xflv::amf0::{amf0_writer::Amf0Writer, define::Amf0ValueType},
 };
 
-pub struct NetStreamWriter {
+pub struct NetStreamWriter<'a, W> {
     amf0_writer: Amf0Writer,
-    packetizer: ChunkPacketizer,
+    packetizer: ChunkPacketizer<'a, W>,
 }
 
-impl NetStreamWriter {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
+    pub fn new(io: &'a mut W) -> Self {
         Self {
             amf0_writer: Amf0Writer::new(),
             packetizer: ChunkPacketizer::new(io),

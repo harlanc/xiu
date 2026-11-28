@@ -6,8 +6,8 @@ use tokio::io::AsyncReadExt;
 use xiu_core::hub::{Hub, HubError};
 use xiu_core::io::{TimelineNormalizer, VectoredPacketQueue};
 use xiu_core::media::{
-    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, RtpMediaClock, StreamKey,
-    StreamKeyError, TimeError, VideoCodec, VideoCodecConfig,
+    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, RtpTimestampExtender,
+    StreamKey, StreamKeyError, TimeError, VideoCodec, VideoCodecConfig,
 };
 use xiu_core::ring::{GopRingBuffer, LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
 
@@ -101,12 +101,20 @@ fn exact_audio_and_video_clock_conversion_and_rtp_wrap() {
         Err(TimeError::Overflow)
     );
 
-    let mut clock = RtpMediaClock::default();
-    assert_eq!(clock.milliseconds(u32::MAX - 89, 90_000), Ok(0));
-    assert_eq!(clock.milliseconds(90, 90_000), Ok(2));
-    assert_eq!(clock.milliseconds(0, 90_000), Ok(1));
-    assert_eq!(clock.milliseconds(180, 90_000), Ok(3));
-    assert_eq!(RtpMediaClock::default().milliseconds(180, 90_000), Ok(0));
+    let mut ext = RtpTimestampExtender::default();
+    let origin = ext.extend(u32::MAX - 89);
+    assert_eq!(
+        Rational::checked_rescale(ext.extend(90) - origin, c90k, Rational::MS),
+        Ok(2)
+    );
+    assert_eq!(
+        Rational::checked_rescale(ext.extend(0) - origin, c90k, Rational::MS),
+        Ok(1)
+    );
+    assert_eq!(
+        Rational::checked_rescale(ext.extend(180) - origin, c90k, Rational::MS),
+        Ok(3)
+    );
 }
 
 #[test]
@@ -460,4 +468,85 @@ async fn on_demand_audio_bridge_single_flight_and_auto_release_on_zero_viewers()
     );
     assert_eq!(init_calls.load(Ordering::SeqCst), 2);
     assert_eq!(stream.reader_count(), 1);
+}
+
+#[tokio::test]
+async fn hub_snapshot_egress_accounting_and_active_kick_signal() {
+    let hub = Hub::new();
+    let key = StreamKey::new("live", "kick_target").unwrap();
+    let guard = hub
+        .publish(
+            key.clone(),
+            "rtmp",
+            DEFAULT_RING_CAPACITY,
+            Some("127.0.0.1:1935"),
+        )
+        .await
+        .unwrap();
+    let stream = Arc::clone(&guard.stream);
+
+    stream.ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
+        pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),
+        width: 1280,
+        height: 720,
+    });
+    stream.ring.set_audio_config(AudioCodecConfig::Opus {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    stream.ring.push(make_video_frame(0, true, 0x65));
+
+    let (_, mut direct_reader) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let _ = direct_reader.next_batch(8).await;
+    let _ = direct_reader.next_batch(8).await;
+
+    let snap = hub.snapshot_stream(&key).expect("snapshot must exist");
+    assert_eq!(snap.app, "live");
+    assert_eq!(snap.stream, "kick_target");
+    assert_eq!(snap.source_protocol, "rtmp");
+    assert_eq!(snap.readers, 1);
+    assert_eq!(snap.in_frames, 1);
+    assert_eq!(snap.in_bytes, 16);
+    assert_eq!(snap.out_frames, 1);
+    assert_eq!(snap.out_bytes, 16);
+    assert_eq!(snap.video.as_ref().unwrap().codec, "h264");
+    assert_eq!(snap.video.as_ref().unwrap().width, 1280);
+    assert_eq!(snap.audio.as_ref().unwrap().codec, "opus");
+
+    let stream_wait = Arc::clone(&stream);
+    let cancel_waiter = tokio::spawn(async move {
+        stream_wait.cancelled().await;
+    });
+
+    assert!(hub.kick(&key));
+    assert!(!hub.kick(&key));
+    tokio::time::timeout(Duration::from_secs(1), cancel_waiter)
+        .await
+        .expect("cancelled() must resolve immediately on kick")
+        .unwrap();
+    assert!(matches!(
+        direct_reader.next_batch(4).await,
+        ReadBatch::Closed
+    ));
+    assert!(hub.get(&key).is_none());
+
+    // A new publisher can immediately reuse the kicked StreamKey without waiting for stale guard drop
+    let guard2 = hub
+        .publish(key.clone(), "rtsp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    drop(guard); // Stale guard drop must NOT evict guard2!
+    assert_eq!(hub.get(&key).unwrap().generation, guard2.stream.generation);
+
+    let stats = hub.stats();
+    assert_eq!(stats.active_streams, 1);
+    assert_eq!(stats.publishes_total, 2);
+    assert_eq!(stats.kicks_total, 1);
+
+    hub.shutdown();
+    assert_eq!(hub.stats().active_streams, 0);
+    assert!(guard2.stream.is_kicked());
 }

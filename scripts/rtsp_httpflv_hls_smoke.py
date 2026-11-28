@@ -101,23 +101,13 @@ def main():
         config = root / "xiu.toml"
         config.write_text(
             f"""[rtsp]
-enabled = true
 port = {rtsp}
-relay_enabled = false
 [httpflv]
-enabled = true
 port = {flv}
 [hls]
-enabled = true
 port = {hls}
-need_record = false
 fragment = 2
-{f'[rtmp]\nenabled = true\nport = {rtmp}\n' if rtmp else ''}[httpapi]
-enabled = false
-[authsecret]
-key = ""
-password = ""
-[log]
+{f'[rtmp]\nport = {rtmp}\n' if rtmp else ''}[log]
 level = "info"
 """
         )

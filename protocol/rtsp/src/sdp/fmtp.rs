@@ -220,10 +220,26 @@ impl Marshal for Mpeg4Fmtp {
         } else {
             String::from_utf8_lossy(&self.profile_level_id)
         };
-        let mode = if self.mode.is_empty() { "AAC-hbr" } else { &self.mode };
-        let size_len = if self.size_length == 0 { 13 } else { self.size_length };
-        let idx_len = if self.index_length == 0 { 3 } else { self.index_length };
-        let idx_delta = if self.index_delta_length == 0 { 3 } else { self.index_delta_length };
+        let mode = if self.mode.is_empty() {
+            "AAC-hbr"
+        } else {
+            &self.mode
+        };
+        let size_len = if self.size_length == 0 {
+            13
+        } else {
+            self.size_length
+        };
+        let idx_len = if self.index_length == 0 {
+            3
+        } else {
+            self.index_length
+        };
+        let idx_delta = if self.index_delta_length == 0 {
+            3
+        } else {
+            self.index_delta_length
+        };
         let asc_str = hex::encode(&self.asc);
         format!(
             "{} profile-level-id={};mode={};sizelength={};indexlength={};indexdeltalength={}; config={}\r\n",
@@ -258,7 +274,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parser.vps, "QAEMAf//AWAAAAMAkAAAAwAAAwA/ugJA");
-        assert_eq!(parser.sps, "QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXHy5bpKTC8BAQAAAwABAAADAA8I");
+        assert_eq!(
+            parser.sps,
+            "QgEBAWAAAAMAkAAAAwAAAwA/oAUCAXHy5bpKTC8BAQAAAwABAAADAA8I"
+        );
         assert_eq!(parser.pps, "RAHAc8GJ");
         let _ = parser.marshal();
     }

@@ -5,27 +5,28 @@ use {
     },
     byteorder::BigEndian,
     bytes::BytesMut,
-    bytesio::{bytes_reader::BytesReader, bytes_writer::AsyncBytesWriter, bytesio::TNetIO},
-    std::sync::Arc,
-    tokio::sync::Mutex,
+    bytesio::{bytes_reader::BytesReader, bytes_writer::BytesWriter},
+    tokio::io::{AsyncWrite, AsyncWriteExt},
 };
-
-// use super::define;
-// use super::utils;
-// use super::{define::ClientHandshakeState, handshake_trait::THandshakeClient};
 
 pub struct SimpleHandshakeClient {
     reader: BytesReader,
-    writer: AsyncBytesWriter,
+    writer: BytesWriter,
     s1_bytes: BytesMut,
     pub state: ClientHandshakeState,
 }
 
+impl Default for SimpleHandshakeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimpleHandshakeClient {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+    pub fn new() -> Self {
         Self {
             reader: BytesReader::new(BytesMut::new()),
-            writer: AsyncBytesWriter::new(io),
+            writer: BytesWriter::new(),
             s1_bytes: BytesMut::new(),
             state: ClientHandshakeState::WriteC0C1,
         }
@@ -34,44 +35,47 @@ impl SimpleHandshakeClient {
     pub fn extend_data(&mut self, data: &[u8]) {
         self.reader.extend_from_slice(data);
     }
+
     pub fn get_remaining_bytes(&mut self) -> BytesMut {
         self.reader.extract_remaining_bytes()
     }
-    pub async fn flush(&mut self) -> Result<(), HandshakeError> {
-        self.writer.flush().await?;
+
+    async fn flush<W: AsyncWrite + Unpin>(&mut self, io: &mut W) -> Result<(), HandshakeError> {
+        let out = self.writer.extract_current_bytes();
+        io.write_all(&out).await?;
+        io.flush().await?;
         Ok(())
     }
 
-    pub async fn handshake(&mut self) -> Result<(), HandshakeError> {
+    pub async fn handshake<W: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut W,
+    ) -> Result<(), HandshakeError> {
         loop {
             match self.state {
                 ClientHandshakeState::WriteC0C1 => {
                     self.write_c0()?;
                     self.write_c1()?;
-                    self.flush().await?;
+                    self.flush(io).await?;
                     self.state = ClientHandshakeState::ReadS0S1S2;
                     break;
                 }
-
                 ClientHandshakeState::ReadS0S1S2 => {
                     self.read_s0()?;
                     self.read_s1()?;
                     self.read_s2()?;
                     self.state = ClientHandshakeState::WriteC2;
                 }
-
                 ClientHandshakeState::WriteC2 => {
                     self.write_c2()?;
-                    self.flush().await?;
+                    self.flush(io).await?;
                     self.state = ClientHandshakeState::Finish;
                 }
-
                 ClientHandshakeState::Finish => {
                     break;
                 }
             }
         }
-
         Ok(())
     }
 }
@@ -84,16 +88,14 @@ impl THandshakeClient for SimpleHandshakeClient {
     fn write_c1(&mut self) -> Result<(), HandshakeError> {
         self.writer.write_u32::<BigEndian>(utils::current_time())?;
         self.writer.write_u32::<BigEndian>(0)?;
-
         self.writer
             .write_random_bytes((define::RTMP_HANDSHAKE_SIZE - 8) as u32)?;
         Ok(())
     }
     fn write_c2(&mut self) -> Result<(), HandshakeError> {
-        self.writer.write(&self.s1_bytes[0..])?;
+        self.writer.write(&self.s1_bytes[..])?;
         Ok(())
     }
-
     fn read_s0(&mut self) -> Result<(), HandshakeError> {
         self.reader.read_u8()?;
         Ok(())

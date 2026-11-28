@@ -55,14 +55,34 @@ pub async fn run(
     let port_u16: u16 = port.try_into().expect("Port should be a u16");
     let sock_addr = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port_u16));
     let listener = TcpListener::bind(sock_addr).await?;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_listener(listener, hub, auth, rx).await?;
+    Ok(())
+}
 
+pub async fn serve_listener(
+    listener: TcpListener,
+    hub: Arc<Hub>,
+    auth: Option<Auth>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     log::info!(
         "Httpflv server listening on http://{}",
         listener.local_addr()?
     );
 
     loop {
-        let (tcp_stream, remote_addr) = listener.accept().await?;
+        let (tcp_stream, remote_addr) = tokio::select! {
+            biased;
+            _ = async {
+                while !*shutdown.borrow_and_update() {
+                    if shutdown.changed().await.is_err() {
+                        return;
+                    }
+                }
+            } => break,
+            res = listener.accept() => res?,
+        };
         let hub = Arc::clone(&hub);
         let auth = auth.clone();
         tokio::spawn(async move {
@@ -71,6 +91,7 @@ pub async fn run(
             }
         });
     }
+    Ok(())
 }
 
 async fn handle_client(

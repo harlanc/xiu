@@ -2,64 +2,87 @@ use super::errors::RelayError;
 use crate::rtsp_transport::ProtocolType;
 use crate::session::client_session::RtspClientSession;
 use crate::session::define::ClientSessionType;
-use std::collections::HashMap;
+use dashmap::mapref::entry::Entry;
+use dashmap::DashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use streamhub::define::{BroadcastEvent, BroadcastEventReceiver};
-use streamhub::errors::{StreamHubError, StreamHubErrorValue};
-use streamhub::stream::StreamIdentifier;
 use tokio::sync::Notify;
 use xiu_core::hub::Hub;
 use xiu_core::media::StreamKey;
 
+#[derive(Clone, Debug)]
+pub struct RtspPullInfo {
+    pub id: String,
+    pub app: String,
+    pub stream: String,
+    pub server_address: String,
+}
+
 struct PullTaskHandle {
+    info: RtspPullInfo,
     is_running: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 }
 
+/// Lock-free RTSP Pull Relay manager backed by `DashMap` with zero event-loop channel overhead.
 pub struct RtspPullClientManager {
-    clients: HashMap<String, PullTaskHandle>,
-    client_event_consumer: BroadcastEventReceiver,
+    clients: DashMap<String, PullTaskHandle>,
     hub: Arc<Hub>,
 }
 
 impl RtspPullClientManager {
-    pub fn new(consumer: BroadcastEventReceiver, hub: Arc<Hub>) -> Self {
-        Self {
-            clients: HashMap::new(),
-            client_event_consumer: consumer,
+    pub fn new(hub: Arc<Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            clients: DashMap::new(),
             hub,
-        }
+        })
     }
 
     pub fn start_pull(
-        &mut self,
+        &self,
         id: String,
         stream_path: String,
         server_address: String,
-    ) -> Result<(), String> {
-        if self.clients.contains_key(&id) {
-            return Err(format!("stream relay id '{id}' already exists"));
+    ) -> Result<(), RelayError> {
+        let id = id.trim().to_owned();
+        if id.is_empty() {
+            return Err(RelayError::InvalidStreamKey("empty relay id".to_owned()));
         }
-        StreamKey::from_path(&stream_path).map_err(|e| e.to_string())?;
+        let server_address = server_address.trim().to_owned();
+        if server_address.is_empty() {
+            return Err(RelayError::InvalidAddress(
+                "empty server_address".to_owned(),
+            ));
+        }
+        let key = StreamKey::from_path(&stream_path)
+            .map_err(|e| RelayError::InvalidStreamKey(e.to_string()))?;
+        let canonical_path = key.to_string();
 
         let is_running = Arc::new(AtomicBool::new(true));
         let stop_notify = Arc::new(Notify::new());
-        self.clients.insert(
-            id.clone(),
-            PullTaskHandle {
-                is_running: Arc::clone(&is_running),
-                stop_notify: Arc::clone(&stop_notify),
-            },
-        );
+        match self.clients.entry(id.clone()) {
+            Entry::Occupied(_) => return Err(RelayError::AlreadyExists(id)),
+            Entry::Vacant(v) => {
+                v.insert(PullTaskHandle {
+                    info: RtspPullInfo {
+                        id: id.clone(),
+                        app: key.app().to_owned(),
+                        stream: key.stream().to_owned(),
+                        server_address: server_address.clone(),
+                    },
+                    is_running: Arc::clone(&is_running),
+                    stop_notify: Arc::clone(&stop_notify),
+                });
+            }
+        }
 
         let hub = Arc::clone(&self.hub);
         tokio::spawn(async move {
             while is_running.load(Ordering::Acquire) {
                 match RtspClientSession::with_shutdown(
                     server_address.clone(),
-                    stream_path.clone(),
+                    canonical_path.clone(),
                     ProtocolType::TCP,
                     Arc::clone(&hub),
                     ClientSessionType::Pull,
@@ -71,13 +94,17 @@ impl RtspPullClientManager {
                     Ok(mut session) => {
                         if let Err(err) = session.run().await {
                             if is_running.load(Ordering::Acquire) {
-                                log::info!("rtsp pull relay '{id}' disconnected ({err}), retrying...");
+                                log::info!(
+                                    "rtsp pull relay '{id}' disconnected ({err}), retrying..."
+                                );
                             }
                         }
                     }
                     Err(err) => {
                         if is_running.load(Ordering::Acquire) {
-                            log::debug!("rtsp pull relay '{id}' connect failed ({err}), retrying...");
+                            log::debug!(
+                                "rtsp pull relay '{id}' connect failed ({err}), retrying..."
+                            );
                         }
                     }
                 }
@@ -96,8 +123,8 @@ impl RtspPullClientManager {
         Ok(())
     }
 
-    pub fn stop_pull(&mut self, id: &str) -> bool {
-        if let Some(handle) = self.clients.remove(id) {
+    pub fn stop_pull(&self, id: &str) -> bool {
+        if let Some((_, handle)) = self.clients.remove(id) {
             handle.is_running.store(false, Ordering::Release);
             handle.stop_notify.notify_waiters();
             true
@@ -106,62 +133,25 @@ impl RtspPullClientManager {
         }
     }
 
-    pub async fn run(&mut self) -> Result<(), RelayError> {
-        log::info!("rtsp pull client manager running...");
-
-        loop {
-            let val = self.client_event_consumer.recv().await?;
-
-            match val {
-                BroadcastEvent::Subscribe {
-                    id,
-                    identifier,
-                    server_address,
-                    result_sender,
-                } => {
-                    let StreamIdentifier::Rtsp { stream_path } = identifier else {
-                        continue;
-                    };
-                    let Some(sender) = result_sender else {
-                        continue;
-                    };
-                    let Some(server_address) = server_address else {
-                        let err = Err(StreamHubError {
-                            value: StreamHubErrorValue::RtspClientSessionError(
-                                "The Rtsp subscribe parameters does not contain server address"
-                                    .to_string(),
-                            ),
-                        });
-                        let _ = sender.send(err).await;
-                        continue;
-                    };
-
-                    let res = self
-                        .start_pull(id, stream_path, server_address)
-                        .map_err(|msg| StreamHubError {
-                            value: StreamHubErrorValue::RtspClientSessionError(msg),
-                        });
-                    let _ = sender.send(res).await;
-                }
-
-                BroadcastEvent::UnSubscribe { id, result_sender } => {
-                    let stopped = self.stop_pull(&id);
-                    if let Some(sender) = result_sender {
-                        let res = if stopped {
-                            Ok(())
-                        } else {
-                            Err(StreamHubError {
-                                value: StreamHubErrorValue::RtspClientSessionError(
-                                    "the client session not exists".to_string(),
-                                ),
-                            })
-                        };
-                        let _ = sender.send(res).await;
-                    }
-                }
-
-                _ => {}
-            }
+    pub fn stop_all(&self) {
+        let keys: Vec<String> = self.clients.iter().map(|e| e.key().clone()).collect();
+        for k in keys {
+            let _ = self.stop_pull(&k);
         }
+    }
+
+    pub fn list_pulls(&self) -> Vec<RtspPullInfo> {
+        let mut items: Vec<RtspPullInfo> = self
+            .clients
+            .iter()
+            .map(|e| e.value().info.clone())
+            .collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items
+    }
+
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.clients.len()
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Notify;
-use xiu_core::hub::{HlsTriggerMode, Hub};
+use xiu_core::hub::Hub;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, StreamKey, VideoCodec,
     VideoCodecConfig,
@@ -15,7 +15,7 @@ use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
 use xmpegts::ts::TsMuxer;
 
-use crate::config::HlsRemuxerConfig;
+use crate::config::{HlsRemuxerConfig, HlsTriggerMode};
 use crate::errors::MediaError;
 use crate::m3u8::M3u8;
 use xiu_codec::aac::adts_frame;
