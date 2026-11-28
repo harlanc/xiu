@@ -3,10 +3,10 @@ use super::errors::UnPackerError;
 use super::rtp_header::RtpHeader;
 use super::utils::{self, strip_annexb_prefix, UnpackedItem};
 use super::{RtpPacket, RtpPiece};
-use crate::sdp::fmtp::parse_h264_sps_dimensions;
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
+use xiu_codec::h264::parse_sps_dimensions;
 use xiu_core::io::TimelineNormalizer;
 use xiu_core::media::{FramePayload, MediaFrame, VideoCodec, VideoCodecConfig};
 
@@ -117,7 +117,6 @@ impl RtpH264Packer {
 pub struct RtpH264UnPacker {
     clock_rate: u32,
     normalizer: TimelineNormalizer,
-    last_dts_us: Option<i64>,
     sps: Option<Bytes>,
     pps: Option<Bytes>,
     fu_buffer: BytesMut,
@@ -140,7 +139,6 @@ impl RtpH264UnPacker {
         Self {
             clock_rate: if clock_rate > 0 { clock_rate } else { 90_000 },
             normalizer: TimelineNormalizer::new(),
-            last_dts_us: None,
             sps: None,
             pps: None,
             fu_buffer: BytesMut::new(),
@@ -216,13 +214,8 @@ impl RtpH264UnPacker {
             self.au_is_keyframe = false;
             return;
         }
-        let norm_us = self.normalizer.normalize(raw_ts, self.clock_rate);
-        let dts_us = match self.last_dts_us {
-            Some(prev) if norm_us < prev => prev,
-            _ => norm_us,
-        };
-        self.last_dts_us = Some(dts_us);
-        let pts_us = norm_us.max(dts_us);
+        let dts_us = self.normalizer.normalize_monotonic(raw_ts, self.clock_rate);
+        let pts_us = dts_us;
         let total_bytes: usize = self.au_units.iter().map(Bytes::len).sum();
         let units: Arc<[Bytes]> = Arc::from(self.au_units.as_slice());
         self.au_units.clear();
@@ -278,7 +271,7 @@ impl RtpH264UnPacker {
 
     fn maybe_emit_config(&self, out: &mut SmallVec<[UnpackedItem; 4]>) {
         if let (Some(sps), Some(pps)) = (&self.sps, &self.pps) {
-            let (width, height) = parse_h264_sps_dimensions(sps);
+            let (width, height) = parse_sps_dimensions(sps);
             out.push(UnpackedItem::VideoConfig(VideoCodecConfig::H264 {
                 sps: sps.clone(),
                 pps: pps.clone(),

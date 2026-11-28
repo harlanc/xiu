@@ -115,7 +115,6 @@ impl RtpH265Packer {
 pub struct RtpH265UnPacker {
     clock_rate: u32,
     normalizer: TimelineNormalizer,
-    last_dts_us: Option<i64>,
     vps: Option<Bytes>,
     sps: Option<Bytes>,
     pps: Option<Bytes>,
@@ -140,7 +139,6 @@ impl RtpH265UnPacker {
         Self {
             clock_rate: if clock_rate > 0 { clock_rate } else { 90_000 },
             normalizer: TimelineNormalizer::new(),
-            last_dts_us: None,
             vps: None,
             sps: None,
             pps: None,
@@ -212,13 +210,8 @@ impl RtpH265UnPacker {
             self.au_is_keyframe = false;
             return;
         }
-        let norm_us = self.normalizer.normalize(raw_ts, self.clock_rate);
-        let dts_us = match self.last_dts_us {
-            Some(prev) if norm_us < prev => prev,
-            _ => norm_us,
-        };
-        self.last_dts_us = Some(dts_us);
-        let pts_us = norm_us.max(dts_us);
+        let dts_us = self.normalizer.normalize_monotonic(raw_ts, self.clock_rate);
+        let pts_us = dts_us;
         let total_bytes: usize = self.au_units.iter().map(Bytes::len).sum();
         let units: Arc<[Bytes]> = Arc::from(self.au_units.as_slice());
         self.au_units.clear();

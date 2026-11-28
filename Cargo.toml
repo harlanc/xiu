@@ -13,7 +13,7 @@ members = [
   "application/pprtmp",
   "library/container/flv",
   "library/container/mpegts",
-  "library/codec/h264",
+  "library/codec",
   "library/logger",
   "library/streamhub",
   "library/common",

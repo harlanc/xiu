@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use xflv::amf0::{amf0_writer::Amf0Writer, Amf0ValueType};
+use xflv::amf0::{amf0_writer::Amf0Writer, json_to_amf0};
+use xiu_codec::{h264::build_avcc, h265::build_hvcc};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodec, VideoCodecConfig,
@@ -164,25 +165,6 @@ fn put_flv_tag_header(dst: &mut [u8], tag_type: u8, data_size: u32, timestamp_ms
     dst[10] = 0;
 }
 
-fn json_to_amf0(val: &serde_json::Value) -> Option<Amf0ValueType> {
-    match val {
-        serde_json::Value::Null => Some(Amf0ValueType::Null),
-        serde_json::Value::Bool(b) => Some(Amf0ValueType::Boolean(*b)),
-        serde_json::Value::Number(n) => n.as_f64().map(Amf0ValueType::Number),
-        serde_json::Value::String(s) => Some(Amf0ValueType::UTF8String(s.clone())),
-        serde_json::Value::Object(map) => {
-            let mut obj = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                if let Some(av) = json_to_amf0(v) {
-                    obj.insert(k.clone(), av);
-                }
-            }
-            Some(Amf0ValueType::Object(obj))
-        }
-        serde_json::Value::Array(_) => None,
-    }
-}
-
 fn encode_metadata_tag(
     frame: &MediaFrame,
     timestamp_ms: u32,
@@ -213,43 +195,23 @@ fn encode_metadata_tag(
 pub fn encode_video_seq_tag(cfg: &VideoCodecConfig, out: &mut SmallVec<[Bytes; 64]>) {
     match cfg {
         VideoCodecConfig::H264 { sps, pps, .. } => {
-            let profile_idc = sps.get(1).copied().unwrap_or(0x42);
-            let profile_compat = sps.get(2).copied().unwrap_or(0x00);
-            let level_idc = sps.get(3).copied().unwrap_or(0x1f);
-            let mut avcc = Vec::with_capacity(16 + sps.len() + pps.len());
-            avcc.extend_from_slice(&[0x01, profile_idc, profile_compat, level_idc, 0xff, 0xe1]);
-            avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(sps);
-            avcc.push(0x01);
-            avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(pps);
-            if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134) {
-                avcc.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0x00]);
-            }
+            let avcc = build_avcc(sps, pps);
             let data_size = (5 + avcc.len()) as u32;
             let mut hdr = [0u8; 16];
             put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, 0);
             hdr[11] = 0x17;
             out.push(Bytes::copy_from_slice(&hdr));
-            out.push(Bytes::from(avcc));
+            out.push(avcc);
             out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
         }
         VideoCodecConfig::H265 { vps, sps, pps, .. } => {
-            let mut hvcc = Vec::with_capacity(48 + vps.len() + sps.len() + pps.len());
-            hvcc.push(0x01);
-            hvcc.extend_from_slice(&[0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78]);
-            hvcc.extend_from_slice(&[0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x03]);
-            for (nalu_type, unit) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
-                hvcc.extend_from_slice(&[0x80 | nalu_type, 0x00, 0x01]);
-                hvcc.extend_from_slice(&(unit.len() as u16).to_be_bytes());
-                hvcc.extend_from_slice(unit);
-            }
+            let hvcc = build_hvcc(vps, sps, pps);
             let data_size = (5 + hvcc.len()) as u32;
             let mut hdr = [0u8; 16];
             put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, 0);
             hdr[11] = 0x1c;
             out.push(Bytes::copy_from_slice(&hdr));
-            out.push(Bytes::from(hvcc));
+            out.push(hvcc);
             out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
         }
         VideoCodecConfig::Av1 { raw_av1c, .. } => {

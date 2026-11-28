@@ -54,7 +54,6 @@ impl RtpAacPacker {
 pub struct RtpAacUnPacker {
     clock_rate: u32,
     normalizer: TimelineNormalizer,
-    last_dts_us: Option<i64>,
 }
 
 impl Default for RtpAacUnPacker {
@@ -68,7 +67,6 @@ impl RtpAacUnPacker {
         Self {
             clock_rate: if clock_rate > 0 { clock_rate } else { 48_000 },
             normalizer: TimelineNormalizer::new(),
-            last_dts_us: None,
         }
     }
 
@@ -99,12 +97,7 @@ impl RtpAacUnPacker {
             if au_size > 0 {
                 let au_data = payload.slice(data_off..data_off + au_size);
                 let rtp_ts = pkt.header.timestamp.wrapping_add((i as u32) * 1024);
-                let norm_us = self.normalizer.normalize(rtp_ts, self.clock_rate);
-                let ts_us = match self.last_dts_us {
-                    Some(prev) if norm_us < prev => prev,
-                    _ => norm_us,
-                };
-                self.last_dts_us = Some(ts_us);
+                let ts_us = self.normalizer.normalize_monotonic(rtp_ts, self.clock_rate);
                 out.push(UnpackedItem::Frame(MediaFrame {
                     dts_us: ts_us,
                     pts_us: ts_us,
@@ -160,7 +153,6 @@ pub struct RtpRawAudioUnPacker {
     codec: AudioCodec,
     clock_rate: u32,
     normalizer: TimelineNormalizer,
-    last_dts_us: Option<i64>,
 }
 
 impl RtpRawAudioUnPacker {
@@ -169,7 +161,6 @@ impl RtpRawAudioUnPacker {
             codec,
             clock_rate: clock_rate.max(1),
             normalizer: TimelineNormalizer::new(),
-            last_dts_us: None,
         }
     }
 
@@ -177,12 +168,9 @@ impl RtpRawAudioUnPacker {
         if pkt.payload.is_empty() {
             return;
         }
-        let norm_us = self.normalizer.normalize(pkt.header.timestamp, self.clock_rate);
-        let ts_us = match self.last_dts_us {
-            Some(prev) if norm_us < prev => prev,
-            _ => norm_us,
-        };
-        self.last_dts_us = Some(ts_us);
+        let ts_us = self
+            .normalizer
+            .normalize_monotonic(pkt.header.timestamp, self.clock_rate);
         out.push(UnpackedItem::Frame(MediaFrame {
             dts_us: ts_us,
             pts_us: ts_us,

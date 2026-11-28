@@ -11,7 +11,9 @@ pub enum StreamKeyError {
 impl fmt::Display for StreamKeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidFormat => f.write_str("invalid stream path format, expected <app>/<stream>"),
+            Self::InvalidFormat => {
+                f.write_str("invalid stream path format, expected <app>/<stream>")
+            }
             Self::InvalidSegment => f.write_str("invalid stream segment"),
             Self::InvalidCharacter => f.write_str("illegal character in stream key"),
         }
@@ -31,11 +33,17 @@ impl StreamKey {
     pub fn new(app: &str, stream: &str) -> Result<Self, StreamKeyError> {
         Self::check_segment(app)?;
         Self::check_segment(stream)?;
-        Ok(Self { app: Arc::from(app), stream: Arc::from(stream) })
+        Ok(Self {
+            app: Arc::from(app),
+            stream: Arc::from(stream),
+        })
     }
 
     pub fn from_path(path: &str) -> Result<Self, StreamKeyError> {
-        let (app, stream) = path.trim_matches('/').split_once('/').ok_or(StreamKeyError::InvalidFormat)?;
+        let (app, stream) = path
+            .trim_matches('/')
+            .split_once('/')
+            .ok_or(StreamKeyError::InvalidFormat)?;
         Self::new(app, stream)
     }
 
@@ -43,17 +51,23 @@ impl StreamKey {
         if seg.is_empty() || seg.len() > 255 || seg == "." || seg == ".." {
             return Err(StreamKeyError::InvalidSegment);
         }
-        if seg.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')) {
+        if seg.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        }) {
             return Err(StreamKeyError::InvalidCharacter);
         }
         Ok(())
     }
 
     #[inline]
-    pub fn app(&self) -> &str { &self.app }
+    pub fn app(&self) -> &str {
+        &self.app
+    }
 
     #[inline]
-    pub fn stream(&self) -> &str { &self.stream }
+    pub fn stream(&self) -> &str {
+        &self.stream
+    }
 }
 
 impl fmt::Display for StreamKey {
@@ -88,12 +102,23 @@ pub struct Rational {
 
 impl Rational {
     pub const MS: Self = Self { num: 1, den: 1_000 };
-    pub const MPEG_90K: Self = Self { num: 1, den: 90_000 };
-    pub const OPUS_48K: Self = Self { num: 1, den: 48_000 };
-    pub const US: Self = Self { num: 1, den: 1_000_000 };
+    pub const MPEG_90K: Self = Self {
+        num: 1,
+        den: 90_000,
+    };
+    pub const OPUS_48K: Self = Self {
+        num: 1,
+        den: 48_000,
+    };
+    pub const US: Self = Self {
+        num: 1,
+        den: 1_000_000,
+    };
 
     pub fn new(num: u32, den: u32) -> Result<Self, TimeError> {
-        (num != 0 && den != 0).then_some(Self { num, den }).ok_or(TimeError::ZeroClockRate)
+        (num != 0 && den != 0)
+            .then_some(Self { num, den })
+            .ok_or(TimeError::ZeroClockRate)
     }
 
     #[inline]
@@ -162,23 +187,59 @@ impl RtpMediaClock {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum VideoCodec { H264, H265, Av1 }
+pub enum VideoCodec {
+    H264,
+    H265,
+    Av1,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum AudioCodec { Aac, Opus, Pcma, Pcmu }
+pub enum AudioCodec {
+    Aac,
+    Opus,
+    Pcma,
+    Pcmu,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoCodecConfig {
-    H264 { sps: Bytes, pps: Bytes, width: u32, height: u32 },
-    H265 { vps: Bytes, sps: Bytes, pps: Bytes, width: u32, height: u32 },
-    Av1 { seq_header_obu: Bytes, raw_av1c: Bytes, width: u32, height: u32 },
+    H264 {
+        sps: Bytes,
+        pps: Bytes,
+        width: u32,
+        height: u32,
+    },
+    H265 {
+        vps: Bytes,
+        sps: Bytes,
+        pps: Bytes,
+        width: u32,
+        height: u32,
+    },
+    Av1 {
+        seq_header_obu: Bytes,
+        raw_av1c: Bytes,
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioCodecConfig {
-    Aac { asc: Bytes, sample_rate: u32, channels: u8 },
-    Opus { sample_rate: u32, channels: u8 },
-    G711 { is_alaw: bool, sample_rate: u32, channels: u8 },
+    Aac {
+        asc: Bytes,
+        sample_rate: u32,
+        channels: u8,
+    },
+    Opus {
+        sample_rate: u32,
+        channels: u8,
+    },
+    G711 {
+        is_alaw: bool,
+        sample_rate: u32,
+        channels: u8,
+    },
 }
 
 pub type SharedFrame = Arc<MediaFrame>;
@@ -210,7 +271,13 @@ pub enum FramePayload {
 impl MediaFrame {
     #[inline]
     pub fn is_video_keyframe(&self) -> bool {
-        matches!(self.payload, FramePayload::Video { is_keyframe: true, .. })
+        matches!(
+            self.payload,
+            FramePayload::Video {
+                is_keyframe: true,
+                ..
+            }
+        )
     }
 
     #[inline]

@@ -3,7 +3,6 @@ use {
     bytesio::bits_errors::BitError,
     bytesio::bytes_errors::{BytesReadError, BytesWriteError},
     failure::{Backtrace, Fail},
-    h264_decoder::errors::H264Error,
     std::fmt,
 };
 
@@ -156,8 +155,6 @@ pub enum MpegErrorValue {
     BytesWriteError(#[cause] BytesWriteError),
     #[fail(display = "bits error:{}", _0)]
     BitError(#[cause] BitError),
-    #[fail(display = "h264 error:{}", _0)]
-    H264Error(#[cause] H264Error),
     #[fail(display = "there is not enough bits to read")]
     NotEnoughBitsToRead,
     #[fail(display = "should not come here")]
@@ -184,14 +181,6 @@ impl From<BytesWriteError> for Mpeg4AvcHevcError {
     fn from(error: BytesWriteError) -> Self {
         Mpeg4AvcHevcError {
             value: MpegErrorValue::BytesWriteError(error),
-        }
-    }
-}
-
-impl From<H264Error> for Mpeg4AvcHevcError {
-    fn from(error: H264Error) -> Self {
-        Mpeg4AvcHevcError {
-            value: MpegErrorValue::H264Error(error),
         }
     }
 }

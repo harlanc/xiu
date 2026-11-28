@@ -8,9 +8,10 @@ use rtpmap::RtpMap;
 use std::collections::HashMap;
 use xiu_core::media::{AudioCodecConfig, VideoCodecConfig};
 
-use self::fmtp::{
-    build_aac_lc_asc, decode_b64_param, parse_aac_asc_info, parse_h264_sps_dimensions, Fmtp,
-    H264Fmtp, H265Fmtp, Mpeg4Fmtp,
+use self::fmtp::{decode_b64_param, Fmtp, H264Fmtp, H265Fmtp, Mpeg4Fmtp};
+use xiu_codec::{
+    aac::{aac_lc_asc_or_default as build_aac_lc_asc, parse_asc as parse_aac_asc_info},
+    h264::parse_sps_dimensions as parse_h264_sps_dimensions,
 };
 
 #[derive(Debug, Clone, Default)]

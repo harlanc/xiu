@@ -18,10 +18,16 @@ pub enum HlsTriggerMode {
 }
 
 impl Default for HlsTriggerMode {
-    fn default() -> Self { Self::OnDemand { idle_timeout_secs: 15 } }
+    fn default() -> Self {
+        Self::OnDemand {
+            idle_timeout_secs: 15,
+        }
+    }
 }
 
-fn default_timeout_ms() -> u64 { 3_000 }
+fn default_timeout_ms() -> u64 {
+    3_000
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WebhookConfig {
@@ -62,7 +68,9 @@ pub struct Stream {
 
 impl Stream {
     #[inline]
-    pub fn reader_count(&self) -> usize { self.ring.reader_count() }
+    pub fn reader_count(&self) -> usize {
+        self.ring.reader_count()
+    }
 }
 
 /// Exclusive publication guard: removes the stream only if `generation` still matches.
@@ -74,9 +82,19 @@ pub struct PublisherGuard {
 impl Drop for PublisherGuard {
     fn drop(&mut self) {
         let gen = self.stream.generation;
-        if let Some((_, s)) = self.hub.streams.remove_if(&self.stream.key, |_, v| v.generation == gen) {
+        if let Some((_, s)) = self
+            .hub
+            .streams
+            .remove_if(&self.stream.key, |_, v| v.generation == gen)
+        {
             s.ring.close();
-            self.hub.enqueue(self.hub.webhooks.on_unpublish.as_deref(), "on_unpublish", &s.key, s.source_protocol, None);
+            self.hub.enqueue(
+                self.hub.webhooks.on_unpublish.as_deref(),
+                "on_unpublish",
+                &s.key,
+                s.source_protocol,
+                None,
+            );
         }
     }
 }
@@ -93,12 +111,20 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new() -> Arc<Self> { Self::with_webhooks(WebhookConfig::default()) }
+    pub fn new() -> Arc<Self> {
+        Self::with_webhooks(WebhookConfig::default())
+    }
 
     pub fn with_webhooks(cfg: WebhookConfig) -> Arc<Self> {
-        let async_hooks = cfg.on_unpublish.is_some() || cfg.on_play.is_some() || cfg.on_stop.is_some() || cfg.on_hls.is_some();
+        let async_hooks = cfg.on_unpublish.is_some()
+            || cfg.on_play.is_some()
+            || cfg.on_stop.is_some()
+            || cfg.on_hls.is_some();
         let http_client = (cfg.on_publish.is_some() || async_hooks).then(|| {
-            reqwest::Client::builder().timeout(Duration::from_millis(cfg.timeout_ms.max(100))).build().unwrap_or_default()
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(cfg.timeout_ms.max(100)))
+                .build()
+                .unwrap_or_default()
         });
         let notify_tx = async_hooks.then(|| {
             let (tx, mut rx) = mpsc::channel::<(String, serde_json::Value)>(256);
@@ -114,14 +140,24 @@ impl Hub {
         });
         let (publish_tx, _) = broadcast::channel(64);
         Arc::new(Self {
-            next_gen: AtomicU64::new(1), streams: DashMap::new(), publish_tx,
-            publish_notify: Notify::new(), pull_tx: OnceLock::new(), webhooks: cfg, http_client, notify_tx,
+            next_gen: AtomicU64::new(1),
+            streams: DashMap::new(),
+            publish_tx,
+            publish_notify: Notify::new(),
+            pull_tx: OnceLock::new(),
+            webhooks: cfg,
+            http_client,
+            notify_tx,
         })
     }
 
-    pub fn watch_publish(&self) -> broadcast::Receiver<StreamKey> { self.publish_tx.subscribe() }
+    pub fn watch_publish(&self) -> broadcast::Receiver<StreamKey> {
+        self.publish_tx.subscribe()
+    }
 
-    pub fn set_pull_trigger(&self, tx: mpsc::Sender<StreamKey>) { let _ = self.pull_tx.set(tx); }
+    pub fn set_pull_trigger(&self, tx: mpsc::Sender<StreamKey>) {
+        let _ = self.pull_tx.set(tx);
+    }
 
     pub async fn publish(
         self: &Arc<Self>,
@@ -138,16 +174,28 @@ impl Hub {
                 "event": "on_publish", "app": key.app(), "stream": key.stream(),
                 "protocol": source_protocol, "remote_addr": remote_addr,
             });
-            let resp = client.post(url).json(&payload).send().await.map_err(|e| HubError::AdmissionDenied(e.to_string()))?;
+            let resp = client
+                .post(url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| HubError::AdmissionDenied(e.to_string()))?;
             if !resp.status().is_success() {
-                return Err(HubError::AdmissionDenied(format!("status {}", resp.status())));
+                return Err(HubError::AdmissionDenied(format!(
+                    "status {}",
+                    resp.status()
+                )));
             }
         }
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let stream = Arc::new(Stream {
-            key: key.clone(), generation, source_protocol, ring: GopRingBuffer::new(ring_capacity),
-            aac_bridge: Mutex::new(Weak::new()), opus_bridge: Mutex::new(Weak::new()),
+            key: key.clone(),
+            generation,
+            source_protocol,
+            ring: GopRingBuffer::new(ring_capacity),
+            aac_bridge: Mutex::new(Weak::new()),
+            opus_bridge: Mutex::new(Weak::new()),
         });
         match self.streams.entry(key) {
             Entry::Occupied(e) => Err(HubError::AlreadyPublished(e.key().clone())),
@@ -155,18 +203,30 @@ impl Hub {
                 v.insert(Arc::clone(&stream));
                 let _ = self.publish_tx.send(stream.key.clone());
                 self.publish_notify.notify_waiters();
-                Ok(PublisherGuard { hub: Arc::clone(self), stream })
+                Ok(PublisherGuard {
+                    hub: Arc::clone(self),
+                    stream,
+                })
             }
         }
     }
 
-    pub fn subscribe(&self, key: &StreamKey, policy: LagPolicy) -> Option<(Arc<Stream>, RingReader)> {
+    pub fn subscribe(
+        &self,
+        key: &StreamKey,
+        policy: LagPolicy,
+    ) -> Option<(Arc<Stream>, RingReader)> {
         let stream = self.streams.get(key)?.clone();
         let reader = stream.ring.subscribe(policy);
         Some((stream, reader))
     }
 
-    pub async fn subscribe_or_pull(&self, key: &StreamKey, policy: LagPolicy, wait: Duration) -> Option<(Arc<Stream>, RingReader)> {
+    pub async fn subscribe_or_pull(
+        &self,
+        key: &StreamKey,
+        policy: LagPolicy,
+        wait: Duration,
+    ) -> Option<(Arc<Stream>, RingReader)> {
         if let Some(sub) = self.subscribe(key, policy) {
             return Some(sub);
         }
@@ -175,29 +235,62 @@ impl Hub {
         tokio::time::timeout(wait, async {
             loop {
                 let notified = self.publish_notify.notified();
-                if let Some(sub) = self.subscribe(key, policy) { return sub; }
+                if let Some(sub) = self.subscribe(key, policy) {
+                    return sub;
+                }
                 notified.await;
             }
-        }).await.ok()
+        })
+        .await
+        .ok()
     }
 
-    pub fn get(&self, key: &StreamKey) -> Option<Arc<Stream>> { self.streams.get(key).map(|s| Arc::clone(&*s)) }
+    pub fn get(&self, key: &StreamKey) -> Option<Arc<Stream>> {
+        self.streams.get(key).map(|s| Arc::clone(&*s))
+    }
 
-    pub fn list_streams(&self) -> Vec<Arc<Stream>> { self.streams.iter().map(|e| Arc::clone(e.value())).collect() }
+    pub fn list_streams(&self) -> Vec<Arc<Stream>> {
+        self.streams.iter().map(|e| Arc::clone(e.value())).collect()
+    }
 
     pub fn notify_play(&self, key: &StreamKey, protocol: &'static str, remote_addr: Option<&str>) {
-        self.enqueue(self.webhooks.on_play.as_deref(), "on_play", key, protocol, remote_addr);
+        self.enqueue(
+            self.webhooks.on_play.as_deref(),
+            "on_play",
+            key,
+            protocol,
+            remote_addr,
+        );
     }
 
     pub fn notify_stop(&self, key: &StreamKey, protocol: &'static str, remote_addr: Option<&str>) {
-        self.enqueue(self.webhooks.on_stop.as_deref(), "on_stop", key, protocol, remote_addr);
+        self.enqueue(
+            self.webhooks.on_stop.as_deref(),
+            "on_stop",
+            key,
+            protocol,
+            remote_addr,
+        );
     }
 
     pub fn notify_hls(&self, key: &StreamKey, segment_path: &str) {
-        self.enqueue(self.webhooks.on_hls.as_deref(), "on_hls", key, "hls", Some(segment_path));
+        self.enqueue(
+            self.webhooks.on_hls.as_deref(),
+            "on_hls",
+            key,
+            "hls",
+            Some(segment_path),
+        );
     }
 
-    fn enqueue(&self, url: Option<&str>, event: &'static str, key: &StreamKey, protocol: &'static str, detail: Option<&str>) {
+    fn enqueue(
+        &self,
+        url: Option<&str>,
+        event: &'static str,
+        key: &StreamKey,
+        protocol: &'static str,
+        detail: Option<&str>,
+    ) {
         if let (Some(url), Some(tx)) = (url, &self.notify_tx) {
             let body = serde_json::json!({
                 "event": event, "app": key.app(), "stream": key.stream(), "protocol": protocol, "detail": detail,

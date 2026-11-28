@@ -1,10 +1,9 @@
 use bytes::{Bytes, BytesMut};
 use bytesio::bytes_reader::BytesReader;
-use h264_decoder::sps::SpsParser;
-use smallvec::SmallVec;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use xflv::amf0::{amf0_reader::Amf0Reader, Amf0ValueType};
+use xflv::amf0::{amf0_reader::Amf0Reader, amf0_to_json, Amf0ValueType};
+use xiu_codec::{aac::parse_asc_with_fallback, h264::parse_avcc, h265::parse_hvcc, nalu::split_length_prefixed_nalus};
 use xiu_core::hub::{Hub, PublisherGuard};
 use xiu_core::io::TimelineNormalizer;
 use xiu_core::media::{
@@ -12,11 +11,6 @@ use xiu_core::media::{
 };
 
 use super::errors::{SessionError, SessionErrorValue};
-
-const AAC_SAMPLE_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
 
 /// Zero-copy RTMP Push demuxer feeding `xiu_core::hub::Hub` directly.
 pub struct RtmpPublisher {
@@ -73,7 +67,7 @@ impl RtmpPublisher {
                 json_map.insert(k, jv);
             }
         }
-        let dts_us = self.normalizer.normalize(timestamp, 1_000);
+        let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
         let frame = Arc::new(MediaFrame {
             dts_us,
             pts_us: dts_us,
@@ -100,7 +94,10 @@ impl RtmpPublisher {
                 let pkt_type = raw[1];
                 let body = raw.slice(2..);
                 if pkt_type == 0 {
-                    if let Some((sample_rate, channels)) = parse_aac_asc(&body, sound_type) {
+                    let fallback_ch = if sound_type == 1 { 2 } else { 1 };
+                    if let Some((sample_rate, channels)) =
+                        parse_asc_with_fallback(&body, fallback_ch)
+                    {
                         self.guard.stream.ring.set_audio_config(AudioCodecConfig::Aac {
                             asc: body,
                             sample_rate,
@@ -108,7 +105,7 @@ impl RtmpPublisher {
                         });
                     }
                 } else if pkt_type == 1 && !body.is_empty() {
-                    let dts_us = self.normalizer.normalize(timestamp, 1_000);
+                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
                     self.guard.stream.ring.push(Arc::new(MediaFrame {
                         dts_us,
                         pts_us: dts_us,
@@ -132,7 +129,7 @@ impl RtmpPublisher {
                 }
                 let body = raw.slice(1..);
                 if !body.is_empty() {
-                    let dts_us = self.normalizer.normalize(timestamp, 1_000);
+                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
                     let codec = if is_alaw { AudioCodec::Pcma } else { AudioCodec::Pcmu };
                     self.guard.stream.ring.push(Arc::new(MediaFrame {
                         dts_us,
@@ -144,7 +141,7 @@ impl RtmpPublisher {
             13 => {
                 let body = raw.slice(1..);
                 if !body.is_empty() {
-                    let dts_us = self.normalizer.normalize(timestamp, 1_000);
+                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
                     self.guard.stream.ring.push(Arc::new(MediaFrame {
                         dts_us,
                         pts_us: dts_us,
@@ -238,8 +235,8 @@ impl RtmpPublisher {
         if units.is_empty() {
             return;
         }
-        let total_bytes = units.iter().map(|u| u.len()).sum();
-        let dts_us = self.normalizer.normalize(timestamp, 1_000);
+        let total_bytes = units.iter().map(Bytes::len).sum();
+        let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
         let pts_us = dts_us + i64::from(cts_ms) * 1_000;
         self.guard.stream.ring.push(Arc::new(MediaFrame {
             dts_us,
@@ -252,167 +249,4 @@ impl RtmpPublisher {
             },
         }));
     }
-}
-
-fn amf0_to_json(val: Amf0ValueType) -> Option<serde_json::Value> {
-    match val {
-        Amf0ValueType::Number(n) => serde_json::Number::from_f64(n).map(serde_json::Value::Number),
-        Amf0ValueType::Boolean(b) => Some(serde_json::Value::Bool(b)),
-        Amf0ValueType::UTF8String(s) | Amf0ValueType::LongUTF8String(s) => {
-            Some(serde_json::Value::String(s))
-        }
-        Amf0ValueType::Null => Some(serde_json::Value::Null),
-        Amf0ValueType::Object(map) | Amf0ValueType::EcmaArray(map) => {
-            let mut obj = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                if let Some(jv) = amf0_to_json(v) {
-                    obj.insert(k, jv);
-                }
-            }
-            Some(serde_json::Value::Object(obj))
-        }
-        Amf0ValueType::StrictArray(arr) => {
-            Some(serde_json::Value::Array(arr.into_iter().filter_map(amf0_to_json).collect()))
-        }
-        Amf0ValueType::END => None,
-    }
-}
-
-fn parse_aac_asc(asc: &Bytes, fallback_sound_type: u8) -> Option<(u32, u8)> {
-    if asc.len() < 2 {
-        return None;
-    }
-    let b0 = asc[0];
-    let b1 = asc[1];
-    let freq_idx = (((b0 & 0x07) << 1) | (b1 >> 7)) as usize;
-    let sample_rate = if freq_idx == 0x0f && asc.len() >= 5 {
-        (((asc[1] & 0x7f) as u32) << 17)
-            | ((asc[2] as u32) << 9)
-            | ((asc[3] as u32) << 1)
-            | ((asc[4] >> 7) as u32)
-    } else {
-        AAC_SAMPLE_RATES.get(freq_idx).copied().unwrap_or(48_000)
-    };
-    let ch_cfg = (b1 >> 3) & 0x0f;
-    let channels = match ch_cfg {
-        0 => if fallback_sound_type == 1 { 2 } else { 1 },
-        7 => 8,
-        c => c,
-    };
-    Some((sample_rate, channels))
-}
-
-fn parse_avcc(body: &Bytes) -> Option<(usize, Bytes, Bytes, u32, u32)> {
-    if body.len() < 7 {
-        return None;
-    }
-    let len_size = ((body[4] & 0x03) + 1) as usize;
-    let num_sps = (body[5] & 0x1f) as usize;
-    let mut off = 6;
-    let mut first_sps = Bytes::new();
-    for i in 0..num_sps {
-        if off + 2 > body.len() {
-            return None;
-        }
-        let sps_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-        off += 2;
-        if off + sps_len > body.len() {
-            return None;
-        }
-        if i == 0 {
-            first_sps = body.slice(off..off + sps_len);
-        }
-        off += sps_len;
-    }
-    if off >= body.len() || first_sps.is_empty() {
-        return None;
-    }
-    let num_pps = body[off] as usize;
-    off += 1;
-    let mut first_pps = Bytes::new();
-    for i in 0..num_pps {
-        if off + 2 > body.len() {
-            return None;
-        }
-        let pps_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-        off += 2;
-        if off + pps_len > body.len() {
-            return None;
-        }
-        if i == 0 {
-            first_pps = body.slice(off..off + pps_len);
-        }
-        off += pps_len;
-    }
-    if first_pps.is_empty() {
-        return None;
-    }
-    let (width, height) = if first_sps.len() > 1 {
-        let reader = BytesReader::new(BytesMut::from(&first_sps[1..]));
-        SpsParser::new(reader).parse().unwrap_or((0, 0))
-    } else {
-        (0, 0)
-    };
-    Some((len_size, first_sps, first_pps, width, height))
-}
-
-fn parse_hvcc(body: &Bytes) -> Option<(usize, Bytes, Bytes, Bytes)> {
-    if body.len() < 23 {
-        return None;
-    }
-    let len_size = ((body[21] & 0x03) + 1) as usize;
-    let num_arrays = body[22] as usize;
-    let mut off = 23;
-    let (mut vps, mut sps, mut pps) = (Bytes::new(), Bytes::new(), Bytes::new());
-    for _ in 0..num_arrays {
-        if off + 3 > body.len() {
-            return None;
-        }
-        let nalu_type = body[off] & 0x3f;
-        let num_nalus = u16::from_be_bytes([body[off + 1], body[off + 2]]) as usize;
-        off += 3;
-        for i in 0..num_nalus {
-            if off + 2 > body.len() {
-                return None;
-            }
-            let len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-            off += 2;
-            if off + len > body.len() {
-                return None;
-            }
-            if i == 0 {
-                match nalu_type {
-                    32 => vps = body.slice(off..off + len),
-                    33 => sps = body.slice(off..off + len),
-                    34 => pps = body.slice(off..off + len),
-                    _ => {}
-                }
-            }
-            off += len;
-        }
-    }
-    (!sps.is_empty() && !pps.is_empty()).then_some((len_size, vps, sps, pps))
-}
-
-fn split_length_prefixed_nalus(body: &Bytes, len_size: usize) -> SmallVec<[Bytes; 4]> {
-    let mut units = SmallVec::new();
-    if !(1..=4).contains(&len_size) {
-        return units;
-    }
-    let mut off = 0;
-    while off + len_size <= body.len() {
-        let mut nalu_len = 0usize;
-        for &b in &body[off..off + len_size] {
-            nalu_len = (nalu_len << 8) | (b as usize);
-        }
-        off += len_size;
-        if nalu_len > body.len() - off {
-            break;
-        }
-        if nalu_len > 0 {
-            units.push(body.slice(off..off + nalu_len));
-        }
-        off += nalu_len;
-    }
-    units
 }
