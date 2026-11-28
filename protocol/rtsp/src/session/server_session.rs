@@ -98,7 +98,18 @@ impl RtspServerSession {
         let mut unpacked: SmallVec<[UnpackedItem; 4]> = SmallVec::new();
 
         loop {
+            let pub_cancel = self.publisher.as_ref().map(|g| Arc::clone(&g.stream));
             tokio::select! {
+                biased;
+                _ = async {
+                    match &pub_cancel {
+                        Some(s) => s.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.publisher = None;
+                    return Ok(());
+                }
                 wire = read_wire_frame(&mut self.read_half, &mut self.read_buf) => {
                     match wire? {
                         None => {
@@ -298,7 +309,11 @@ impl RtspServerSession {
         let mut reader =
             stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
         if reader.tracks().video.is_none()
-            && stream.ring.in_frames.load(std::sync::atomic::Ordering::Relaxed) < 25
+            && stream
+                .ring
+                .in_frames
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < 25
         {
             let _ = tokio::time::timeout(Duration::from_millis(1500), async {
                 while reader.tracks().video.is_none() && !stream.ring.is_closed() {
@@ -385,7 +400,12 @@ impl RtspServerSession {
         let remote_str = self.remote_addr.to_string();
         let guard = match self
             .hub
-            .publish(key.clone(), "rtsp", DEFAULT_RING_CAPACITY, Some(&remote_str))
+            .publish(
+                key.clone(),
+                "rtsp",
+                DEFAULT_RING_CAPACITY,
+                Some(&remote_str),
+            )
             .await
         {
             Ok(g) => g,
@@ -458,16 +478,17 @@ impl RtspServerSession {
         match trans.protocol_type {
             ProtocolType::TCP => {
                 if trans.interleaved.is_none() {
-                    let base = if track_type == TrackType::Video { 0u8 } else { 2u8 };
+                    let base = if track_type == TrackType::Video {
+                        0u8
+                    } else {
+                        2u8
+                    };
                     trans.interleaved = Some([base, base + 1]);
                 }
                 track.set_transport(trans.clone());
             }
             ProtocolType::UDP => {
-                let (c_rtp, c_rtcp) = trans
-                    .client_port
-                    .map(|p| (p[0], p[1]))
-                    .unwrap_or((0, 0));
+                let (c_rtp, c_rtcp) = trans.client_port.map(|p| (p[0], p[1])).unwrap_or((0, 0));
                 let (rtp_sock, rtcp_sock, s_rtp, s_rtcp) =
                     bind_udp_pair(self.remote_addr.is_ipv6()).await?;
 
@@ -710,7 +731,9 @@ impl RtspServerSession {
             ..Default::default()
         };
         if let Some(cseq) = get_header_ci(&rtsp_request.headers, "CSeq") {
-            response.headers.insert("CSeq".to_string(), cseq.to_string());
+            response
+                .headers
+                .insert("CSeq".to_string(), cseq.to_string());
         }
         response
     }

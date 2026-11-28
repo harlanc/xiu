@@ -1,12 +1,27 @@
-#![allow(non_local_definitions)]
-use failure::Fail;
+use std::fmt;
 
+#[derive(Debug)]
 pub struct LogError {
     pub value: LogErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum LogErrorValue {
-    #[fail(display = "write file error")]
     IOError(std::io::Error),
 }
+
+impl fmt::Display for LogErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IOError(e) => write!(f, "write file error: {e}"),
+        }
+    }
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.value, f)
+    }
+}
+
+impl std::error::Error for LogError {}

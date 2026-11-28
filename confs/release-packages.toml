@@ -15,10 +15,16 @@ release = "confs/release/common.Cargo.toml"
 manifest = "library/common/Cargo.toml"
 
 [[package]]
-name = "h264-decoder"
-source = "library/codec/h264"
-release = "confs/release/h264.Cargo.toml"
-manifest = "library/codec/h264/Cargo.toml"
+name = "xiu-core"
+source = "library/core"
+release = "confs/release/core.Cargo.toml"
+manifest = "library/core/Cargo.toml"
+
+[[package]]
+name = "xiu-codec"
+source = "library/codec"
+release = "confs/release/codec.Cargo.toml"
+manifest = "library/codec/Cargo.toml"
 
 [[package]]
 name = "xmpegts"
@@ -31,12 +37,6 @@ name = "xflv"
 source = "library/container/flv"
 release = "confs/release/flv.Cargo.toml"
 manifest = "library/container/flv/Cargo.toml"
-
-[[package]]
-name = "streamhub"
-source = "library/streamhub"
-release = "confs/release/streamhub.Cargo.toml"
-manifest = "library/streamhub/Cargo.toml"
 
 [[package]]
 name = "hls"

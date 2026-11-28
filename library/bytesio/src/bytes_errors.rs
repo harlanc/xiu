@@ -1,25 +1,22 @@
-#![allow(non_local_definitions)]
-use super::bytesio_errors::BytesIOError;
-use std::io;
-// use tokio::time::Elapsed;
+use std::{fmt, io};
 
-use failure::{Backtrace, Fail};
-use std::fmt;
-
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum BytesReadErrorValue {
-    #[fail(display = "not enough bytes to read")]
     NotEnoughBytes,
-    #[fail(display = "empty stream")]
     EmptyStream,
-    #[fail(display = "io error: {}", _0)]
-    IO(#[cause] io::Error),
-    #[fail(display = "index out of range")]
+    IO(io::Error),
     IndexOutofRange,
-    #[fail(display = "bytesio read error: {}", _0)]
-    BytesIOError(BytesIOError),
-    // #[fail(display = "elapsed: {}", _0)]
-    // TimeoutError(#[cause] Elapsed),
+}
+
+impl fmt::Display for BytesReadErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotEnoughBytes => f.write_str("not enough bytes to read"),
+            Self::EmptyStream => f.write_str("empty stream"),
+            Self::IO(e) => write!(f, "io error: {e}"),
+            Self::IndexOutofRange => f.write_str("index out of range"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -28,96 +25,61 @@ pub struct BytesReadError {
 }
 
 impl From<BytesReadErrorValue> for BytesReadError {
-    fn from(val: BytesReadErrorValue) -> Self {
-        BytesReadError { value: val }
+    fn from(value: BytesReadErrorValue) -> Self {
+        Self { value }
     }
 }
 
 impl From<io::Error> for BytesReadError {
     fn from(error: io::Error) -> Self {
-        BytesReadError {
+        Self {
             value: BytesReadErrorValue::IO(error),
         }
     }
 }
 
-impl From<BytesIOError> for BytesReadError {
-    fn from(error: BytesIOError) -> Self {
-        BytesReadError {
-            value: BytesReadErrorValue::BytesIOError(error),
-        }
+impl fmt::Display for BytesReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.value, f)
     }
 }
 
-// impl From<Elapsed> for BytesReadError {
-//     fn from(error: Elapsed) -> Self {
-//         BytesReadError {
-//             value: BytesReadErrorValue::TimeoutError(error),
-//         }
-//     }
-// }
+impl std::error::Error for BytesReadError {}
+
+#[derive(Debug)]
+pub enum BytesWriteErrorValue {
+    IO(io::Error),
+    Timeout,
+    OutofIndex,
+}
+
+impl fmt::Display for BytesWriteErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IO(e) => write!(f, "io error: {e}"),
+            Self::Timeout => f.write_str("write time out"),
+            Self::OutofIndex => f.write_str("outof index"),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct BytesWriteError {
     pub value: BytesWriteErrorValue,
 }
 
-#[derive(Debug, Fail)]
-pub enum BytesWriteErrorValue {
-    #[fail(display = "io error")]
-    IO(io::Error),
-    #[fail(display = "bytes io error: {}", _0)]
-    BytesIOError(BytesIOError),
-    #[fail(display = "write time out")]
-    Timeout,
-    #[fail(display = "outof index")]
-    OutofIndex,
-}
-
 impl From<io::Error> for BytesWriteError {
     fn from(error: io::Error) -> Self {
-        BytesWriteError {
+        Self {
             value: BytesWriteErrorValue::IO(error),
         }
     }
 }
 
-impl From<BytesIOError> for BytesWriteError {
-    fn from(error: BytesIOError) -> Self {
-        BytesWriteError {
-            value: BytesWriteErrorValue::BytesIOError(error),
-        }
-    }
-}
-
-impl fmt::Display for BytesReadError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Display::fmt(&self.value, f)
-    }
-}
-
-impl Fail for BytesReadError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
-
 impl fmt::Display for BytesWriteError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for BytesWriteError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for BytesWriteError {}

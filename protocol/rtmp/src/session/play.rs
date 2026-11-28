@@ -1,16 +1,10 @@
-use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use bytesio::{
-    bytesio::{NetType, TNetIO},
-    bytesio_errors::{BytesIOError, BytesIOErrorValue},
-};
+use bytes::Bytes;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::Mutex;
 use xflv::amf0::{amf0_writer::Amf0Writer, json_to_amf0, Amf0ValueType};
 use xiu_codec::{h264::build_avcc, h265::build_hvcc};
 use xiu_core::io::VectoredPacketQueue;
@@ -19,7 +13,7 @@ use xiu_core::media::{
 };
 use xiu_core::ring::{ReadBatch, RingReader, TrackCatalog};
 
-use super::errors::{SessionError, SessionErrorValue};
+use super::errors::SessionError;
 use crate::chunk::{
     define::csid_type,
     unpacketizer::{ChunkUnpacketizer, UnpackResult},
@@ -30,35 +24,6 @@ use crate::messages::{
 };
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub(crate) struct SharedWriteHalf(pub Arc<Mutex<Option<OwnedWriteHalf>>>);
-
-#[async_trait]
-impl TNetIO for SharedWriteHalf {
-    fn get_net_type(&self) -> NetType {
-        NetType::TCP
-    }
-
-    async fn write(&mut self, bytes: Bytes) -> Result<(), BytesIOError> {
-        let mut guard = self.0.lock().await;
-        let writer = guard.as_mut().ok_or(BytesIOError {
-            value: BytesIOErrorValue::NoneReturn,
-        })?;
-        writer.write_all(&bytes).await?;
-        writer.flush().await?;
-        Ok(())
-    }
-
-    async fn read(&mut self) -> Result<BytesMut, BytesIOError> {
-        Err(BytesIOError {
-            value: BytesIOErrorValue::NoneReturn,
-        })
-    }
-
-    async fn read_timeout(&mut self, _duration: Duration) -> Result<BytesMut, BytesIOError> {
-        self.read().await
-    }
-}
 
 /// Streams a `RingReader` over split TCP halves as RTMP chunks using `VectoredPacketQueue` (`writev`).
 pub async fn stream_rtmp_session(
@@ -161,14 +126,7 @@ async fn flush_rtmp_queue(
     if queue.is_empty() {
         return Ok(());
     }
-    queue
-        .flush_vectored(write_half, WRITE_TIMEOUT)
-        .await
-        .map_err(|io_err| SessionError {
-            value: SessionErrorValue::BytesIOError(BytesIOError {
-                value: BytesIOErrorValue::IOError(io_err),
-            }),
-        })?;
+    queue.flush_vectored(write_half, WRITE_TIMEOUT).await?;
     Ok(())
 }
 
@@ -420,14 +378,7 @@ pub fn encode_media_frame_msg(
             );
         }
         FramePayload::MetaData { .. } => {
-            encode_metadata_msg(
-                frame,
-                dts_ms,
-                msg_stream_id,
-                max_chunk_size,
-                parts,
-                queue,
-            )?;
+            encode_metadata_msg(frame, dts_ms, msg_stream_id, max_chunk_size, parts, queue)?;
         }
     }
     Ok(())

@@ -1,294 +1,305 @@
-extern crate aws_sdk_s3;
-use crate::config::{AuthConfig, AuthSecretConfig};
-use commonlib::auth::AuthType;
 use std::sync::Arc;
-use xrtsp::relay::pull_client_manager::RtspPullClientManager;
+use std::time::Duration;
 
-use {
-    super::api,
-    super::config::Config,
-    anyhow::Result,
-    commonlib::auth::Auth,
-    hls::remuxer::HlsManager,
-    hls::server as hls_server,
-    httpflv::server as httpflv_server,
-    rtmp::{
-        relay::{pull_client::PullClient, push_client::PushClient},
-        rtmp::RtmpServer,
-    },
-    streamhub::{notify::http::HttpNotifier, notify::Notifier, StreamsHub},
-    tokio::sync::mpsc,
-    xiu_core::hub::{Hub, WebhookConfig},
-    xrtsp::rtsp::RtspServer,
-    xwebrtc::webrtc::WebRTCServer,
-};
+use anyhow::{Context, Result};
+use commonlib::auth::{Auth, AuthType};
+use hls::remuxer::HlsManager;
+use hls::server as hls_server;
+use httpflv::server as httpflv_server;
+use rtmp::relay::{pull_client::PullClient, push_client::PushClient};
+use rtmp::rtmp::RtmpServer;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use xiu_core::hub::Hub;
+use xrtsp::relay::pull_client_manager::RtspPullClientManager;
+use xrtsp::rtsp::RtspServer;
+use xwebrtc::webrtc::WebRTCServer;
+
+use crate::api::{self, ApiState};
+use crate::config::{AuthConfig, AuthSecretConfig, Config, HlsConfig};
 
 pub struct Service {
     cfg: Config,
+    hub: Option<Arc<Hub>>,
+    rtsp_pulls: Option<Arc<RtspPullClientManager>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl Service {
     pub fn new(cfg: Config) -> Self {
-        Service { cfg }
-    }
-
-    fn gen_auth(auth_config: &Option<AuthConfig>, authsecret: &AuthSecretConfig) -> Option<Auth> {
-        if let Some(cfg) = auth_config {
-            let auth_type = if let Some(push_enabled) = cfg.push_enabled {
-                if push_enabled && cfg.pull_enabled {
-                    AuthType::Both
-                } else if !push_enabled && !cfg.pull_enabled {
-                    AuthType::None
-                } else if push_enabled && !cfg.pull_enabled {
-                    AuthType::Push
-                } else {
-                    AuthType::Pull
-                }
-            } else if cfg.pull_enabled {
-                AuthType::Pull
-            } else {
-                AuthType::None
-            };
-            Some(Auth::new(
-                authsecret.key.clone(),
-                authsecret.password.clone(),
-                authsecret.push_password.clone(),
-                cfg.algorithm.clone(),
-                auth_type,
-            ))
-        } else {
-            None
+        Self {
+            cfg,
+            hub: None,
+            rtsp_pulls: None,
+            shutdown_tx: None,
+            tasks: Vec::new(),
         }
     }
 
+    fn gen_auth(auth_config: &Option<AuthConfig>, secret: &AuthSecretConfig) -> Option<Auth> {
+        let cfg = auth_config.as_ref()?;
+        let auth_type = match (cfg.push_enabled.unwrap_or(false), cfg.pull_enabled) {
+            (true, true) => AuthType::Both,
+            (true, false) => AuthType::Push,
+            (false, true) => AuthType::Pull,
+            (false, false) => AuthType::None,
+        };
+        Some(Auth::new(
+            secret.key.clone(),
+            secret.password.clone(),
+            secret.push_password.clone(),
+            cfg.algorithm.clone(),
+            auth_type,
+        ))
+    }
+
+    /// Pre-binds all configured TCP listeners synchronously before spawning workers (Fail-fast).
     pub async fn run(&mut self) -> Result<()> {
+        self.cfg.validate()?;
         xwebrtc::install_default_crypto_provider();
 
-        let (event_producer, event_consumer) = mpsc::unbounded_channel();
-        let notifier: Option<Arc<dyn Notifier>> = match &self.cfg.httpnotify {
-            Some(httpnotifier) if httpnotifier.enabled => Some(Arc::new(HttpNotifier::new(
-                httpnotifier.streamhub_config(),
-                event_producer.clone(),
-            ))),
+        // Phase 1: Fail-fast synchronous port pre-binding
+        let rtmp_listener = match &self.cfg.rtmp {
+            Some(c) if c.enabled => {
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind RTMP listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let rtsp_listener = match &self.cfg.rtsp {
+            Some(c) if c.enabled => {
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind RTSP listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let webrtc_listener = match &self.cfg.webrtc {
+            Some(c) if c.enabled => {
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind WebRTC listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let httpflv_listener = match &self.cfg.httpflv {
+            Some(c) if c.enabled => {
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind HTTP-FLV listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let hls_listener = match &self.cfg.hls {
+            Some(c) if c.enabled => {
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind HLS listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let api_listener = match &self.cfg.api {
+            Some(c) if c.enabled => {
+                if !c.bind.is_loopback() && c.token.as_deref().unwrap_or("").is_empty() {
+                    log::warn!(
+                        "management API is bound to non-loopback address {} without a bearer token!",
+                        c.socket_addr()
+                    );
+                }
+                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind API listener on {}", c.socket_addr())
+                })?)
+            }
             _ => None,
         };
 
-        let hub = match &self.cfg.httpnotify {
-            Some(n) if n.enabled => Hub::with_webhooks(WebhookConfig {
-                on_publish: n.on_publish.clone(),
-                on_unpublish: n.on_unpublish.clone(),
-                on_play: n.on_play.clone(),
-                on_stop: n.on_stop.clone(),
-                on_hls: n.on_hls.clone(),
-                timeout_ms: 3_000,
-            }),
+        // Phase 2: Construct Hub & protocol managers
+        let hub = match &self.cfg.webhooks {
+            Some(w) if w.enabled => Hub::with_webhooks(w.to_hub_config()),
             _ => Hub::new(),
         };
+        let rtsp_pulls = RtspPullClientManager::new(Arc::clone(&hub));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let mut stream_hub = StreamsHub::new(notifier, event_producer, event_consumer);
-
-        self.start_httpflv(Arc::clone(&hub)).await?;
-        self.start_hls(Arc::clone(&hub)).await?;
-        self.start_rtmp(Arc::clone(&hub)).await?;
-        self.start_rtsp(Arc::clone(&hub), &mut stream_hub).await?;
-        self.start_webrtc(Arc::clone(&hub)).await?;
-        self.start_http_api_server(&mut stream_hub).await?;
-
-        tokio::spawn(async move {
-            stream_hub.run().await;
-            log::info!("stream hub end...");
-        });
-        Ok(())
-    }
-
-    async fn start_http_api_server(&mut self, stream_hub: &mut StreamsHub) -> Result<()> {
-        let http_api_port = match &self.cfg.httpapi {
-            Some(httpapi) if !httpapi.enabled || httpapi.port == 0 => return Ok(()),
-            Some(httpapi) => httpapi.port,
-            None => 8000,
-        };
-        let producer = stream_hub.get_hub_event_sender();
-
-        tokio::spawn(async move {
-            api::run(producer, http_api_port).await;
-        });
-        Ok(())
-    }
-
-    async fn start_rtmp(&mut self, hub: Arc<Hub>) -> Result<()> {
-        let Some(rtmp_cfg_value) = &self.cfg.rtmp else {
-            return Ok(());
-        };
-        if !rtmp_cfg_value.enabled {
-            return Ok(());
+        if let (Some(listener), Some(c)) = (httpflv_listener, &self.cfg.httpflv) {
+            let hub_flv = Arc::clone(&hub);
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = httpflv_server::serve_listener(listener, hub_flv, auth, rx).await
+                {
+                    log::error!("httpflv server error: {err}");
+                }
+            }));
         }
 
-        let gop_num = rtmp_cfg_value.gop_num.unwrap_or(1);
-        let gop_max_frame_num = rtmp_cfg_value.gop_max_frame_num;
+        if let (Some(listener), Some(c)) = (hls_listener, &self.cfg.hls) {
+            let s3_client = Self::build_s3_client(c).await;
+            let manager = HlsManager::new(Arc::clone(&hub), c.remuxer_config(), s3_client);
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = hls_server::serve_listener(listener, manager, auth, rx).await {
+                    log::error!("hls server error: {err}");
+                }
+            }));
+        }
 
-        if let Some(push_cfg_values) = &rtmp_cfg_value.push {
-            for push_value in push_cfg_values {
-                if !push_value.enabled {
+        if let (Some(listener), Some(c)) = (rtmp_listener, &self.cfg.rtmp) {
+            for push_ep in &c.push {
+                if !push_ep.enabled {
                     continue;
                 }
-                let address = format!("{}:{}", push_value.address, push_value.port);
+                let address = format!("{}:{}", push_ep.address, push_ep.port);
                 let mut push_client = PushClient::new(address, Arc::clone(&hub));
-                tokio::spawn(async move {
-                    if let Err(err) = push_client.run().await {
-                        log::error!("push client error {err}");
+                let mut rx = shutdown_rx.clone();
+                self.tasks.push(tokio::spawn(async move {
+                    tokio::select! {
+                        res = push_client.run() => {
+                            if let Err(err) = res {
+                                log::error!("rtmp push client error: {err}");
+                            }
+                        }
+                        _ = wait_shutdown(&mut rx) => {}
                     }
-                });
+                }));
             }
+
+            if let Some(pull_ep) = &c.pull {
+                if pull_ep.enabled {
+                    let address = format!("{}:{}", pull_ep.address, pull_ep.port);
+                    log::info!("start rtmp pull client from address: {address}");
+                    let (pull_tx, pull_rx) = mpsc::channel(64);
+                    hub.set_pull_trigger(pull_tx);
+                    let mut pull_client = PullClient::new(address, Arc::clone(&hub), pull_rx);
+                    let mut rx = shutdown_rx.clone();
+                    self.tasks.push(tokio::spawn(async move {
+                        tokio::select! {
+                            res = pull_client.run() => {
+                                if let Err(err) = res {
+                                    log::error!("rtmp pull client error: {err}");
+                                }
+                            }
+                            _ = wait_shutdown(&mut rx) => {}
+                        }
+                    }));
+                }
+            }
+
+            let hub_rtmp = Arc::clone(&hub);
+            let initial_gops = c.initial_gops;
+            let ring_cap = Some(c.ring_capacity);
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) =
+                    RtmpServer::serve_listener(listener, hub_rtmp, initial_gops, ring_cap, auth, rx)
+                        .await
+                {
+                    log::error!("rtmp server error: {err}");
+                }
+            }));
         }
 
-        if let Some(pull_cfg_value) = &rtmp_cfg_value.pull {
-            if pull_cfg_value.enabled {
-                let address = format!("{}:{}", pull_cfg_value.address, pull_cfg_value.port);
-                log::info!("start rtmp pull client from address: {address}");
-                let (pull_tx, pull_rx) = mpsc::channel(64);
-                hub.set_pull_trigger(pull_tx);
-                let mut pull_client = PullClient::new(address, Arc::clone(&hub), pull_rx);
-                tokio::spawn(async move {
-                    if let Err(err) = pull_client.run().await {
-                        log::error!("pull client error {err}");
-                    }
-                });
-            }
+        if let (Some(listener), Some(c)) = (rtsp_listener, &self.cfg.rtsp) {
+            let hub_rtsp = Arc::clone(&hub);
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) =
+                    RtspServer::serve_listener_with_shutdown(listener, hub_rtsp, auth, rx).await
+                {
+                    log::error!("rtsp server error: {err}");
+                }
+            }));
         }
 
-        let listen_port = rtmp_cfg_value.port;
-        let address = format!("0.0.0.0:{listen_port}");
-        let auth = Self::gen_auth(&rtmp_cfg_value.auth, &self.cfg.authsecret);
-        let mut rtmp_server = RtmpServer::new(address, hub, gop_num, gop_max_frame_num, auth);
-        tokio::spawn(async move {
-            if let Err(err) = rtmp_server.run().await {
-                log::error!("rtmp server error: {err}");
-            }
-        });
+        if let (Some(listener), Some(c)) = (webrtc_listener, &self.cfg.webrtc) {
+            let hub_rtc = Arc::clone(&hub);
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = WebRTCServer::serve_listener(listener, hub_rtc, auth, rx).await {
+                    log::error!("webrtc server error: {err}");
+                }
+            }));
+        }
 
+        if let (Some(listener), Some(c)) = (api_listener, &self.cfg.api) {
+            let token = c
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(Arc::from);
+            let state = ApiState {
+                hub: Arc::clone(&hub),
+                rtsp_pulls: Arc::clone(&rtsp_pulls),
+                token,
+            };
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = api::serve_listener(listener, state, rx).await {
+                    log::error!("management api server error: {err}");
+                }
+            }));
+        }
+
+        self.hub = Some(hub);
+        self.rtsp_pulls = Some(rtsp_pulls);
+        self.shutdown_tx = Some(shutdown_tx);
         Ok(())
     }
 
-    async fn start_rtsp(&mut self, hub: Arc<Hub>, stream_hub: &mut StreamsHub) -> Result<()> {
-        let rtsp_cfg = &self.cfg.rtsp;
-
-        if let Some(rtsp_cfg_value) = rtsp_cfg {
-            if !rtsp_cfg_value.enabled {
-                return Ok(());
-            }
-
-            let listen_port = rtsp_cfg_value.port;
-            let address = format!("0.0.0.0:{listen_port}");
-
-            let auth = Self::gen_auth(&rtsp_cfg_value.auth, &self.cfg.authsecret);
-            let mut rtsp_server = RtspServer::new(address, Arc::clone(&hub), auth);
-            tokio::spawn(async move {
-                if let Err(err) = rtsp_server.run().await {
-                    log::error!("rtsp server error: {}", err);
-                }
-            });
-
-            if rtsp_cfg_value.relay_enabled {
-                let mut rtsp_relay_manager = RtspPullClientManager::new(
-                    stream_hub.get_client_event_consumer(),
-                    hub,
-                );
-
-                tokio::spawn(async move {
-                    if let Err(err) = rtsp_relay_manager.run().await {
-                        log::error!("rtsp relay manager error: {}", err);
-                    }
-                });
-            }
+    pub async fn shutdown(&mut self) {
+        log::info!("shutting down xiu services gracefully...");
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
         }
-
-        Ok(())
+        if let Some(pulls) = self.rtsp_pulls.take() {
+            pulls.stop_all();
+        }
+        if let Some(hub) = self.hub.take() {
+            hub.shutdown();
+        }
+        let handles = std::mem::take(&mut self.tasks);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
     }
 
-    async fn start_webrtc(&mut self, hub: Arc<Hub>) -> Result<()> {
-        let webrtc_cfg = &self.cfg.webrtc;
-
-        if let Some(webrtc_cfg_value) = webrtc_cfg {
-            if !webrtc_cfg_value.enabled {
-                return Ok(());
-            }
-
-            let listen_port = webrtc_cfg_value.port;
-            let address = format!("0.0.0.0:{listen_port}");
-
-            let auth = Self::gen_auth(&webrtc_cfg_value.auth, &self.cfg.authsecret);
-            let mut webrtc_server = WebRTCServer::new(address, hub, auth);
-            tokio::spawn(async move {
-                if let Err(err) = webrtc_server.run().await {
-                    log::error!("webrtc server error: {}", err);
-                }
-            });
+    async fn build_s3_client(hls_cfg: &HlsConfig) -> Option<aws_sdk_s3::Client> {
+        let s3_config = hls_cfg.s3.as_ref().filter(|s| s.enabled)?;
+        let mut builder = aws_config::from_env();
+        if let Some(access_key) = &s3_config.access_key {
+            let credentials = aws_credential_types::Credentials::new(
+                access_key.clone(),
+                s3_config.secret_key.clone().unwrap_or_default(),
+                None,
+                None,
+                "hls_s3_client",
+            );
+            builder = builder.credentials_provider(credentials);
         }
-
-        Ok(())
+        builder = builder.region(aws_sdk_s3::config::Region::new(s3_config.region.clone()));
+        if let Some(endpoint) = &s3_config.endpoint {
+            builder = builder.endpoint_url(endpoint.clone());
+        }
+        let sdk_cfg = builder.load().await;
+        Some(aws_sdk_s3::Client::new(&sdk_cfg))
     }
+}
 
-    async fn start_httpflv(&mut self, hub: Arc<Hub>) -> Result<()> {
-        let httpflv_cfg = &self.cfg.httpflv;
-
-        if let Some(httpflv_cfg_value) = httpflv_cfg {
-            if !httpflv_cfg_value.enabled {
-                return Ok(());
-            }
-            let port = httpflv_cfg_value.port;
-
-            let auth = Self::gen_auth(&httpflv_cfg_value.auth, &self.cfg.authsecret);
-            tokio::spawn(async move {
-                if let Err(err) = httpflv_server::run(hub, port, auth).await {
-                    log::error!("httpflv server error: {}", err);
-                }
-            });
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
         }
-
-        Ok(())
-    }
-
-    async fn start_hls(&mut self, hub: Arc<Hub>) -> Result<()> {
-        let Some(hls_cfg_value) = &self.cfg.hls else {
-            return Ok(());
-        };
-        if !hls_cfg_value.enabled {
-            return Ok(());
-        }
-
-        let s3_client = match &hls_cfg_value.s3 {
-            Some(s3_config) if s3_config.enabled => {
-                let mut config_builder = aws_config::from_env();
-                if let Some(access_key) = &s3_config.access_key {
-                    let credentials = aws_credential_types::Credentials::new(
-                        access_key.clone(),
-                        s3_config.secret_key.clone().unwrap_or_default(),
-                        None,
-                        None,
-                        "hls_s3_client",
-                    );
-                    config_builder = config_builder.credentials_provider(credentials);
-                }
-                config_builder =
-                    config_builder.region(aws_sdk_s3::config::Region::new(s3_config.region.clone()));
-                if let Some(endpoint) = &s3_config.endpoint {
-                    config_builder = config_builder.endpoint_url(endpoint.clone());
-                }
-                let config = config_builder.load().await;
-                Some(aws_sdk_s3::Client::new(&config))
-            }
-            _ => None,
-        };
-
-        let manager = HlsManager::new(hub, hls_cfg_value.remuxer_config(), s3_client);
-        let port = hls_cfg_value.port;
-        let auth = Self::gen_auth(&hls_cfg_value.auth, &self.cfg.authsecret);
-        tokio::spawn(async move {
-            if let Err(err) = hls_server::run(port, manager, auth).await {
-                log::error!("hls server error: {err}");
-            }
-        });
-
-        Ok(())
     }
 }

@@ -18,9 +18,9 @@ pub fn amf0_to_json(val: Amf0ValueType) -> Option<serde_json::Value> {
             }
             Some(serde_json::Value::Object(obj))
         }
-        Amf0ValueType::StrictArray(arr) => {
-            Some(serde_json::Value::Array(arr.into_iter().filter_map(amf0_to_json).collect()))
-        }
+        Amf0ValueType::StrictArray(arr) => Some(serde_json::Value::Array(
+            arr.into_iter().filter_map(amf0_to_json).collect(),
+        )),
         Amf0ValueType::END => None,
     }
 }
@@ -40,8 +40,8 @@ pub fn json_to_amf0(val: &serde_json::Value) -> Option<Amf0ValueType> {
             }
             Some(Amf0ValueType::Object(obj))
         }
-        serde_json::Value::Array(arr) => {
-            Some(Amf0ValueType::StrictArray(arr.iter().filter_map(json_to_amf0).collect()))
-        }
+        serde_json::Value::Array(arr) => Some(Amf0ValueType::StrictArray(
+            arr.iter().filter_map(json_to_amf0).collect(),
+        )),
     }
 }

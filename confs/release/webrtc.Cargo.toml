@@ -7,22 +7,21 @@ authors = ["HarlanC <wawacry@qq.com>"]
 license = "MIT"
 repository = "https://github.com/harlanc/xiu"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
-indexmap = "2.13.0"
-http = "1.4.0"
-byteorder = "1.5.0"
+base64 = "0.22.1"
 bytes = "1.11.1"
-tokio = "1.49.0"
-failure = "0.1.8"
 log = "0.4"
+parking_lot = "0.12.5"
+rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+smallvec = "1.15.1"
+tokio = { version = "1.49.0", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1.11", features = ["v4"] }
 webrtc = "0.17.1"
-async-trait = "0.1.89"
-fdk-aac = "0.8.0"
-audiopus = "0.3.0-rc.0"
-
-bytesio = "0.3.5"
-streamhub = "0.2.5"
-xflv = "0.4.5"
 commonlib = "0.1.3"
+xiu-codec = { version = "0.1.0", default-features = false }
+xiu-core = "0.1.0"

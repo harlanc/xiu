@@ -197,9 +197,17 @@ pub async fn run(port: usize, manager: Arc<HlsManager>, auth: Option<Auth>) -> R
         port.try_into().expect("Port should be a u16"),
     )
     .into();
-
     let listener = TcpListener::bind(sock_addr).await?;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_listener(listener, manager, auth, rx).await
+}
 
+pub async fn serve_listener(
+    listener: TcpListener,
+    manager: Arc<HlsManager>,
+    auth: Option<Auth>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     log::info!("Hls server listening on http://{}", listener.local_addr()?);
 
     let root_dir = PathBuf::from(manager.config().path.as_deref().unwrap_or("./"));
@@ -210,7 +218,15 @@ pub async fn run(port: usize, manager: Arc<HlsManager>, auth: Option<Auth>) -> R
     };
     let app = handle_connection.with_state(state);
 
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow_and_update() {
+                if shutdown.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await?;
 
     Ok(())
 }

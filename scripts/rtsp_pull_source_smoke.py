@@ -1,4 +1,4 @@
-"""Exercise RTSP pull source, direct RTSP playback, and reconnect over loopback.
+"""Exercise RTSP pull source via v2 REST API, direct RTSP playback, and reconnect over loopback.
 
 Run `cargo build -p xiu` first, then `python3 scripts/rtsp_pull_source_smoke.py`.
 Requires FFmpeg with libx264/AAC and local socket access.
@@ -9,33 +9,51 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from rtsp_httpflv_hls_smoke import FFMPEG, XIU, decode, free_ports, stop, wait_for_listener, wait_for_playlist, wait_for_playlist_removal
+from rtsp_httpflv_hls_smoke import (
+    FFMPEG,
+    XIU,
+    decode,
+    free_ports,
+    stop,
+    wait_for_listener,
+    wait_for_playlist,
+    wait_for_playlist_removal,
+)
 
 
-def relay_request(port, token, action, payload):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/api/{action}",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
+def api_call(port, token, method, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=data,
+        headers=headers,
+        method=method,
     )
-    with urllib.request.urlopen(request, timeout=6) as response:
-        result = json.load(response)
-    if result.get("error_code") != 0:
-        raise RuntimeError(f"{action} failed: {result}")
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        return resp.status, json.load(resp)
 
 
-def wait_for_publication(log_path, count):
-    marker = "transceiver run success, identifier: RTSP - stream_name: live/test"
+def wait_for_stream_generation(port, token, min_gen):
     for _ in range(100):
-        if log_path.read_text().count(marker) >= count:
-            return
+        try:
+            status, snap = api_call(port, token, "GET", "/api/streams/live/test")
+            if status == 200 and snap.get("generation", 0) >= min_gen:
+                return snap["generation"]
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+        except Exception:
+            pass
         time.sleep(0.1)
-    raise RuntimeError(f"RTSP source publication {count} did not become ready")
+    raise RuntimeError(f"RTSP pull publication (gen >= {min_gen}) did not become ready")
 
 
 upstream_rtsp, downstream_rtsp, downstream_flv, downstream_hls, downstream_rtmp, api_port = free_ports(6)
@@ -46,17 +64,14 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtsp-pull-") as folder:
     downstream_dir = root / "downstream"
     upstream_dir.mkdir()
     downstream_dir.mkdir()
-    common = '[authsecret]\nkey = ""\npassword = ""\n[log]\nlevel = "info"\n'
-    (upstream_dir / "xiu.toml").write_text(
-        f"[rtsp]\nenabled = true\nport = {upstream_rtsp}\nrelay_enabled = false\n"
-        "[httpapi]\nenabled = false\n" + common
-    )
+    common = '[log]\nlevel = "info"\n'
+    (upstream_dir / "xiu.toml").write_text(f"[rtsp]\nport = {upstream_rtsp}\n" + common)
     (downstream_dir / "xiu.toml").write_text(
-        f"[rtsp]\nenabled = true\nport = {downstream_rtsp}\nrelay_enabled = true\n"
-        f"[httpflv]\nenabled = true\nport = {downstream_flv}\n"
-        f"[hls]\nenabled = true\nport = {downstream_hls}\nneed_record = false\nfragment = 2\n"
-        f"[rtmp]\nenabled = true\nport = {downstream_rtmp}\n"
-        f"[httpapi]\nenabled = true\nport = {api_port}\ncontrol_token = \"{token}\"\n" + common
+        f"[rtsp]\nport = {downstream_rtsp}\n"
+        f"[httpflv]\nport = {downstream_flv}\n"
+        f"[hls]\nport = {downstream_hls}\nfragment = 2\n"
+        f"[rtmp]\nport = {downstream_rtmp}\n"
+        f'[api]\nport = {api_port}\ntoken = "{token}"\n' + common
     )
     with (upstream_dir / "server.log").open("w+") as upstream_log, (downstream_dir / "server.log").open("w+") as downstream_log:
         upstream = subprocess.Popen([str(XIU), "-c", str(upstream_dir / "xiu.toml")], cwd=upstream_dir, stdout=upstream_log, stderr=subprocess.STDOUT)
@@ -65,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtsp-pull-") as folder:
             wait_for_listener(upstream_rtsp, upstream)
             wait_for_listener(downstream_rtsp, downstream)
             wait_for_listener(api_port, downstream)
+            prev_gen = 0
             for round_number in (1, 2):
                 with (root / f"push-{round_number}.log").open("w+") as push_log:
                     push = subprocess.Popen([
@@ -82,11 +98,14 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtsp-pull-") as folder:
                         if push.poll() is not None:
                             raise RuntimeError(f"round {round_number} publisher exited with {push.returncode}")
                         if round_number == 1:
-                            relay_request(api_port, token, "start_relay_stream", {
-                                "id": "rtsp-source", "identifier": {"rtsp": {"stream_path": "live/test"}},
-                                "server_address": f"127.0.0.1:{upstream_rtsp}", "relay_type": "Pull",
+                            st, _ = api_call(api_port, token, "POST", "/api/relays/rtsp-pull", {
+                                "id": "rtsp-source",
+                                "app": "live",
+                                "stream": "test",
+                                "server_address": f"127.0.0.1:{upstream_rtsp}",
                             })
-                        wait_for_publication(downstream_dir / "server.log", round_number)
+                            assert st == 201
+                        prev_gen = wait_for_stream_generation(api_port, token, prev_gen + 1)
                         decode(f"rtsp://127.0.0.1:{downstream_rtsp}/live/test", f"round {round_number} RTSP pull playback", ("-rtsp_transport", "tcp"))
                         decode(f"http://127.0.0.1:{downstream_flv}/live/test.flv", f"round {round_number} RTSP pull HTTP-FLV")
                         decode(f"rtmp://127.0.0.1:{downstream_rtmp}/live/test", f"round {round_number} RTSP pull RTMP")
@@ -97,7 +116,8 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtsp-pull-") as folder:
                         stop(push)
                 wait_for_playlist_removal(downstream_dir / "live/test/test.m3u8")
                 time.sleep(1)
-            relay_request(api_port, token, "stop_relay_stream", {"id": "rtsp-source", "relay_type": "Pull"})
+            st, _ = api_call(api_port, token, "DELETE", "/api/relays/rtsp-pull/rtsp-source")
+            assert st == 200
             print("RTSP pull source stopped after two publications")
         except Exception:
             for name, handle in (("upstream", upstream_log), ("downstream", downstream_log)):

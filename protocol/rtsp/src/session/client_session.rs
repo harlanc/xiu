@@ -92,7 +92,9 @@ impl RtspClientSession {
     ) -> Result<Self, SessionError> {
         let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&address))
             .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "rtsp connect timeout"))??;
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "rtsp connect timeout")
+            })??;
         let remote_addr = stream
             .peer_addr()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -167,9 +169,20 @@ impl RtspClientSession {
         let mut unpacked: SmallVec<[UnpackedItem; 4]> = SmallVec::new();
 
         while self.is_running.load(Ordering::Acquire) {
+            let pub_cancel = self.publisher.as_ref().map(|g| Arc::clone(&g.stream));
             tokio::select! {
+                biased;
                 _ = self.stop_notify.notified() => {
                     break;
+                }
+                _ = async {
+                    match &pub_cancel {
+                        Some(s) => s.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.publisher = None;
+                    return Err(SessionError::protocol("pulled stream kicked"));
                 }
                 wire = read_wire_frame(&mut self.read_half, &mut self.read_buf) => {
                     match wire? {
@@ -429,20 +442,19 @@ impl RtspClientSession {
                 .map(|s| s.trim())
                 .unwrap_or("");
 
-            let uri_path = if media_control.starts_with("rtsp://")
-                || media_control.starts_with("rtsps://")
-            {
-                media_control.to_string()
-            } else if media_control.is_empty() || media_control == "*" {
-                format!("rtsp://{}/{}", self.address, self.stream_name)
-            } else {
-                format!(
-                    "rtsp://{}/{}/{}",
-                    self.address,
-                    self.stream_name,
-                    media_control.trim_start_matches('/')
-                )
-            };
+            let uri_path =
+                if media_control.starts_with("rtsp://") || media_control.starts_with("rtsps://") {
+                    media_control.to_string()
+                } else if media_control.is_empty() || media_control == "*" {
+                    format!("rtsp://{}/{}", self.address, self.stream_name)
+                } else {
+                    format!(
+                        "rtsp://{}/{}/{}",
+                        self.address,
+                        self.stream_name,
+                        media_control.trim_start_matches('/')
+                    )
+                };
 
             let mut request = self.gen_request(rtsp_method_name::SETUP, uri_path);
             let mut local_transport = RtspTransport {

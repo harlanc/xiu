@@ -1,0 +1,18 @@
+[package]
+name = "xiu-core"
+description = "Zero-copy media microkernel for xiu streaming server"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+
+[dependencies]
+arc-swap = "1.8.2"
+bytes = "1.11.1"
+dashmap = "6"
+log = "0.4"
+parking_lot = "0.12.5"
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+smallvec = "1.15.1"
+tokio = { version = "1.49.0", default-features = false, features = ["io-util", "rt", "sync", "time"] }

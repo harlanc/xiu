@@ -1,5 +1,3 @@
-#![allow(non_local_definitions)]
-use failure::{Backtrace, Fail};
 use std::fmt;
 
 #[derive(Debug)]
@@ -7,28 +5,27 @@ pub struct AuthError {
     pub value: AuthErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum AuthErrorValue {
-    #[fail(display = "token is not correct.")]
     TokenIsNotCorrect,
-    #[fail(display = "no token found.")]
     NoTokenFound,
-    #[fail(display = "invalid token format.")]
-    InvalidTokenFormat
+    InvalidTokenFormat,
+}
+
+impl fmt::Display for AuthErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TokenIsNotCorrect => f.write_str("token is not correct."),
+            Self::NoTokenFound => f.write_str("no token found."),
+            Self::InvalidTokenFormat => f.write_str("invalid token format."),
+        }
+    }
 }
 
 impl fmt::Display for AuthError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for AuthError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for AuthError {}

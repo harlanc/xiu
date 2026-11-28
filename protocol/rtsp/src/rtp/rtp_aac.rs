@@ -26,7 +26,12 @@ impl RtpAacPacker {
         }
     }
 
-    pub fn pack_frame(&mut self, raw_aac: &Bytes, timestamp: u32, out: &mut SmallVec<[RtpPiece; 16]>) {
+    pub fn pack_frame(
+        &mut self,
+        raw_aac: &Bytes,
+        timestamp: u32,
+        out: &mut SmallVec<[RtpPiece; 16]>,
+    ) {
         if raw_aac.is_empty() {
             return;
         }
@@ -77,12 +82,16 @@ impl RtpAacUnPacker {
     ) -> Result<(), UnPackerError> {
         let payload = &pkt.payload;
         if payload.len() < 4 {
-            return Err(UnPackerError::malformed("truncated rtp aac au-headers-length"));
+            return Err(UnPackerError::malformed(
+                "truncated rtp aac au-headers-length",
+            ));
         }
         let au_headers_bits = u16::from_be_bytes([payload[0], payload[1]]) as usize;
         let au_headers_bytes = au_headers_bits.div_ceil(8);
         if payload.len() < 2 + au_headers_bytes {
-            return Err(UnPackerError::malformed("truncated rtp aac au-header section"));
+            return Err(UnPackerError::malformed(
+                "truncated rtp aac au-header section",
+            ));
         }
         let au_count = au_headers_bytes / 2;
         let mut data_off = 2 + au_headers_bytes;

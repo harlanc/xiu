@@ -4,9 +4,9 @@ use {
         ChunkMessageHeader, ExtendTimestampType,
     },
     byteorder::{BigEndian, LittleEndian},
-    bytesio::{bytes_writer::AsyncBytesWriter, bytesio::TNetIO},
-    std::{collections::HashMap, sync::Arc},
-    tokio::sync::Mutex,
+    bytesio::bytes_writer::BytesWriter,
+    std::collections::HashMap,
+    tokio::io::{AsyncWrite, AsyncWriteExt},
 };
 
 #[derive(Eq, PartialEq, Debug)]
@@ -15,27 +15,25 @@ pub enum PackResult {
     NotEnoughBytes,
 }
 
-pub struct ChunkPacketizer {
+pub struct ChunkPacketizer<'a, W> {
     csid_2_chunk_header: HashMap<u32, ChunkHeader>,
-    //https://doc.rust-lang.org/stable/rust-by-example/scope/lifetime/fn.html
-    //https://zhuanlan.zhihu.com/p/165976086
-    //chunk_info: ChunkInfo,
     max_chunk_size: usize,
-    //bytes: Cursor<Vec<u8>>,
-    writer: AsyncBytesWriter,
-    //save extended timestamp need to be write for chunk
+    writer: BytesWriter,
+    io: &'a mut W,
     extended_timestamp: Option<u32>,
 }
 
-impl ChunkPacketizer {
-    pub fn new(io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) -> Self {
+impl<'a, W: AsyncWrite + Unpin> ChunkPacketizer<'a, W> {
+    pub fn new(io: &'a mut W) -> Self {
         Self {
             csid_2_chunk_header: HashMap::new(),
-            writer: AsyncBytesWriter::new(io),
+            writer: BytesWriter::new(),
+            io,
             max_chunk_size: CHUNK_SIZE as usize,
             extended_timestamp: None,
         }
     }
+
     fn zip_chunk_header(&mut self, chunk_info: &mut ChunkInfo) -> Result<PackResult, PackError> {
         chunk_info.basic_header.format = 0;
 
@@ -48,7 +46,7 @@ impl ChunkPacketizer {
 
             if cur_msg_header.timestamp < pre_msg_header.timestamp {
                 log::warn!(
-                    "Chunk stream id: {}, the current timestamp:{}  is smaller than pre chunk timestamp: {}",
+                    "Chunk stream id: {}, the current timestamp:{} is smaller than pre chunk timestamp: {}",
                     chunk_info.basic_header.chunk_stream_id,
                     cur_msg_header.timestamp,
                     pre_msg_header.timestamp
@@ -71,7 +69,6 @@ impl ChunkPacketizer {
             assert_eq!(chunk_info.message_header.timestamp_delta, 0);
         }
 
-        //update pre header
         self.csid_2_chunk_header.insert(
             chunk_info.basic_header.chunk_stream_id,
             ChunkHeader {
@@ -93,7 +90,6 @@ impl ChunkPacketizer {
         } else {
             self.writer.write_u8(fmt << 6 | csid as u8)?;
         }
-
         Ok(())
     }
 
@@ -114,8 +110,6 @@ impl ChunkPacketizer {
             }
             1 | 2 => {
                 if message_header.timestamp_delta >= 0xFFFFFF {
-                    //if use the format1,2's extended timestamp, there may be a problem for
-                    //av timestamp.
                     log::warn!(
                         "Now use extended timestamp for format {}, the value is: {}",
                         basic_header.format,
@@ -127,10 +121,7 @@ impl ChunkPacketizer {
                     (None, message_header.timestamp_delta)
                 }
             }
-            _ => {
-                //should not be here
-                (None, 0)
-            }
+            _ => (None, 0),
         };
 
         match basic_header.format {
@@ -162,54 +153,40 @@ impl ChunkPacketizer {
 
     fn write_extened_timestamp(&mut self, timestamp: u32) -> Result<(), PackError> {
         self.writer.write_u32::<BigEndian>(timestamp)?;
-
         Ok(())
     }
 
     pub async fn write_chunk(&mut self, chunk_info: &mut ChunkInfo) -> Result<(), PackError> {
         self.zip_chunk_header(chunk_info)?;
 
-        log::trace!(
-            "write_chunk  current timestamp: {}",
-            chunk_info.message_header.timestamp,
-        );
-
         let mut whole_payload_size = chunk_info.payload.len();
-
         self.write_basic_header(
             chunk_info.basic_header.format,
             chunk_info.basic_header.chunk_stream_id,
         )?;
-
         self.write_message_header(&chunk_info.basic_header, &mut chunk_info.message_header)?;
 
         if let Some(extended_timestamp) = self.extended_timestamp {
             self.write_extened_timestamp(extended_timestamp)?;
         }
 
-        let mut cur_payload_size: usize;
         while whole_payload_size > 0 {
-            cur_payload_size = if whole_payload_size > self.max_chunk_size {
-                self.max_chunk_size
-            } else {
-                whole_payload_size
-            };
-
+            let cur_payload_size = whole_payload_size.min(self.max_chunk_size);
             let payload_bytes = chunk_info.payload.split_to(cur_payload_size);
-            self.writer.write(&payload_bytes[0..])?;
-
+            self.writer.write(&payload_bytes[..])?;
             whole_payload_size -= cur_payload_size;
 
             if whole_payload_size > 0 {
                 self.write_basic_header(3, chunk_info.basic_header.chunk_stream_id)?;
-
                 if let Some(extended_timestamp) = self.extended_timestamp {
                     self.write_extened_timestamp(extended_timestamp)?;
                 }
             }
         }
-        self.writer.flush().await?;
 
+        let out = self.writer.extract_current_bytes();
+        self.io.write_all(&out).await?;
+        self.io.flush().await?;
         Ok(())
     }
 }

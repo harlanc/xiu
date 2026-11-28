@@ -19,9 +19,9 @@ rtmp, flv = free_ports(2)
 with tempfile.TemporaryDirectory(prefix="xiu-rtmp-httpflv-") as folder:
     root = Path(folder)
     (root / "xiu.toml").write_text(
-        f"[rtmp]\nenabled = true\nport = {rtmp}\n"
-        f"[httpflv]\nenabled = true\nport = {flv}\n"
-        '[httpapi]\nenabled = false\n[authsecret]\nkey = ""\npassword = ""\n[log]\nlevel = "info"\n'
+        f"[rtmp]\nport = {rtmp}\n"
+        f"[httpflv]\nport = {flv}\n"
+        '[log]\nlevel = "info"\n'
     )
     flv_url = f"http://127.0.0.1:{flv}/live/prototype.flv"
     with (root / "server.log").open("w+") as server_log, (root / "push.log").open("w+") as push_log:

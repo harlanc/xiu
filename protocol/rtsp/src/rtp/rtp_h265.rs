@@ -55,12 +55,7 @@ impl RtpH265Packer {
     }
 
     #[inline]
-    fn pack_single(
-        &mut self,
-        nalu: Bytes,
-        is_last_nalu: bool,
-        out: &mut SmallVec<[RtpPiece; 16]>,
-    ) {
+    fn pack_single(&mut self, nalu: Bytes, is_last_nalu: bool, out: &mut SmallVec<[RtpPiece; 16]>) {
         let mut hdr = self.header.clone();
         hdr.marker = u8::from(is_last_nalu);
         self.header.seq_number = self.header.seq_number.wrapping_add(1);
@@ -71,12 +66,7 @@ impl RtpH265Packer {
         });
     }
 
-    fn pack_fu(
-        &mut self,
-        nalu: Bytes,
-        is_last_nalu: bool,
-        out: &mut SmallVec<[RtpPiece; 16]>,
-    ) {
+    fn pack_fu(&mut self, nalu: Bytes, is_last_nalu: bool, out: &mut SmallVec<[RtpPiece; 16]>) {
         let b0 = nalu[0];
         let b1 = nalu[1];
         let payload_hdr_0 = (b0 & 0x81) | (define::FU << 1);
@@ -319,7 +309,11 @@ impl RtpH265UnPacker {
         seq_number: u16,
         out: &mut SmallVec<[UnpackedItem; 4]>,
     ) -> Result<(), UnPackerError> {
-        let hdr_len = if self.using_donl_field { 5usize } else { 3usize };
+        let hdr_len = if self.using_donl_field {
+            5usize
+        } else {
+            3usize
+        };
         if payload.len() < hdr_len {
             return Err(UnPackerError::malformed("truncated h265 fu header"));
         }

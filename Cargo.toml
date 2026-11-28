@@ -15,7 +15,6 @@ members = [
   "library/container/mpegts",
   "library/codec",
   "library/logger",
-  "library/streamhub",
   "library/common",
 ]
 

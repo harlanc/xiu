@@ -1,106 +1,54 @@
-#live server configurations
-##########################
-#   RTMP configurations  #
-##########################
+# xiu v2 configuration (StreamKey = "<app>/<stream>")
+
 [rtmp]
 enabled = true
+bind = "0.0.0.0"
 port = 1935
-gop_num = 0
-# Maximum number of frames cached per GOP. Bounds memory for audio-only streams,
-# which never produce a video key frame to rotate the cache. Only takes effect
-# when gop_num > 0 (the cache is disabled when gop_num = 0). Optional; defaults
-# to a built-in value when unset.
-gop_max_frame_num = 2000
-[rtmp.auth]
-pull_enabled = false
-push_enabled = false
-# simple or md5
-algorithm = "simple"
-# pull streams from other server node.
-[rtmp.pull]
-enabled = false
-address = "192.168.0.1"
-port = 1935
-# push streams to other server node.
-[[rtmp.push]]
-enabled = false
-address = "localhost"
-port = 1936
-[[rtmp.push]]
-enabled = false
-address = "192.168.0.3"
-port = 1935
+initial_gops = 1
+ring_capacity = 2048
 
-[httpnotify]
+[rtsp]
 enabled = true
-on_publish = "http://localhost:3001/on_publish"
-on_unpublish = "http://localhost:3001/on_unpuslish"
-on_play = "http://localhost:3001/on_play"
-on_stop = "http://localhost:3001/on_stop"
+bind = "0.0.0.0"
+port = 5544
 
-[authsecret]
-# used for md5 authentication
+[webrtc]
+enabled = true
+bind = "0.0.0.0"
+port = 8900
+
+[httpflv]
+enabled = true
+bind = "0.0.0.0"
+port = 8080
+
+[hls]
+enabled = true
+bind = "0.0.0.0"
+port = 8081
+mode = "on_demand" # "on_demand" | "eager_record"
+idle_timeout_secs = 15
+record = false
+fragment = 2
+
+[api]
+enabled = true
+bind = "127.0.0.1"
+port = 8000
+# token = "replace-with-strong-bearer-token"
+
+[webhooks]
+enabled = false
+timeout_ms = 3000
+# on_publish = "http://127.0.0.1:3001/on_publish"
+# on_unpublish = "http://127.0.0.1:3001/on_unpublish"
+# on_play = "http://127.0.0.1:3001/on_play"
+# on_stop = "http://127.0.0.1:3001/on_stop"
+# on_hls = "http://127.0.0.1:3001/on_hls"
+
+[auth]
 key = ""
-# used for simple authentication
 password = ""
 
-
-##########################
-#    RTSP configurations  #
-##########################
-[rtsp]
-enabled = false
-port = 445
-[rtsp.auth]
-pull_enabled = true
-push_enabled = true
-# simple or md5
-algorithm = "simple"
-
-##########################
-#    WebRTC configurations  #
-##########################
-[webrtc]
-enabled = false
-port = 8083
-[webrtc.auth]
-pull_enabled = true
-push_enabled = true
-# simple or md5
-algorithm = "simple"
-
-##########################
-# HTTPFLV configurations #
-##########################
-[httpflv]
-enabled = false
-port = 8081
-[httpflv.auth]
-pull_enabled = true
-# simple or md5
-algorithm = "simple"
-
-
-##########################
-#    HLS configurations  #
-##########################
-[hls]
-enabled = false
-port = 8080
-need_record = false
-[hls.auth]
-pull_enabled = true
-# simple or md5
-algorithm = "simple"
-
-
-##########################
-#   LOG configurations   #
-##########################
 [log]
 level = "info"
-[log.file]
-# write log to file or not（Writing logs to file or console cannot be satisfied at the same time）.
-enabled = true
-rotate = "hour" #[day,hour,minute]
-path = "/app/logs"

@@ -2,33 +2,20 @@ use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
 
-use crate::media::{AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey};
+use crate::media::{
+    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey, VideoCodecConfig,
+};
 use crate::ring::{GopRingBuffer, LagPolicy, ReadBatch, RingReader, TrackCatalog};
 
 pub type BridgeAudioFrames = SmallVec<[(i64, Bytes); 4]>;
-
-#[derive(Copy, Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum HlsTriggerMode {
-    OnDemand { idle_timeout_secs: u64 },
-    EagerRecord,
-}
-
-impl Default for HlsTriggerMode {
-    fn default() -> Self {
-        Self::OnDemand {
-            idle_timeout_secs: 15,
-        }
-    }
-}
 
 fn default_timeout_ms() -> u64 {
     3_000
@@ -62,6 +49,87 @@ impl fmt::Display for HubError {
 
 impl std::error::Error for HubError {}
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct VideoTrackSnapshot {
+    pub codec: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AudioTrackSnapshot {
+    pub codec: &'static str,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+impl From<&VideoCodecConfig> for VideoTrackSnapshot {
+    fn from(v: &VideoCodecConfig) -> Self {
+        let (codec, width, height) = match *v {
+            VideoCodecConfig::H264 { width, height, .. } => ("h264", width, height),
+            VideoCodecConfig::H265 { width, height, .. } => ("h265", width, height),
+            VideoCodecConfig::Av1 { width, height, .. } => ("av1", width, height),
+        };
+        Self {
+            codec,
+            width,
+            height,
+        }
+    }
+}
+
+impl From<&AudioCodecConfig> for AudioTrackSnapshot {
+    fn from(a: &AudioCodecConfig) -> Self {
+        let (codec, sample_rate, channels) = match *a {
+            AudioCodecConfig::Aac {
+                sample_rate,
+                channels,
+                ..
+            } => ("aac", sample_rate, channels),
+            AudioCodecConfig::Opus {
+                sample_rate,
+                channels,
+            } => ("opus", sample_rate, channels),
+            AudioCodecConfig::G711 {
+                is_alaw,
+                sample_rate,
+                channels,
+            } => (if is_alaw { "pcma" } else { "pcmu" }, sample_rate, channels),
+        };
+        Self {
+            codec,
+            sample_rate,
+            channels,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamSnapshot {
+    pub app: String,
+    pub stream: String,
+    pub generation: u64,
+    pub source_protocol: &'static str,
+    pub uptime_ms: u64,
+    pub readers: usize,
+    pub in_bytes: u64,
+    pub in_frames: u64,
+    pub out_bytes: u64,
+    pub out_frames: u64,
+    pub video: Option<VideoTrackSnapshot>,
+    pub audio: Option<AudioTrackSnapshot>,
+    pub aac_bridge_active: bool,
+    pub opus_bridge_active: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct HubStats {
+    pub active_streams: usize,
+    pub active_subscribers: usize,
+    pub publishes_total: u64,
+    pub kicks_total: u64,
+}
+
 pub struct Stream {
     pub key: StreamKey,
     pub generation: u64,
@@ -69,25 +137,72 @@ pub struct Stream {
     pub ring: Arc<GopRingBuffer>,
     pub aac_bridge: Mutex<Weak<GopRingBuffer>>,
     pub opus_bridge: Mutex<Weak<GopRingBuffer>>,
+    started_at: Instant,
+    kicked: AtomicBool,
+    kick_notify: Notify,
 }
 
 impl Stream {
-    pub fn reader_count(&self) -> usize {
-        let mut internal_bridges = 0usize;
-        let mut bridge_viewers = 0usize;
-        for slot in [&self.aac_bridge, &self.opus_bridge] {
-            if let Some(b) = slot.lock().upgrade() {
-                if !b.is_closed() {
-                    internal_bridges += 1;
-                    bridge_viewers += b.reader_count();
-                }
-            }
-        }
-        self.ring.reader_count().saturating_sub(internal_bridges) + bridge_viewers
+    pub fn kick(&self) {
+        self.kicked.store(true, Ordering::Release);
+        self.ring.close();
+        self.kick_notify.notify_waiters();
     }
 
-    /// Upgrades `reader` to the shared on-demand `Opus -> AAC` bridge if the source audio track is Opus.
-    /// When source audio is already AAC (or absent), returns `reader` untouched with zero overhead.
+    #[inline]
+    pub fn is_kicked(&self) -> bool {
+        self.kicked.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.kick_notify.notified();
+            if self.is_kicked() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn inspect_bridges(&self) -> (usize, bool, bool) {
+        let check = |slot: &Mutex<Weak<GopRingBuffer>>| match slot.lock().upgrade() {
+            Some(b) if !b.is_closed() => (1usize, b.reader_count(), true),
+            _ => (0, 0, false),
+        };
+        let (i1, v1, aac) = check(&self.aac_bridge);
+        let (i2, v2, opus) = check(&self.opus_bridge);
+        (
+            self.ring.reader_count().saturating_sub(i1 + i2) + v1 + v2,
+            aac,
+            opus,
+        )
+    }
+
+    pub fn reader_count(&self) -> usize {
+        self.inspect_bridges().0
+    }
+
+    pub fn snapshot(&self) -> StreamSnapshot {
+        let (readers, aac_bridge_active, opus_bridge_active) = self.inspect_bridges();
+        let tracks = self.ring.tracks.load();
+        StreamSnapshot {
+            app: self.key.app().to_owned(),
+            stream: self.key.stream().to_owned(),
+            generation: self.generation,
+            source_protocol: self.source_protocol,
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+            readers,
+            in_bytes: self.ring.in_bytes.load(Ordering::Relaxed),
+            in_frames: self.ring.in_frames.load(Ordering::Relaxed),
+            out_bytes: self.ring.out_bytes.load(Ordering::Relaxed),
+            out_frames: self.ring.out_frames.load(Ordering::Relaxed),
+            video: tracks.video.as_deref().map(VideoTrackSnapshot::from),
+            audio: tracks.audio.as_deref().map(AudioTrackSnapshot::from),
+            aac_bridge_active,
+            opus_bridge_active,
+        }
+    }
+
     pub fn upgrade_aac_reader<Init, Step>(
         self: &Arc<Self>,
         reader: RingReader,
@@ -98,39 +213,25 @@ impl Stream {
         Init: FnOnce(u32, u8) -> Option<(Bytes, u32, u8, Step)>,
         Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
     {
-        let snap = self.ring.tracks.load_full();
-        let Some(AudioCodecConfig::Opus {
-            sample_rate,
-            channels,
-        }) = snap.audio.as_deref()
-        else {
-            return reader;
-        };
-
-        let mut guard = self.aac_bridge.lock();
-        if let Some(existing) = guard.upgrade() {
-            if let Some(bridged) = existing.try_subscribe(policy) {
-                drop(reader);
-                return bridged;
+        self.upgrade_bridge(false, reader, policy, |src| match *src {
+            AudioCodecConfig::Opus {
+                sample_rate,
+                channels,
+            } => {
+                let (asc, sample_rate, channels, step) = init(sample_rate, channels)?;
+                Some((
+                    AudioCodecConfig::Aac {
+                        asc,
+                        sample_rate,
+                        channels,
+                    },
+                    step,
+                ))
             }
-        }
-
-        let Some((asc, out_sr, out_ch, step)) = init(*sample_rate, *channels) else {
-            return reader;
-        };
-        let dst_cfg = AudioCodecConfig::Aac {
-            asc,
-            sample_rate: out_sr,
-            channels: out_ch,
-        };
-        let bridged =
-            self.spawn_audio_bridge(&mut guard, &snap, AudioCodec::Aac, dst_cfg, policy, step);
-        drop(reader);
-        bridged
+            _ => None,
+        })
     }
 
-    /// Upgrades `reader` to the shared on-demand `AAC -> Opus` bridge if the source audio track is AAC.
-    /// When source audio is already Opus (e.g. `WHIP -> WHEP`) or absent, returns `reader` untouched with zero transcode.
     pub fn upgrade_opus_reader<Init, Step>(
         self: &Arc<Self>,
         reader: RingReader,
@@ -141,33 +242,56 @@ impl Stream {
         Init: FnOnce(&[u8], u32, u8) -> Option<(u32, u8, Step)>,
         Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
     {
+        self.upgrade_bridge(true, reader, policy, |src| match src {
+            AudioCodecConfig::Aac {
+                asc,
+                sample_rate,
+                channels,
+            } => {
+                let (sample_rate, channels, step) = init(asc, *sample_rate, *channels)?;
+                Some((
+                    AudioCodecConfig::Opus {
+                        sample_rate,
+                        channels,
+                    },
+                    step,
+                ))
+            }
+            _ => None,
+        })
+    }
+
+    fn upgrade_bridge<Step>(
+        &self,
+        to_opus: bool,
+        reader: RingReader,
+        policy: LagPolicy,
+        build: impl FnOnce(&AudioCodecConfig) -> Option<(AudioCodecConfig, Step)>,
+    ) -> RingReader
+    where
+        Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
+    {
         let snap = self.ring.tracks.load_full();
-        let Some(AudioCodecConfig::Aac {
-            asc,
-            sample_rate,
-            channels,
-        }) = snap.audio.as_deref()
-        else {
+        let Some(src_audio) = snap.audio.as_deref() else {
             return reader;
         };
-
-        let mut guard = self.opus_bridge.lock();
+        let (slot_mutex, target_codec) = if to_opus {
+            (&self.opus_bridge, AudioCodec::Opus)
+        } else {
+            (&self.aac_bridge, AudioCodec::Aac)
+        };
+        let mut guard = slot_mutex.lock();
         if let Some(existing) = guard.upgrade() {
             if let Some(bridged) = existing.try_subscribe(policy) {
                 drop(reader);
                 return bridged;
             }
         }
-
-        let Some((out_sr, out_ch, step)) = init(asc, *sample_rate, *channels) else {
+        let Some((dst_cfg, step)) = build(src_audio) else {
             return reader;
         };
-        let dst_cfg = AudioCodecConfig::Opus {
-            sample_rate: out_sr,
-            channels: out_ch,
-        };
         let bridged =
-            self.spawn_audio_bridge(&mut guard, &snap, AudioCodec::Opus, dst_cfg, policy, step);
+            self.spawn_audio_bridge(&mut guard, &snap, target_codec, dst_cfg, policy, step);
         drop(reader);
         bridged
     }
@@ -184,13 +308,20 @@ impl Stream {
     where
         Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
     {
-        let bridge_ring = GopRingBuffer::new(self.ring.capacity());
-        if let Some(meta) = &initial_snap.metadata {
-            bridge_ring.set_metadata(Arc::clone(meta));
-        }
-        if let Some(video) = &initial_snap.video {
-            bridge_ring.set_video_config((**video).clone());
-        }
+        let sync_tracks = |b: &GopRingBuffer, c: &TrackCatalog| {
+            if let Some(m) = &c.metadata {
+                b.set_metadata(Arc::clone(m));
+            }
+            if let Some(v) = &c.video {
+                b.set_video_config((**v).clone());
+            }
+        };
+        let bridge_ring = GopRingBuffer::with_egress(
+            self.ring.capacity(),
+            Arc::clone(&self.ring.out_bytes),
+            Arc::clone(&self.ring.out_frames),
+        );
+        sync_tracks(&bridge_ring, initial_snap);
         bridge_ring.set_audio_config(dst_audio_cfg);
 
         let first_reader = bridge_ring.subscribe(policy);
@@ -199,10 +330,9 @@ impl Stream {
         *slot = weak_bridge.clone();
         drop(bridge_ring);
 
-        let mut seen_meta = initial_snap.metadata.clone();
         let mut source_reader = self
             .ring
-            .subscribe(LagPolicy::LiveSmooth { initial_gops: 1 });
+            .subscribe_internal(LagPolicy::LiveSmooth { initial_gops: 1 });
         tokio::spawn(async move {
             let mut out_frames: SmallVec<[(i64, Bytes); 4]> = SmallVec::new();
             loop {
@@ -217,39 +347,19 @@ impl Stream {
                     _ = idle => continue,
                     b = source_reader.next_batch(32) => b,
                 };
-
                 let Some(bridge) = weak_bridge.upgrade() else {
                     break;
                 };
-                if bridge.try_close_if_idle() {
-                    break;
-                }
 
                 match batch {
-                    ReadBatch::TracksUpdated(cat) => {
-                        let meta_changed = match (&cat.metadata, &seen_meta) {
-                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                            (Some(_), None) => true,
-                            _ => false,
-                        };
-                        if meta_changed {
-                            if let Some(m) = &cat.metadata {
-                                bridge.set_metadata(Arc::clone(m));
-                            }
-                            seen_meta = cat.metadata.clone();
-                        }
-                        if let Some(v) = &cat.video {
-                            bridge.set_video_config((**v).clone());
-                        }
-                    }
+                    ReadBatch::TracksUpdated(cat) => sync_tracks(&bridge, &cat),
                     ReadBatch::Frames { items, .. } => {
                         for frame in items {
                             match &frame.payload {
                                 FramePayload::Video { .. } | FramePayload::MetaData { .. } => {
                                     bridge.push(frame);
                                 }
-                                FramePayload::Audio { codec, data } if *codec == target_codec => {
-                                    let _ = data;
+                                FramePayload::Audio { codec, .. } if *codec == target_codec => {
                                     bridge.push(frame);
                                 }
                                 FramePayload::Audio { data, .. } => {
@@ -290,28 +400,24 @@ pub struct PublisherGuard {
 impl Drop for PublisherGuard {
     fn drop(&mut self) {
         let gen = self.stream.generation;
-        if let Some((_, s)) = self
+        let evicted = self
             .hub
             .streams
-            .remove_if(&self.stream.key, |_, v| v.generation == gen)
-        {
-            s.ring.close();
-            self.hub.enqueue(
-                self.hub.webhooks.on_unpublish.as_deref(),
-                "on_unpublish",
-                &s.key,
-                s.source_protocol,
-                None,
-            );
+            .remove_if(&self.stream.key, |_, v| v.generation == gen);
+        self.stream.kick();
+        if let Some((_, s)) = evicted {
+            self.hub
+                .enqueue("on_unpublish", &s.key, s.source_protocol, None);
         }
     }
 }
 
 pub struct Hub {
     next_gen: AtomicU64,
+    publishes_total: AtomicU64,
+    kicks_total: AtomicU64,
     streams: DashMap<StreamKey, Arc<Stream>>,
     publish_tx: broadcast::Sender<StreamKey>,
-    publish_notify: Notify,
     pull_tx: OnceLock<mpsc::Sender<StreamKey>>,
     webhooks: WebhookConfig,
     http_client: Option<reqwest::Client>,
@@ -349,9 +455,10 @@ impl Hub {
         let (publish_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             next_gen: AtomicU64::new(1),
+            publishes_total: AtomicU64::new(0),
+            kicks_total: AtomicU64::new(0),
             streams: DashMap::new(),
             publish_tx,
-            publish_notify: Notify::new(),
             pull_tx: OnceLock::new(),
             webhooks: cfg,
             http_client,
@@ -404,13 +511,16 @@ impl Hub {
             ring: GopRingBuffer::new(ring_capacity),
             aac_bridge: Mutex::new(Weak::new()),
             opus_bridge: Mutex::new(Weak::new()),
+            started_at: Instant::now(),
+            kicked: AtomicBool::new(false),
+            kick_notify: Notify::new(),
         });
         match self.streams.entry(key) {
             Entry::Occupied(e) => Err(HubError::AlreadyPublished(e.key().clone())),
             Entry::Vacant(v) => {
                 v.insert(Arc::clone(&stream));
+                self.publishes_total.fetch_add(1, Ordering::Relaxed);
                 let _ = self.publish_tx.send(stream.key.clone());
-                self.publish_notify.notify_waiters();
                 Ok(PublisherGuard {
                     hub: Arc::clone(self),
                     stream,
@@ -439,18 +549,21 @@ impl Hub {
             return Some(sub);
         }
         let tx = self.pull_tx.get()?;
+        let mut rx = self.publish_tx.subscribe();
         let _ = tx.try_send(key.clone());
         tokio::time::timeout(wait, async {
             loop {
-                let notified = self.publish_notify.notified();
                 if let Some(sub) = self.subscribe(key, policy) {
-                    return sub;
+                    return Some(sub);
                 }
-                notified.await;
+                if matches!(rx.recv().await, Err(broadcast::error::RecvError::Closed)) {
+                    return None;
+                }
             }
         })
         .await
         .ok()
+        .flatten()
     }
 
     pub fn get(&self, key: &StreamKey) -> Option<Arc<Stream>> {
@@ -461,49 +574,84 @@ impl Hub {
         self.streams.iter().map(|e| Arc::clone(e.value())).collect()
     }
 
+    pub fn snapshot_stream(&self, key: &StreamKey) -> Option<StreamSnapshot> {
+        self.streams.get(key).map(|s| s.snapshot())
+    }
+
+    pub fn snapshot_streams(&self, top_n: Option<usize>) -> Vec<StreamSnapshot> {
+        let mut snaps: Vec<StreamSnapshot> =
+            self.streams.iter().map(|e| e.value().snapshot()).collect();
+        if let Some(n) = top_n {
+            snaps.sort_by(|a, b| {
+                (b.readers, b.in_bytes)
+                    .cmp(&(a.readers, a.in_bytes))
+                    .then(a.generation.cmp(&b.generation))
+            });
+            snaps.truncate(n);
+        } else {
+            snaps.sort_by(|a, b| (&a.app, &a.stream).cmp(&(&b.app, &b.stream)));
+        }
+        snaps
+    }
+
+    pub fn stats(&self) -> HubStats {
+        let active_subscribers = self.streams.iter().map(|e| e.value().reader_count()).sum();
+        HubStats {
+            active_streams: self.streams.len(),
+            active_subscribers,
+            publishes_total: self.publishes_total.load(Ordering::Relaxed),
+            kicks_total: self.kicks_total.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn kick(&self, key: &StreamKey) -> bool {
+        let Some((_, s)) = self.streams.remove(key) else {
+            return false;
+        };
+        self.kicks_total.fetch_add(1, Ordering::Relaxed);
+        s.kick();
+        self.enqueue("on_unpublish", &s.key, s.source_protocol, Some("kicked"));
+        true
+    }
+
+    pub fn shutdown(&self) {
+        self.streams.retain(|_, s| {
+            s.kick();
+            false
+        });
+    }
+
     pub fn notify_play(&self, key: &StreamKey, protocol: &'static str, remote_addr: Option<&str>) {
-        self.enqueue(
-            self.webhooks.on_play.as_deref(),
-            "on_play",
-            key,
-            protocol,
-            remote_addr,
-        );
+        self.enqueue("on_play", key, protocol, remote_addr);
     }
 
     pub fn notify_stop(&self, key: &StreamKey, protocol: &'static str, remote_addr: Option<&str>) {
-        self.enqueue(
-            self.webhooks.on_stop.as_deref(),
-            "on_stop",
-            key,
-            protocol,
-            remote_addr,
-        );
+        self.enqueue("on_stop", key, protocol, remote_addr);
     }
 
     pub fn notify_hls(&self, key: &StreamKey, segment_path: &str) {
-        self.enqueue(
-            self.webhooks.on_hls.as_deref(),
-            "on_hls",
-            key,
-            "hls",
-            Some(segment_path),
-        );
+        self.enqueue("on_hls", key, "hls", Some(segment_path));
     }
 
     fn enqueue(
         &self,
-        url: Option<&str>,
         event: &'static str,
         key: &StreamKey,
         protocol: &'static str,
         detail: Option<&str>,
     ) {
+        let url = match event {
+            "on_unpublish" => &self.webhooks.on_unpublish,
+            "on_play" => &self.webhooks.on_play,
+            "on_stop" => &self.webhooks.on_stop,
+            "on_hls" => &self.webhooks.on_hls,
+            _ => &None,
+        };
         if let (Some(url), Some(tx)) = (url, &self.notify_tx) {
             let body = serde_json::json!({
                 "event": event, "app": key.app(), "stream": key.stream(), "protocol": protocol, "detail": detail,
             });
-            let _ = tx.try_send((url.to_owned(), body));
+            let _ = tx.try_send((url.clone(), body));
         }
     }
 }

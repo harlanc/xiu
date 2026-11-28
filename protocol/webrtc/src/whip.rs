@@ -210,6 +210,7 @@ pub async fn start_whip(
         Box::pin(async {})
     }));
 
+    let stream_cancel = Arc::clone(&guard.stream);
     let publisher_slot = Arc::new(Mutex::new(Some(guard)));
     let handle = Arc::new(WhipHandle {
         peer_connection: Arc::clone(&peer_connection),
@@ -217,6 +218,17 @@ pub async fn start_whip(
     });
 
     let on_closed_slot = Arc::new(Mutex::new(Some(on_closed)));
+    let handle_kick = Arc::downgrade(&handle);
+    let on_closed_kick = Arc::clone(&on_closed_slot);
+    tokio::spawn(async move {
+        stream_cancel.cancelled().await;
+        if let Some(h) = handle_kick.upgrade() {
+            h.close().await;
+        }
+        if let Some(f) = on_closed_kick.lock().take() {
+            f();
+        }
+    });
     let handle_weak = Arc::downgrade(&handle);
     peer_connection.on_peer_connection_state_change(Box::new(
         move |state: RTCPeerConnectionState| {

@@ -1,24 +1,37 @@
-#![allow(non_local_definitions)]
-use bytesio::bytes_errors::BytesReadError;
-use bytesio::bytes_errors::BytesWriteError;
-use failure::Fail;
+use bytesio::bytes_errors::{BytesReadError, BytesWriteError};
+use std::fmt;
 
 #[derive(Debug)]
 pub struct RtcpError {
     pub value: RtcpErrorValue,
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum RtcpErrorValue {
-    #[fail(display = "bytes read error: {}", _0)]
     BytesReadError(BytesReadError),
-    #[fail(display = "bytes write error: {}", _0)]
     BytesWriteError(BytesWriteError),
 }
 
+impl fmt::Display for RtcpErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
+        }
+    }
+}
+
+impl fmt::Display for RtcpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.value, f)
+    }
+}
+
+impl std::error::Error for RtcpError {}
+
 impl From<BytesReadError> for RtcpError {
     fn from(error: BytesReadError) -> Self {
-        RtcpError {
+        Self {
             value: RtcpErrorValue::BytesReadError(error),
         }
     }
@@ -26,7 +39,7 @@ impl From<BytesReadError> for RtcpError {
 
 impl From<BytesWriteError> for RtcpError {
     fn from(error: BytesWriteError) -> Self {
-        RtcpError {
+        Self {
             value: RtcpErrorValue::BytesWriteError(error),
         }
     }

@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::Error;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use xiu_core::hub::Hub;
 
 pub struct RtspServer {
@@ -19,7 +20,10 @@ impl RtspServer {
 
     pub async fn run(&mut self) -> Result<(), Error> {
         let socket_addr: SocketAddr = self.address.parse().map_err(|e| {
-            Error::new(std::io::ErrorKind::InvalidInput, format!("invalid rtsp bind addr: {e}"))
+            Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid rtsp bind addr: {e}"),
+            )
         })?;
         let listener = TcpListener::bind(socket_addr).await?;
         Self::serve_listener(listener, Arc::clone(&self.hub), self.auth.clone()).await
@@ -30,10 +34,24 @@ impl RtspServer {
         hub: Arc<Hub>,
         auth: Option<Auth>,
     ) -> Result<(), Error> {
+        let (_tx, rx) = watch::channel(false);
+        Self::serve_listener_with_shutdown(listener, hub, auth, rx).await
+    }
+
+    pub async fn serve_listener_with_shutdown(
+        listener: TcpListener,
+        hub: Arc<Hub>,
+        auth: Option<Auth>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), Error> {
         log::info!("Rtsp server listening on tcp://{}", listener.local_addr()?);
 
         loop {
-            let (tcp_stream, _) = listener.accept().await?;
+            let (tcp_stream, _) = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown) => break,
+                res = listener.accept() => res?,
+            };
             let mut session = RtspServerSession::new(tcp_stream, Arc::clone(&hub), auth.clone());
             tokio::spawn(async move {
                 if let Err(err) = session.run().await {
@@ -44,6 +62,15 @@ impl RtspServer {
                     );
                 }
             });
+        }
+        Ok(())
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }

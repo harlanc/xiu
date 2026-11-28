@@ -1,22 +1,25 @@
-#![allow(non_local_definitions)]
 use {
     bytesio::bytes_errors::{BytesReadError, BytesWriteError},
-    failure::{Backtrace, Fail},
-    std::{
-        fmt, {io, string},
-    },
+    std::{fmt, io, string},
 };
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum Amf0ReadErrorValue {
-    #[fail(display = "Encountered unknown marker: {}", marker)]
     UnknownMarker { marker: u8 },
-    #[fail(display = "parser string error: {}", _0)]
-    StringParseError(#[cause] string::FromUtf8Error),
-    #[fail(display = "bytes read error :{}", _0)]
+    StringParseError(string::FromUtf8Error),
     BytesReadError(BytesReadError),
-    #[fail(display = "wrong type")]
     WrongType,
+}
+
+impl fmt::Display for Amf0ReadErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownMarker { marker } => write!(f, "Encountered unknown marker: {marker}"),
+            Self::StringParseError(e) => write!(f, "parser string error: {e}"),
+            Self::BytesReadError(e) => write!(f, "bytes read error :{e}"),
+            Self::WrongType => f.write_str("wrong type"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -26,7 +29,7 @@ pub struct Amf0ReadError {
 
 impl From<string::FromUtf8Error> for Amf0ReadError {
     fn from(error: string::FromUtf8Error) -> Self {
-        Amf0ReadError {
+        Self {
             value: Amf0ReadErrorValue::StringParseError(error),
         }
     }
@@ -34,20 +37,27 @@ impl From<string::FromUtf8Error> for Amf0ReadError {
 
 impl From<BytesReadError> for Amf0ReadError {
     fn from(error: BytesReadError) -> Self {
-        Amf0ReadError {
+        Self {
             value: Amf0ReadErrorValue::BytesReadError(error),
         }
     }
 }
 
-#[derive(Debug, Fail)]
+#[derive(Debug)]
 pub enum Amf0WriteErrorValue {
-    #[fail(display = "normal string too long")]
     NormalStringTooLong,
-    #[fail(display = "io error")]
     BufferWriteError(io::Error),
-    #[fail(display = "bytes write error")]
     BytesWriteError(BytesWriteError),
+}
+
+impl fmt::Display for Amf0WriteErrorValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NormalStringTooLong => f.write_str("normal string too long"),
+            Self::BufferWriteError(e) => write!(f, "io error: {e}"),
+            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +67,7 @@ pub struct Amf0WriteError {
 
 impl From<io::Error> for Amf0WriteError {
     fn from(error: io::Error) -> Self {
-        Amf0WriteError {
+        Self {
             value: Amf0WriteErrorValue::BufferWriteError(error),
         }
     }
@@ -65,40 +75,24 @@ impl From<io::Error> for Amf0WriteError {
 
 impl From<BytesWriteError> for Amf0WriteError {
     fn from(error: BytesWriteError) -> Self {
-        Amf0WriteError {
+        Self {
             value: Amf0WriteErrorValue::BytesWriteError(error),
         }
     }
 }
 
 impl fmt::Display for Amf0ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for Amf0ReadError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for Amf0ReadError {}
 
 impl fmt::Display for Amf0WriteError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.value, f)
     }
 }
 
-impl Fail for Amf0WriteError {
-    fn cause(&self) -> Option<&dyn Fail> {
-        self.value.cause()
-    }
-
-    fn backtrace(&self) -> Option<&Backtrace> {
-        self.value.backtrace()
-    }
-}
+impl std::error::Error for Amf0WriteError {}

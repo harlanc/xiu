@@ -1,4 +1,16 @@
-use xiu_core::hub::HlsTriggerMode;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HlsTriggerMode {
+    OnDemand { idle_timeout_secs: u64 },
+    EagerRecord,
+}
+
+impl Default for HlsTriggerMode {
+    fn default() -> Self {
+        Self::OnDemand {
+            idle_timeout_secs: 15,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HlsRemuxerConfig {

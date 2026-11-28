@@ -96,10 +96,7 @@ pub fn get_header_ci<'a>(headers: &'a IndexMap<String, String>, key: &str) -> Op
         .map(|(_, v)| v.as_str())
 }
 
-pub async fn write_rtsp_text(
-    writer: &mut OwnedWriteHalf,
-    raw: &str,
-) -> Result<(), SessionError> {
+pub async fn write_rtsp_text(writer: &mut OwnedWriteHalf, raw: &str) -> Result<(), SessionError> {
     tokio::time::timeout(RTSP_IO_TIMEOUT, async {
         writer.write_all(raw.as_bytes()).await?;
         writer.flush().await

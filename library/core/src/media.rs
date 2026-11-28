@@ -101,19 +101,14 @@ pub struct Rational {
 }
 
 impl Rational {
-    pub const MS: Self = Self { num: 1, den: 1_000 };
-    pub const MPEG_90K: Self = Self {
-        num: 1,
-        den: 90_000,
-    };
-    pub const OPUS_48K: Self = Self {
-        num: 1,
-        den: 48_000,
-    };
-    pub const US: Self = Self {
-        num: 1,
-        den: 1_000_000,
-    };
+    const fn raw(num: u32, den: u32) -> Self {
+        Self { num, den }
+    }
+
+    pub const MS: Self = Self::raw(1, 1_000);
+    pub const MPEG_90K: Self = Self::raw(1, 90_000);
+    pub const OPUS_48K: Self = Self::raw(1, 48_000);
+    pub const US: Self = Self::raw(1, 1_000_000);
 
     pub fn new(num: u32, den: u32) -> Result<Self, TimeError> {
         (num != 0 && den != 0)
@@ -160,29 +155,6 @@ impl RtpTimestampExtender {
             self.highest = Some(extended);
         }
         extended
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct RtpMediaClock {
-    extender: RtpTimestampExtender,
-    origin: Option<i64>,
-}
-
-impl RtpMediaClock {
-    pub fn milliseconds(&mut self, raw: u32, clock_rate: u32) -> Result<i64, TimeError> {
-        self.convert(raw, clock_rate, Rational::MS)
-    }
-
-    pub fn microseconds(&mut self, raw: u32, clock_rate: u32) -> Result<i64, TimeError> {
-        self.convert(raw, clock_rate, Rational::US)
-    }
-
-    fn convert(&mut self, raw: u32, clock_rate: u32, target: Rational) -> Result<i64, TimeError> {
-        let base = Rational::new(1, clock_rate)?;
-        let extended = self.extender.extend(raw);
-        let origin = *self.origin.get_or_insert(extended);
-        Rational::checked_rescale(extended - origin, base, target)
     }
 }
 

@@ -57,7 +57,10 @@ async fn rtmp_vectored_multi_chunk_keyframe_and_extended_ts_roundtrip() {
     encode_media_frame_msg(&keyframe, 1, CHUNK_SIZE as usize, &mut parts, &mut queue).unwrap();
 
     let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
-    let _ = queue.flush_vectored(&mut writer, Duration::from_secs(2)).await.unwrap();
+    let _ = queue
+        .flush_vectored(&mut writer, Duration::from_secs(2))
+        .await
+        .unwrap();
     drop(writer);
 
     let mut wire = Vec::new();
@@ -89,7 +92,9 @@ async fn rtmp_vectored_multi_chunk_keyframe_and_extended_ts_roundtrip() {
     }
 
     let key = StreamKey::new("live", "unit").unwrap();
-    let (_s, mut ring_reader) = hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 }).unwrap();
+    let (_s, mut ring_reader) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
     match ring_reader.next_batch(8).await {
         ReadBatch::TracksUpdated(cat) => {
             assert!(cat.video.is_some());
@@ -132,7 +137,10 @@ async fn rtmp_push_and_pull_relay_end_to_end_over_tcp() {
     let edge_push_port = spawn_test_rtmp_server(Arc::clone(&edge_push_hub)).await;
 
     // 1. Start PushClient from origin_hub -> edge_push_port
-    let mut push_relay = PushClient::new(format!("127.0.0.1:{edge_push_port}"), Arc::clone(&origin_hub));
+    let mut push_relay = PushClient::new(
+        format!("127.0.0.1:{edge_push_port}"),
+        Arc::clone(&origin_hub),
+    );
     tokio::spawn(async move {
         let _ = push_relay.run().await;
     });
@@ -188,7 +196,9 @@ async fn rtmp_push_and_pull_relay_end_to_end_over_tcp() {
     // Verify Push Relay arrived in edge_push_hub
     let mut pushed_reader = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some((_s, r)) = edge_push_hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 }) {
+            if let Some((_s, r)) =
+                edge_push_hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+            {
                 return r;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -197,7 +207,10 @@ async fn rtmp_push_and_pull_relay_end_to_end_over_tcp() {
     .await
     .expect("push relay should publish to edge_push_hub");
 
-    assert!(matches!(pushed_reader.next_batch(8).await, ReadBatch::TracksUpdated(_)));
+    assert!(matches!(
+        pushed_reader.next_batch(8).await,
+        ReadBatch::TracksUpdated(_)
+    ));
     match pushed_reader.next_batch(8).await {
         ReadBatch::Frames { items, .. } => assert!(!items.is_empty()),
         other => panic!("expected frames on edge_push_hub, got {other:?}"),
@@ -205,11 +218,18 @@ async fn rtmp_push_and_pull_relay_end_to_end_over_tcp() {
 
     // Verify On-Demand Pull Relay pulls from origin_port into edge_pull_hub
     let (_pulled_stream, mut pulled_reader) = edge_pull_hub
-        .subscribe_or_pull(&key, LagPolicy::LiveSmooth { initial_gops: 1 }, Duration::from_secs(3))
+        .subscribe_or_pull(
+            &key,
+            LagPolicy::LiveSmooth { initial_gops: 1 },
+            Duration::from_secs(3),
+        )
         .await
         .expect("pull relay should pull stream from origin");
 
-    assert!(matches!(pulled_reader.next_batch(8).await, ReadBatch::TracksUpdated(_)));
+    assert!(matches!(
+        pulled_reader.next_batch(8).await,
+        ReadBatch::TracksUpdated(_)
+    ));
     match pulled_reader.next_batch(8).await {
         ReadBatch::Frames { items, .. } => assert!(!items.is_empty()),
         other => panic!("expected frames on edge_pull_hub, got {other:?}"),
