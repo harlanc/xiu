@@ -48,13 +48,18 @@ with tempfile.TemporaryDirectory(prefix="xiu-relay-smoke-") as folder:
                 f"rtsp://127.0.0.1:{rtsp}/live/test",
             ], stdout=push_log, stderr=subprocess.STDOUT)
             for _ in range(100):
+                source_log.flush()
                 target_log.flush()
-                if "live/test" in (target_dir / "server.log").read_text():
+                src_text = (source_dir / "server.log").read_text()
+                tgt_text = (target_dir / "server.log").read_text()
+                if "live/test" in src_text and ("live/test" in tgt_text or "profile_idc:" in tgt_text):
                     break
                 time.sleep(0.1)
             else:
                 raise RuntimeError("relay did not publish target RTMP stream")
             decode(f"rtmp://127.0.0.1:{target_rtmp}/live/test", "RTSP -> RTMP push relay")
+            if "transceiver run success, identifier: RTMP" in (source_dir / "server.log").read_text():
+                raise RuntimeError("source created an unwanted local RTMP mirror publication")
             print("source has one RTSP publication and target has one RTMP publication")
         except Exception:
             for name, handle in (("source", source_log), ("target", target_log), ("push", push_log)):

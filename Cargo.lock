@@ -5272,8 +5272,10 @@ dependencies = [
  "log",
  "rand 0.10.0",
  "serde_json",
+ "smallvec",
  "streamhub",
  "tokio",
+ "xiu-core",
 ]
 
 [[package]]

@@ -88,7 +88,7 @@ impl Service {
         self.start_httpflv(Arc::clone(&hub)).await?;
         self.start_hls(Arc::clone(&hub)).await?;
         self.start_rtmp(Arc::clone(&hub)).await?;
-        self.start_rtsp(&mut stream_hub).await?;
+        self.start_rtsp(Arc::clone(&hub), &mut stream_hub).await?;
         self.start_webrtc(&mut stream_hub).await?;
         self.start_http_api_server(&mut stream_hub).await?;
 
@@ -167,7 +167,7 @@ impl Service {
         Ok(())
     }
 
-    async fn start_rtsp(&mut self, stream_hub: &mut StreamsHub) -> Result<()> {
+    async fn start_rtsp(&mut self, hub: Arc<Hub>, stream_hub: &mut StreamsHub) -> Result<()> {
         let rtsp_cfg = &self.cfg.rtsp;
 
         if let Some(rtsp_cfg_value) = rtsp_cfg {
@@ -175,13 +175,11 @@ impl Service {
                 return Ok(());
             }
 
-            let producer = stream_hub.get_hub_event_sender();
-
             let listen_port = rtsp_cfg_value.port;
             let address = format!("0.0.0.0:{listen_port}");
 
             let auth = Self::gen_auth(&rtsp_cfg_value.auth, &self.cfg.authsecret);
-            let mut rtsp_server = RtspServer::new(address, producer, auth);
+            let mut rtsp_server = RtspServer::new(address, Arc::clone(&hub), auth);
             tokio::spawn(async move {
                 if let Err(err) = rtsp_server.run().await {
                     log::error!("rtsp server error: {}", err);
@@ -191,7 +189,7 @@ impl Service {
             if rtsp_cfg_value.relay_enabled {
                 let mut rtsp_relay_manager = RtspPullClientManager::new(
                     stream_hub.get_client_event_consumer(),
-                    stream_hub.get_hub_event_sender(),
+                    hub,
                 );
 
                 tokio::spawn(async move {

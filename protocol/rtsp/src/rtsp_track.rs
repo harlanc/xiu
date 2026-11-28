@@ -1,16 +1,12 @@
-use super::rtsp_channel::RtcpChannel;
-use super::rtsp_channel::RtpChannel;
-use super::rtsp_codec::RtspCodecInfo;
+use super::rtsp_channel::{RtcpChannel, RtpChannel};
+use super::rtsp_codec::{RtspCodecInfo, RTSP_CODEC_NAME_2_ID};
 use super::rtsp_transport::RtspTransport;
-use crate::rtp::errors::UnPackerError;
-use crate::rtsp_channel::TRtpFunc;
-use bytes::BytesMut;
-use bytesio::bytes_reader::BytesReader;
-use bytesio::bytesio::TNetIO;
+use crate::sdp::SdpMediaInfo;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::net::UdpSocket;
 
-#[derive(Debug, Clone, Default, Hash, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Default, Hash, Eq, PartialEq)]
 pub enum TrackType {
     #[default]
     Audio,
@@ -18,112 +14,132 @@ pub enum TrackType {
     Application,
 }
 
-// A track can be a audio/video track, the A/V media data is transmitted
-// over RTP, and the control data is transmitted over RTCP.
-// The rtp/rtcp can be over TCP or UDP :
-// 1. Over the TCP: It shares one TCP channel with the RTSP signaling data, and
-// the entire session uses only one TCP connection（RTSP signaling data/audio
-// RTP/audio RTCP/video RTP/video RTCP）
-// 2. Over the UDP: It will establish 4 UDP channles for A/V RTP/RTCP data.
-// 2.1 A RTP channel for audio media data transmitting.
-// 2.2 A RTCP channel for audio control data transmitting
-// 2.3 A RTP channel for video media data transmitting.
-// 2.4 A RTCP channel for video control data transmitting
 pub struct RtspTrack {
     pub track_type: TrackType,
-
     pub transport: RtspTransport,
     pub uri: String,
     pub media_control: String,
-
-    pub rtp_channel: Arc<Mutex<RtpChannel>>,
-    pub rtcp_channel: Arc<Mutex<RtcpChannel>>,
+    pub is_setup: bool,
+    pub rtp_channel: RtpChannel,
+    pub rtcp_channel: RtcpChannel,
+    pub udp_rtp_sock: Option<Arc<UdpSocket>>,
+    pub udp_rtcp_sock: Option<Arc<UdpSocket>>,
+    pub udp_peer_rtp: Option<SocketAddr>,
+    pub udp_peer_rtcp: Option<SocketAddr>,
+    pub udp_scratch: Vec<u8>,
 }
 
 impl RtspTrack {
     pub fn new(track_type: TrackType, codec_info: RtspCodecInfo, media_control: String) -> Self {
+        let sample_rate = codec_info.sample_rate;
         let rtp_channel = RtpChannel::new(codec_info);
-
-        RtspTrack {
+        let rtcp_channel = RtcpChannel::new(rtp_channel.ssrc, sample_rate);
+        Self {
             track_type,
-            media_control,
             transport: RtspTransport::default(),
-            uri: String::default(),
-            rtp_channel: Arc::new(Mutex::new(rtp_channel)),
-            rtcp_channel: Arc::new(Mutex::default()),
+            uri: String::new(),
+            media_control,
+            is_setup: false,
+            rtp_channel,
+            rtcp_channel,
+            udp_rtp_sock: None,
+            udp_rtcp_sock: None,
+            udp_peer_rtp: None,
+            udp_peer_rtcp: None,
+            udp_scratch: Vec::with_capacity(1500),
         }
     }
 
-    pub async fn rtp_receive_loop(&mut self, mut rtp_io: Box<dyn TNetIO + Send + Sync>) {
-        let rtp_channel_out = self.rtp_channel.clone();
-        tokio::spawn(async move {
-            let mut reader = BytesReader::new(BytesMut::new());
-            let mut rtp_channel_in = rtp_channel_out.lock().await;
-            loop {
-                match rtp_io.read().await {
-                    Ok(data) => {
-                        //log::info!("read rtp data");
-                        reader.extend_from_slice(&data[..]);
-                        if let Err(err) = rtp_channel_in.on_packet(&mut reader).await {
-                            log::error!("rtp_receive_loop on_packet error: {}", err);
-                        }
-                    }
-                    Err(err) => {
-                        log::error!("read error: {:?}", err);
-                        break;
-                    }
+    pub fn from_sdp_media(media: &SdpMediaInfo) -> Option<(TrackType, Self)> {
+        let media_control = media.attributes.get("control").cloned().unwrap_or_default();
+        let enc_lower = media.rtpmap.encoding_name.to_ascii_lowercase();
+        let codec_id = *RTSP_CODEC_NAME_2_ID.get(enc_lower.as_str())?;
+        match media.media_type.as_str() {
+            "audio" => {
+                let channel_count = media.rtpmap.encoding_param.parse::<u8>().unwrap_or(2);
+                let sample_rate = if media.rtpmap.clock_rate > 0 {
+                    media.rtpmap.clock_rate
+                } else {
+                    48_000
+                };
+                let codec_info = RtspCodecInfo {
+                    codec_id,
+                    payload_type: media.rtpmap.payload_type as u8,
+                    sample_rate,
+                    channel_count,
+                };
+                Some((
+                    TrackType::Audio,
+                    Self::new(TrackType::Audio, codec_info, media_control),
+                ))
+            }
+            "video" => {
+                let sample_rate = if media.rtpmap.clock_rate > 0 {
+                    media.rtpmap.clock_rate
+                } else {
+                    90_000
+                };
+                let codec_info = RtspCodecInfo {
+                    codec_id,
+                    payload_type: media.rtpmap.payload_type as u8,
+                    sample_rate,
+                    channel_count: 0,
+                };
+                Some((
+                    TrackType::Video,
+                    Self::new(TrackType::Video, codec_info, media_control),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_transport(&mut self, transport: RtspTransport) {
+        if let Some(interleaveds) = transport.interleaved {
+            self.rtcp_channel.set_channel_identifier(interleaveds[1]);
+        }
+        self.transport = transport;
+        self.is_setup = true;
+    }
+
+    pub fn matches_setup_uri(&self, request_uri: &str, single_track: bool) -> bool {
+        let ctrl = self.media_control.trim();
+        if ctrl.is_empty() || ctrl == "*" {
+            return single_track;
+        }
+        request_uri.ends_with(ctrl) || request_uri.contains(ctrl)
+    }
+}
+
+/// Binds an RFC 3550 compliant `(even_rtp_port, odd_rtcp_port)` UDP socket pair.
+pub async fn bind_udp_pair(
+    is_ipv6: bool,
+) -> std::io::Result<(Arc<UdpSocket>, Arc<UdpSocket>, u16, u16)> {
+    let bind_ip = if is_ipv6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+
+    for _ in 0..32 {
+        let s1 = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+        let p1 = s1.local_addr()?.port();
+        if p1 % 2 == 0 {
+            if let Some(rtcp_port) = p1.checked_add(1) {
+                if let Ok(s2) = UdpSocket::bind(SocketAddr::new(bind_ip, rtcp_port)).await {
+                    return Ok((Arc::new(s1), Arc::new(s2), p1, rtcp_port));
                 }
             }
-        });
-    }
-    //send and receive rtcp data in a UDP channel
-    pub async fn rtcp_receive_loop(&mut self, rtcp_io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) {
-        let rtcp_channel_out = self.rtcp_channel.clone();
-
-        tokio::spawn(async move {
-            let mut reader = BytesReader::new(BytesMut::new());
-            let mut rtcp_channel_in = rtcp_channel_out.lock().await;
-
-            loop {
-                let data = match rtcp_io.lock().await.read().await {
-                    Ok(data) => data,
-                    Err(err) => {
-                        log::error!("read error: {:?}", err);
-                        break;
-                    }
-                };
-                reader.extend_from_slice(&data[..]);
-                rtcp_channel_in.on_rtcp(&mut reader, rtcp_io.clone()).await;
+        } else if p1 > 1024 {
+            let rtp_port = p1 - 1;
+            if let Ok(s0) = UdpSocket::bind(SocketAddr::new(bind_ip, rtp_port)).await {
+                return Ok((Arc::new(s0), Arc::new(s1), rtp_port, p1));
             }
-        });
-    }
-
-    pub async fn set_transport(&mut self, transport: RtspTransport) {
-        if let Some(interleaveds) = transport.interleaved {
-            self.rtcp_channel
-                .lock()
-                .await
-                .set_channel_identifier(interleaveds[1]);
-        } else {
-            log::info!("it is a udp transport!!!");
         }
-
-        self.transport = transport;
     }
 
-    pub async fn on_rtp(&mut self, reader: &mut BytesReader) -> Result<(), UnPackerError> {
-        self.rtp_channel.lock().await.on_packet(reader).await
-    }
-
-    pub async fn on_rtcp(
-        &mut self,
-        reader: &mut BytesReader,
-        io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-    ) {
-        self.rtcp_channel.lock().await.on_rtcp(reader, io).await;
-    }
-
-    pub async fn create_packer(&mut self, io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>) {
-        self.rtp_channel.lock().await.create_packer(io);
-    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "failed to allocate even/odd UDP port pair for RTP/RTCP",
+    ))
 }

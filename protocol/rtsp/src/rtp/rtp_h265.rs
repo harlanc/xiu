@@ -1,364 +1,369 @@
 use super::define;
-use super::errors::PackerError;
 use super::errors::UnPackerError;
-use super::utils;
-use super::utils::OnFrameFn;
-use super::utils::OnRtpPacketFn;
-use super::utils::OnRtpPacketFn2;
-use super::utils::TPacker;
-use super::utils::TRtpReceiverForRtcp;
-use super::utils::TUnPacker;
-use super::utils::TVideoPacker;
-use super::utils::Unmarshal;
-use super::RtpHeader;
-use super::RtpPacket;
-use async_trait::async_trait;
-use byteorder::BigEndian;
-use bytes::{BufMut, BytesMut};
-use bytesio::bytes_reader::BytesReader;
-use bytesio::bytesio::TNetIO;
+use super::rtp_header::RtpHeader;
+use super::utils::{self, strip_annexb_prefix, UnpackedItem};
+use super::{RtpPacket, RtpPiece};
+use bytes::{BufMut, Bytes, BytesMut};
+use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
-use streamhub::define::FrameData;
-use tokio::sync::Mutex;
+use xiu_core::io::TimelineNormalizer;
+use xiu_core::media::{FramePayload, MediaFrame, VideoCodec, VideoCodecConfig};
 
 pub struct RtpH265Packer {
     header: RtpHeader,
     mtu: usize,
-    io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-    on_packet_handler: Option<OnRtpPacketFn>,
-    on_packet_for_rtcp_handler: Option<OnRtpPacketFn2>,
 }
 
 impl RtpH265Packer {
-    pub fn new(
-        payload_type: u8,
-        ssrc: u32,
-        init_seq: u16,
-        mtu: usize,
-        io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
-    ) -> Self {
-        RtpH265Packer {
+    pub fn new(payload_type: u8, ssrc: u32, init_seq: u16, mtu: usize) -> Self {
+        Self {
             header: RtpHeader {
+                version: 2,
                 payload_type,
                 seq_number: init_seq,
                 ssrc,
-                version: 2,
                 ..Default::default()
             },
-            mtu,
-            io,
-            on_packet_handler: None,
-            on_packet_for_rtcp_handler: None,
+            mtu: mtu.max(64),
         }
     }
 
-    pub async fn pack_fu(&mut self, nalu: BytesMut) -> Result<(), PackerError> {
-        let mut nalu_reader = BytesReader::new(nalu);
-        /* NALU header
-        0               1
-        0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
-        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-        |F|    Type   |  LayerId  | TID |
-        +-------------+-----------------+
-
-        Forbidden zero(F) : 1 bit
-        NAL unit type(Type) : 6 bits
-        NUH layer ID(LayerId) : 6 bits
-        NUH temporal ID plus 1 (TID) : 3 bits
-        */
-        let nalu_header_1st_byte = nalu_reader.read_u8()?;
-        let nalu_header_2nd_byte = nalu_reader.read_u8()?;
-
-        /* The PayloadHdr needs replace Type with the FU type value(49) */
-        let payload_hdr: u16 = ((nalu_header_1st_byte as u16 & 0x81) | ((define::FU as u16) << 1))
-            << 8
-            | nalu_header_2nd_byte as u16;
-        /* FU header
-        +---------------+
-        |0|1|2|3|4|5|6|7|
-        +-+-+-+-+-+-+-+-+
-        |S|E|   FuType  |
-        +---------------+
-        */
-        /*set FuType from NALU header's Type */
-        let mut fu_header = (nalu_header_1st_byte >> 1) & 0x3F | define::FU_START;
-
-        let mut left_nalu_bytes: usize = nalu_reader.len();
-        let mut fu_payload_len: usize;
-
-        while left_nalu_bytes > 0 {
-            /* 3 = PayloadHdr(2 bytes) + FU header(1 byte) */
-            if left_nalu_bytes + define::RTP_FIXED_HEADER_LEN <= self.mtu - 3 {
-                fu_header = (nalu_header_1st_byte & 0x1F) | define::FU_END;
-                fu_payload_len = left_nalu_bytes;
-            } else {
-                fu_payload_len = self.mtu - define::RTP_FIXED_HEADER_LEN - 3;
-            }
-
-            let fu_payload = nalu_reader.read_bytes(fu_payload_len)?;
-
-            let mut packet = RtpPacket::new(self.header.clone());
-            packet.payload.put_u16(payload_hdr);
-            packet.payload.put_u8(fu_header);
-            packet.payload.put(fu_payload);
-            packet.header.marker = if fu_header & define::FU_END > 0 { 1 } else { 0 };
-
-            if fu_header & define::FU_START > 0 {
-                fu_header &= 0x7F
-            }
-
-            if let Some(f) = &self.on_packet_for_rtcp_handler {
-                f(packet.clone()).await;
-            }
-
-            if let Some(f) = &self.on_packet_handler {
-                f(self.io.clone(), packet).await?;
-            }
-            left_nalu_bytes = nalu_reader.len();
-            self.header.seq_number += 1;
-        }
-
-        Ok(())
-    }
-    pub async fn pack_single(&mut self, nalu: BytesMut) -> Result<(), PackerError> {
-        let mut packet = RtpPacket::new(self.header.clone());
-        packet.header.marker = 1;
-        packet.payload.put(nalu);
-
-        self.header.seq_number += 1;
-
-        if let Some(f) = &self.on_packet_for_rtcp_handler {
-            f(packet.clone()).await;
-        }
-
-        if let Some(f) = &self.on_packet_handler {
-            return f(self.io.clone(), packet).await;
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl TPacker for RtpH265Packer {
-    async fn pack(&mut self, nalus: &mut BytesMut, timestamp: u32) -> Result<(), PackerError> {
+    pub fn pack_units(
+        &mut self,
+        units: &[Bytes],
+        timestamp: u32,
+        out: &mut SmallVec<[RtpPiece; 16]>,
+    ) {
         self.header.timestamp = timestamp;
-        utils::split_annexb_and_process(nalus, self).await?;
-        Ok(())
-    }
-    fn on_packet_handler(&mut self, f: OnRtpPacketFn) {
-        self.on_packet_handler = Some(f);
-    }
-}
+        let last_non_empty = units.iter().rposition(|u| !u.is_empty());
+        let Some(last_idx) = last_non_empty else {
+            return;
+        };
 
-impl TRtpReceiverForRtcp for RtpH265Packer {
-    fn on_packet_for_rtcp_handler(&mut self, f: OnRtpPacketFn2) {
-        self.on_packet_for_rtcp_handler = Some(f);
-    }
-}
-
-#[async_trait]
-impl TVideoPacker for RtpH265Packer {
-    async fn pack_nalu(&mut self, nalu: BytesMut) -> Result<(), PackerError> {
-        if nalu.len() + define::RTP_FIXED_HEADER_LEN <= self.mtu {
-            self.pack_single(nalu).await?;
-        } else {
-            self.pack_fu(nalu).await?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub struct RtpH265UnPacker {
-    sequence_number: u16,
-    timestamp: u32,
-    fu_buffer: BytesMut,
-    using_donl_field: bool,
-    on_frame_handler: Option<OnFrameFn>,
-    on_packet_for_rtcp_handler: Option<OnRtpPacketFn2>,
-}
-
-#[async_trait]
-impl TUnPacker for RtpH265UnPacker {
-    async fn unpack(&mut self, reader: &mut BytesReader) -> Result<(), UnPackerError> {
-        let rtp_packet = RtpPacket::unmarshal(reader)?;
-
-        if let Some(f) = &self.on_packet_for_rtcp_handler {
-            f(rtp_packet.clone()).await;
-        }
-
-        self.timestamp = rtp_packet.header.timestamp;
-        self.sequence_number = rtp_packet.header.seq_number;
-
-        if let Some(packet_type) = rtp_packet.payload.first() {
-            match *packet_type >> 1 & 0x3F {
-                define::FU => {
-                    return self.unpack_fu(rtp_packet.payload.clone());
-                }
-                define::AP => {
-                    return self.unpack_ap(rtp_packet.payload);
-                }
-                define::PACI => return Ok(()),
-
-                _ => {
-                    return self.unpack_single(rtp_packet.payload.clone());
-                }
+        for (idx, raw_nalu) in units.iter().enumerate() {
+            let nalu = strip_annexb_prefix(raw_nalu.clone());
+            if nalu.len() < 2 {
+                continue;
+            }
+            let is_last_nalu = idx == last_idx;
+            if define::RTP_FIXED_HEADER_LEN + nalu.len() <= self.mtu {
+                self.pack_single(nalu, is_last_nalu, out);
+            } else {
+                self.pack_fu(nalu, is_last_nalu, out);
             }
         }
-
-        Ok(())
     }
 
-    fn on_frame_handler(&mut self, f: OnFrameFn) {
-        self.on_frame_handler = Some(f);
+    #[inline]
+    fn pack_single(
+        &mut self,
+        nalu: Bytes,
+        is_last_nalu: bool,
+        out: &mut SmallVec<[RtpPiece; 16]>,
+    ) {
+        let mut hdr = self.header.clone();
+        hdr.marker = u8::from(is_last_nalu);
+        self.header.seq_number = self.header.seq_number.wrapping_add(1);
+        out.push(RtpPiece {
+            header: hdr,
+            prefix: SmallVec::new(),
+            payload: nalu,
+        });
+    }
+
+    fn pack_fu(
+        &mut self,
+        nalu: Bytes,
+        is_last_nalu: bool,
+        out: &mut SmallVec<[RtpPiece; 16]>,
+    ) {
+        let b0 = nalu[0];
+        let b1 = nalu[1];
+        let payload_hdr_0 = (b0 & 0x81) | (define::FU << 1);
+        let fu_type = (b0 >> 1) & 0x3F;
+        let max_frag = self.mtu - define::RTP_FIXED_HEADER_LEN - 3;
+
+        let mut offset = 2usize;
+        while offset < nalu.len() {
+            let frag_len = (nalu.len() - offset).min(max_frag);
+            let is_start = offset == 2;
+            let is_end = offset + frag_len == nalu.len();
+
+            let mut fu_header = fu_type;
+            if is_start {
+                fu_header |= define::FU_START;
+            }
+            if is_end {
+                fu_header |= define::FU_END;
+            }
+
+            let mut hdr = self.header.clone();
+            hdr.marker = u8::from(is_last_nalu && is_end);
+            self.header.seq_number = self.header.seq_number.wrapping_add(1);
+
+            out.push(RtpPiece {
+                header: hdr,
+                prefix: smallvec![payload_hdr_0, b1, fu_header],
+                payload: nalu.slice(offset..offset + frag_len),
+            });
+
+            offset += frag_len;
+        }
+    }
+}
+
+pub struct RtpH265UnPacker {
+    clock_rate: u32,
+    normalizer: TimelineNormalizer,
+    last_dts_us: Option<i64>,
+    vps: Option<Bytes>,
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
+    fu_buffer: BytesMut,
+    fu_active: bool,
+    expected_seq: u16,
+    using_donl_field: bool,
+    au_ts: Option<u32>,
+    au_units: SmallVec<[Bytes; 8]>,
+    au_has_vcl: bool,
+    au_is_keyframe: bool,
+}
+
+impl Default for RtpH265UnPacker {
+    fn default() -> Self {
+        Self::new(90_000)
     }
 }
 
 impl RtpH265UnPacker {
-    pub fn new() -> Self {
-        RtpH265UnPacker::default()
+    pub fn new(clock_rate: u32) -> Self {
+        Self {
+            clock_rate: if clock_rate > 0 { clock_rate } else { 90_000 },
+            normalizer: TimelineNormalizer::new(),
+            last_dts_us: None,
+            vps: None,
+            sps: None,
+            pps: None,
+            fu_buffer: BytesMut::new(),
+            fu_active: false,
+            expected_seq: 0,
+            using_donl_field: false,
+            au_ts: None,
+            au_units: SmallVec::new(),
+            au_has_vcl: false,
+            au_is_keyframe: false,
+        }
     }
 
-    fn unpack_single(&mut self, payload: BytesMut) -> Result<(), UnPackerError> {
-        let mut annexb_payload = BytesMut::new();
-        annexb_payload.extend_from_slice(&define::ANNEXB_NALU_START_CODE);
-        annexb_payload.put(payload);
-
-        if let Some(f) = &self.on_frame_handler {
-            f(FrameData::Video {
-                timestamp: self.timestamp,
-                data: annexb_payload,
-            })?;
+    pub fn seed_vps_sps_pps(&mut self, vps: Bytes, sps: Bytes, pps: Bytes) {
+        if !vps.is_empty() {
+            self.vps = Some(vps);
         }
+        if !sps.is_empty() {
+            self.sps = Some(sps);
+        }
+        if !pps.is_empty() {
+            self.pps = Some(pps);
+        }
+    }
+
+    pub fn unpack(
+        &mut self,
+        pkt: &RtpPacket,
+        out: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), UnPackerError> {
+        if self.au_ts != Some(pkt.header.timestamp) {
+            if self.au_ts.is_some() {
+                self.flush_au(out);
+                if self.fu_active {
+                    self.fu_active = false;
+                    self.fu_buffer.clear();
+                }
+            }
+            self.au_ts = Some(pkt.header.timestamp);
+        }
+
+        if pkt.payload.len() < 2 {
+            return Ok(());
+        }
+
+        let packet_type = (pkt.payload[0] >> 1) & 0x3F;
+        match packet_type {
+            define::FU => self.unpack_fu(&pkt.payload, pkt.header.seq_number, out)?,
+            define::AP => self.unpack_ap(&pkt.payload, out)?,
+            define::PACI => {}
+            _ => self.push_nalu(pkt.payload.clone(), out),
+        }
+
+        if pkt.header.marker != 0 && self.au_has_vcl {
+            self.flush_au(out);
+        }
+
         Ok(())
     }
 
-    /*
-     0               1               2               3
-     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |                          RTP Header                           |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |      PayloadHdr (Type=48)     |           NALU 1 DONL         |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |           NALU 1 Size         |            NALU 1 HDR         |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |                                                               |
-    |                         NALU 1 Data . . .                     |
-    |                                                               |
-    +     . . .     +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |               |  NALU 2 DOND  |            NALU 2 Size        |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |          NALU 2 HDR           |                               |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+            NALU 2 Data        |
-    |                                                               |
-    |         . . .                 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |                               :    ...OPTIONAL RTP padding    |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    */
+    pub fn flush_au(&mut self, out: &mut SmallVec<[UnpackedItem; 4]>) {
+        let Some(raw_ts) = self.au_ts else {
+            return;
+        };
+        if !self.au_has_vcl || self.au_units.is_empty() {
+            self.au_units.clear();
+            self.au_has_vcl = false;
+            self.au_is_keyframe = false;
+            return;
+        }
+        let norm_us = self.normalizer.normalize(raw_ts, self.clock_rate);
+        let dts_us = match self.last_dts_us {
+            Some(prev) if norm_us < prev => prev,
+            _ => norm_us,
+        };
+        self.last_dts_us = Some(dts_us);
+        let pts_us = norm_us.max(dts_us);
+        let total_bytes: usize = self.au_units.iter().map(Bytes::len).sum();
+        let units: Arc<[Bytes]> = Arc::from(self.au_units.as_slice());
+        self.au_units.clear();
+        let is_keyframe = self.au_is_keyframe;
+        self.au_has_vcl = false;
+        self.au_is_keyframe = false;
 
-    fn unpack_ap(&mut self, rtp_payload: BytesMut) -> Result<(), UnPackerError> {
-        let mut payload_reader = BytesReader::new(rtp_payload);
-        /*read PayloadHdr*/
-        payload_reader.read_bytes(2)?;
+        out.push(UnpackedItem::Frame(MediaFrame {
+            dts_us,
+            pts_us,
+            payload: FramePayload::Video {
+                codec: VideoCodec::H265,
+                is_keyframe,
+                units,
+                total_bytes,
+            },
+        }));
+    }
 
-        while !payload_reader.is_empty() {
+    fn push_nalu(&mut self, raw_nalu: Bytes, out: &mut SmallVec<[UnpackedItem; 4]>) {
+        let nalu = strip_annexb_prefix(raw_nalu);
+        if nalu.len() < 2 {
+            return;
+        }
+        let nal_type = (nalu[0] >> 1) & 0x3F;
+        match nal_type {
+            32 => {
+                if self.vps.as_ref() != Some(&nalu) {
+                    self.vps = Some(nalu);
+                    self.maybe_emit_config(out);
+                }
+            }
+            33 => {
+                if self.sps.as_ref() != Some(&nalu) {
+                    self.sps = Some(nalu);
+                    self.maybe_emit_config(out);
+                }
+            }
+            34 => {
+                if self.pps.as_ref() != Some(&nalu) {
+                    self.pps = Some(nalu);
+                    self.maybe_emit_config(out);
+                }
+            }
+            35 => {}
+            16..=21 => {
+                self.au_has_vcl = true;
+                self.au_is_keyframe = true;
+                self.au_units.push(nalu);
+            }
+            0..=15 | 22..=31 => {
+                self.au_has_vcl = true;
+                self.au_units.push(nalu);
+            }
+            _ => {
+                self.au_units.push(nalu);
+            }
+        }
+    }
+
+    fn maybe_emit_config(&self, out: &mut SmallVec<[UnpackedItem; 4]>) {
+        if let (Some(vps), Some(sps), Some(pps)) = (&self.vps, &self.sps, &self.pps) {
+            out.push(UnpackedItem::VideoConfig(VideoCodecConfig::H265 {
+                vps: vps.clone(),
+                sps: sps.clone(),
+                pps: pps.clone(),
+                width: 0,
+                height: 0,
+            }));
+        }
+    }
+
+    fn unpack_ap(
+        &mut self,
+        payload: &Bytes,
+        out: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), UnPackerError> {
+        let mut off = 2usize;
+        while off + 2 <= payload.len() {
             if self.using_donl_field {
-                /*read DONL*/
-                payload_reader.read_bytes(2)?;
+                if off + 2 > payload.len() {
+                    return Err(UnPackerError::malformed("truncated h265 ap donl"));
+                }
+                off += 2;
             }
-            /*read NALU Size*/
-            let nalu_len = payload_reader.read_u16::<BigEndian>()? as usize;
-            /*read NALU HDR + Data */
-            let nalu = payload_reader.read_bytes(nalu_len)?;
-
-            let mut payload = BytesMut::new();
-            payload.extend_from_slice(&define::ANNEXB_NALU_START_CODE);
-            payload.put(nalu);
-
-            if let Some(f) = &self.on_frame_handler {
-                f(FrameData::Video {
-                    timestamp: self.timestamp,
-                    data: payload,
-                })?;
+            if off + 2 > payload.len() {
+                break;
             }
+            let nalu_len = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+            off += 2;
+            if off + nalu_len > payload.len() {
+                return Err(UnPackerError::malformed("truncated h265 ap nalu"));
+            }
+            if nalu_len > 0 {
+                self.push_nalu(payload.slice(off..off + nalu_len), out);
+            }
+            off += nalu_len;
         }
-
         Ok(())
     }
 
-    /*
-    0               1
-    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |F|    Type   |  LayerId  | TID |
-    +-------------+-----------------+
-
-    Forbidden zero(F) : 1 bit
-    NAL unit type(Type) : 6 bits
-    NUH layer ID(LayerId) : 6 bits
-    NUH temporal ID plus 1 (TID) : 3 bits
-    */
-
-    /*
-     0               1               2               3
-     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |     PayloadHdr (Type=49)      |    FU header  |  DONL (cond)  |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-|
-    |  DONL (cond)  |                                               |
-    |-+-+-+-+-+-+-+-+                                               |
-    |                           FU payload                          |
-    |                                                               |
-    |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |                               :    ...OPTIONAL RTP padding    |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    /* FU header */
-    +---------------+
-    |0|1|2|3|4|5|6|7|
-    +-+-+-+-+-+-+-+-+
-    |S|E|   FuType  |
-    +---------------+
-    */
-    fn unpack_fu(&mut self, rtp_payload: BytesMut) -> Result<(), UnPackerError> {
-        let mut payload_reader = BytesReader::new(rtp_payload);
-        let payload_header_1st_byte = payload_reader.read_u8()?;
-        let payload_header_2nd_byte = payload_reader.read_u8()?;
-        let fu_header = payload_reader.read_u8()?;
-        if self.using_donl_field {
-            payload_reader.read_bytes(2)?;
+    fn unpack_fu(
+        &mut self,
+        payload: &Bytes,
+        seq_number: u16,
+        out: &mut SmallVec<[UnpackedItem; 4]>,
+    ) -> Result<(), UnPackerError> {
+        let hdr_len = if self.using_donl_field { 5usize } else { 3usize };
+        if payload.len() < hdr_len {
+            return Err(UnPackerError::malformed("truncated h265 fu header"));
         }
+        let b0 = payload[0];
+        let b1 = payload[1];
+        let fu_header = payload[2];
+        let is_start = utils::is_fu_start(fu_header);
+        let is_end = utils::is_fu_end(fu_header);
 
-        if utils::is_fu_start(fu_header) {
-            /*set NAL UNIT type 2 bytes */
-            //replace Type of PayloadHdr with the FuType of FU header
-            let nal_1st_byte = (payload_header_1st_byte & 0x81) | ((fu_header & 0x3F) << 1);
-            self.fu_buffer.put_u8(nal_1st_byte);
-            self.fu_buffer.put_u8(payload_header_2nd_byte);
-        }
-
-        self.fu_buffer.put(payload_reader.extract_remaining_bytes());
-
-        if utils::is_fu_end(fu_header) {
-            let mut payload = BytesMut::new();
-            payload.extend_from_slice(&define::ANNEXB_NALU_START_CODE);
-            payload.put(self.fu_buffer.clone());
+        if is_start {
             self.fu_buffer.clear();
-
-            if let Some(f) = &self.on_frame_handler {
-                f(FrameData::Video {
-                    timestamp: self.timestamp,
-                    data: payload,
-                })?;
+            let frag = &payload[hdr_len..];
+            self.fu_buffer.reserve(2 + frag.len());
+            let nal_b0 = (b0 & 0x81) | ((fu_header & 0x3F) << 1);
+            self.fu_buffer.put_u8(nal_b0);
+            self.fu_buffer.put_u8(b1);
+            self.fu_buffer.extend_from_slice(frag);
+            self.fu_active = true;
+            self.expected_seq = seq_number.wrapping_add(1);
+        } else if self.fu_active {
+            if seq_number != self.expected_seq {
+                self.fu_active = false;
+                self.fu_buffer.clear();
+                return Ok(());
             }
+            self.fu_buffer.extend_from_slice(&payload[hdr_len..]);
+            self.expected_seq = seq_number.wrapping_add(1);
+        } else {
+            return Ok(());
+        }
+
+        if is_end && self.fu_active {
+            self.fu_active = false;
+            let nalu = self.fu_buffer.split().freeze();
+            self.push_nalu(nalu, out);
         }
 
         Ok(())
-    }
-}
-
-impl TRtpReceiverForRtcp for RtpH265UnPacker {
-    fn on_packet_for_rtcp_handler(&mut self, f: OnRtpPacketFn2) {
-        self.on_packet_for_rtcp_handler = Some(f);
     }
 }

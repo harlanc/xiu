@@ -1,11 +1,17 @@
 pub mod fmtp;
 pub mod rtpmap;
 
+use base64::{engine::general_purpose, Engine as _};
+use bytes::{Bytes, BytesMut};
 use crate::global_trait::{Marshal, Unmarshal};
 use rtpmap::RtpMap;
 use std::collections::HashMap;
+use xiu_core::media::{AudioCodecConfig, VideoCodecConfig};
 
-use self::fmtp::Fmtp;
+use self::fmtp::{
+    build_aac_lc_asc, decode_b64_param, parse_aac_asc_info, parse_h264_sps_dimensions, Fmtp,
+    H264Fmtp, H265Fmtp, Mpeg4Fmtp,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct Bandwidth {
@@ -14,21 +20,17 @@ pub struct Bandwidth {
 }
 
 impl Unmarshal for Bandwidth {
-    //   b=AS:284\r\n\
     fn unmarshal(raw_data: &str) -> Option<Self> {
         let mut sdp_bandwidth = Bandwidth::default();
-
         let parameters: Vec<&str> = raw_data.split(':').collect();
         if let Some(t) = parameters.first() {
             sdp_bandwidth.b_type = t.to_string();
         }
-
         if let Some(bandwidth) = parameters.get(1) {
             if let Ok(bandwidth) = bandwidth.parse::<u16>() {
                 sdp_bandwidth.bandwidth = bandwidth;
             }
         }
-
         Some(sdp_bandwidth)
     }
 }
@@ -39,106 +41,74 @@ impl Marshal for Bandwidth {
     }
 }
 
-/*
-v=0
-o=- 946685052188730 1 IN IP4 0.0.0.0
-s=RTSP/RTP Server
-i=playback/robot=040082d087c335e3bd2b/camera=head/timerang1=1533620879-1533620898
-t=0 0
-a=tool:vlc 0.9.8a
-a=type:broadcast
-a=control:*
-a=range:npt=0-
-m=video 20003 RTP/AVP 97
-b=RR:0
-a=rtpmap:97 H264/90000
-a=fmtp:97 profile-level-id=42C01E;packetization-mode=1;sprop-parameter-sets=Z0LAHtkDxWhAAAADAEAAAAwDxYuSAAAAAQ==,aMuMsgAAAAE=
-a=control:track1
-m=audio 11704 RTP/AVP 96 97 98 0 8 18 101 99 100 */
-
 #[derive(Default, Debug, Clone)]
 pub struct SdpMediaInfo {
     pub media_type: String,
-    port: usize,
-    protocol: String,
-    fmts: Vec<u8>,
-    bandwidth: Option<Bandwidth>,
+    pub port: usize,
+    pub protocol: String,
+    pub fmts: Vec<u8>,
+    pub bandwidth: Option<Bandwidth>,
     pub rtpmap: RtpMap,
     pub fmtp: Option<fmtp::Fmtp>,
     pub attributes: HashMap<String, String>,
 }
 
-// impl std::fmt::Debug for dyn TMsgConverter {
-//     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-//         write!(fmt, "S2 {{ member: {:?} }}", self.member)
-//     }
-// }
-
-// impl Default for SdpMediaInfo {
-//     fn default() -> Self {
-//         Self {
-//             fmtp: Box::new(fmtp::UnknownFmtpSdp::default()),
-//             ..Default::default()
-//         }
-//     }
-// }
-
 #[derive(Default, Debug, Clone)]
 pub struct Sdp {
     pub raw_string: String,
-    version: u16,
-    origin: String,
-    session: String,
-    connection: String,
-    timing: String,
+    pub version: u16,
+    pub origin: String,
+    pub session: String,
+    pub connection: String,
+    pub timing: String,
     pub medias: Vec<SdpMediaInfo>,
-    attributes: HashMap<String, String>,
+    pub attributes: HashMap<String, String>,
 }
 
 impl Unmarshal for SdpMediaInfo {
-    //m=audio 11704 RTP/AVP 96 97 98 0 8 18 101 99 100 */
-    //m=video 20003 RTP/AVP 97
     fn unmarshal(raw_data: &str) -> Option<Self> {
         let mut sdp_media = SdpMediaInfo::default();
-        let parameters: Vec<&str> = raw_data.split(' ').collect();
-
+        let parameters: Vec<&str> = raw_data.split_whitespace().collect();
         if let Some(para_0) = parameters.first() {
             sdp_media.media_type = para_0.to_string();
         }
-
         if let Some(para_1) = parameters.get(1) {
             if let Ok(port) = para_1.parse::<usize>() {
                 sdp_media.port = port;
             }
         }
-
         if let Some(para_2) = parameters.get(2) {
             sdp_media.protocol = para_2.to_string();
         }
-
-        let mut cur_param_idx = 3;
-
-        while let Some(fmt_str) = parameters.get(cur_param_idx) {
+        for fmt_str in parameters.iter().skip(3) {
             if let Ok(fmt) = fmt_str.parse::<u8>() {
                 sdp_media.fmts.push(fmt);
             }
-            cur_param_idx += 1;
         }
-
+        if let Some(&pt) = sdp_media.fmts.first() {
+            match pt {
+                0 => {
+                    sdp_media.rtpmap = RtpMap {
+                        payload_type: 0,
+                        encoding_name: "PCMU".to_string(),
+                        clock_rate: 8_000,
+                        encoding_param: "1".to_string(),
+                    };
+                }
+                8 => {
+                    sdp_media.rtpmap = RtpMap {
+                        payload_type: 8,
+                        encoding_name: "PCMA".to_string(),
+                        clock_rate: 8_000,
+                        encoding_param: "1".to_string(),
+                    };
+                }
+                _ => {}
+            }
+        }
         Some(sdp_media)
     }
 }
-
-// m=video 0 RTP/AVP 96\r\n\
-// b=AS:284\r\n\
-// a=rtpmap:96 H264/90000\r\n\
-// a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E\r\n\
-// a=control:streamid=0\r\n\
-// m=audio 0 RTP/AVP 97\r\n\
-// b=AS:128\r\n\
-// a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
-// a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config=119056E500\r\n\
-// a=control:streamid=1\r\n"
 
 impl Marshal for SdpMediaInfo {
     fn marshal(&self) -> String {
@@ -152,7 +122,7 @@ impl Marshal for SdpMediaInfo {
         let bandwidth = if let Some(bandwidth) = &self.bandwidth {
             format!("b={}", bandwidth.marshal())
         } else {
-            String::from("")
+            String::new()
         };
 
         let mut sdp_media_info = format!(
@@ -166,11 +136,21 @@ impl Marshal for SdpMediaInfo {
         );
 
         if let Some(fmtp) = &self.fmtp {
-            sdp_media_info = format!("{}a=fmtp:{}", sdp_media_info, fmtp.marshal());
+            sdp_media_info = format!("{sdp_media_info}a=fmtp:{}", fmtp.marshal());
         }
 
+        if let Some(ctrl) = self.attributes.get("control") {
+            sdp_media_info = format!("{sdp_media_info}a=control:{ctrl}\r\n");
+        }
         for (k, v) in &self.attributes {
-            sdp_media_info = format!("{sdp_media_info}a={k}:{v}\r\n");
+            if k == "control" {
+                continue;
+            }
+            if v.is_empty() {
+                sdp_media_info = format!("{sdp_media_info}a={k}\r\n");
+            } else {
+                sdp_media_info = format!("{sdp_media_info}a={k}:{v}\r\n");
+            }
         }
 
         sdp_media_info
@@ -183,82 +163,41 @@ impl Unmarshal for Sdp {
             raw_string: raw_data.to_string(),
             ..Default::default()
         };
+        let mut deferred_fmtp: Vec<(usize, String)> = Vec::new();
 
-        let lines: Vec<&str> = raw_data.split(|c| c == '\r' || c == '\n').collect();
-        for line in lines {
+        for line in raw_data.split(['\r', '\n']) {
+            let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let kv: Vec<&str> = line.trim().splitn(2, '=').collect();
-            if kv.len() < 2 {
-                log::error!("Sdp current line : {} parse error!", line);
+            let Some((k, v)) = line.split_once('=') else {
                 continue;
-            }
-
-            match kv[0] {
-                //m=audio 11704 RTP/AVP 96 97 98 0 8 18 101 99 100 */
-                //m=video 20003 RTP/AVP 97
-
-                // v=0\r\n\
-                // o=- 0 0 IN IP4 127.0.0.1\r\n\
-                // s=No Name\r\n\
-                // c=IN IP4 127.0.0.1\r\n\
-                // t=0 0\r\n\
-
-                // m=video 0 RTP/AVP 96\r\n\
-                // b=AS:284\r\n\
-                // a=rtpmap:96 H264/90000\r\n\
-                // a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E\r\n\
-                // a=control:streamid=0\r\n\
-                // m=audio 0 RTP/AVP 97\r\n\
-                // b=AS:128\r\n\
-                // a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
-                // a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config=119056E500\r\n\
-                // a=control:streamid=1\r\n";
+            };
+            match k {
                 "v" => {
-                    if let Ok(version) = kv[1].parse::<u16>() {
+                    if let Ok(version) = v.parse::<u16>() {
                         sdp.version = version;
                     }
                 }
-                "o" => {
-                    sdp.origin = kv[1].to_string();
-                }
-                "s" => {
-                    sdp.session = kv[1].to_string();
-                }
-                "c" => {
-                    sdp.connection = kv[1].to_string();
-                }
-                "t" => {
-                    sdp.timing = kv[1].to_string();
-                }
+                "o" => sdp.origin = v.to_string(),
+                "s" => sdp.session = v.to_string(),
+                "c" => sdp.connection = v.to_string(),
+                "t" => sdp.timing = v.to_string(),
                 "m" => {
-                    if let Some(sdp_media) = SdpMediaInfo::unmarshal(kv[1]) {
+                    if let Some(sdp_media) = SdpMediaInfo::unmarshal(v) {
                         sdp.medias.push(sdp_media);
                     }
                 }
                 "b" => {
                     if let Some(cur_media) = sdp.medias.last_mut() {
-                        cur_media.bandwidth = Some(Bandwidth::unmarshal(kv[1]).unwrap());
-                    } else {
-                        continue;
+                        cur_media.bandwidth = Bandwidth::unmarshal(v);
                     }
                 }
-                // a=rtpmap:96 H264/90000\r\n\
-                // a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E\r\n\
-                // a=control:streamid=0\r\n\
                 "a" => {
-                    let attribute: Vec<&str> = kv[1].splitn(2, ':').collect();
-
-                    let attr_name = attribute[0];
-                    let attr_value = if let Some(val) = attribute.get(1) {
-                        val
-                    } else {
-                        ""
-                    };
-
-                    if let Some(cur_media) = sdp.medias.last_mut() {
-                        if attribute.len() == 2 {
+                    let (attr_name, attr_value) = v.split_once(':').unwrap_or((v, ""));
+                    if let Some(media_idx) = sdp.medias.len().checked_sub(1) {
+                        let cur_media = &mut sdp.medias[media_idx];
+                        if !attr_value.is_empty() {
                             match attr_name {
                                 "rtpmap" => {
                                     if let Some(rtpmap) = RtpMap::unmarshal(attr_value) {
@@ -267,8 +206,14 @@ impl Unmarshal for Sdp {
                                     }
                                 }
                                 "fmtp" => {
-                                    cur_media.fmtp =
-                                        Fmtp::new(&cur_media.rtpmap.encoding_name, attr_value);
+                                    if !cur_media.rtpmap.encoding_name.is_empty() {
+                                        cur_media.fmtp = Fmtp::new(
+                                            &cur_media.rtpmap.encoding_name,
+                                            attr_value,
+                                        );
+                                    } else {
+                                        deferred_fmtp.push((media_idx, attr_value.to_string()));
+                                    }
                                     continue;
                                 }
                                 _ => {}
@@ -282,110 +227,347 @@ impl Unmarshal for Sdp {
                             .insert(attr_name.to_string(), attr_value.to_string());
                     }
                 }
+                _ => {}
+            }
+        }
 
-                _ => {
-                    log::info!("not parsed: {}", line);
+        for (idx, raw_fmtp) in deferred_fmtp {
+            let encoding = sdp.medias[idx].rtpmap.encoding_name.clone();
+            if !encoding.is_empty() {
+                sdp.medias[idx].fmtp = Fmtp::new(&encoding, &raw_fmtp);
+            }
+        }
+
+        (!sdp.medias.is_empty() || !sdp.origin.is_empty()).then_some(sdp)
+    }
+}
+
+impl Marshal for Sdp {
+    fn marshal(&self) -> String {
+        let origin = if self.origin.is_empty() { "- 0 1 IN IP4 0.0.0.0" } else { &self.origin };
+        let session = if self.session.is_empty() { "xiu" } else { &self.session };
+        let conn = if self.connection.is_empty() { "IN IP4 0.0.0.0" } else { &self.connection };
+        let timing = if self.timing.is_empty() { "0 0" } else { &self.timing };
+        let mut sdp_str = format!(
+            "v={}\r\no={origin}\r\ns={session}\r\nc={conn}\r\nt={timing}\r\n",
+            self.version
+        );
+        for (k, v) in &self.attributes {
+            if v.is_empty() {
+                sdp_str = format!("{sdp_str}a={k}\r\n");
+            } else {
+                sdp_str = format!("{sdp_str}a={k}:{v}\r\n");
+            }
+        }
+        for media_info in &self.medias {
+            sdp_str.push_str(&media_info.marshal());
+        }
+        sdp_str
+    }
+}
+
+impl Sdp {
+    /// Extracts initial `VideoCodecConfig` / `AudioCodecConfig` from an `ANNOUNCE` or `DESCRIBE` SDP.
+    pub fn extract_codec_configs(&self) -> (Option<VideoCodecConfig>, Option<AudioCodecConfig>) {
+        let mut video_cfg = None;
+        let mut audio_cfg = None;
+
+        for media in &self.medias {
+            match media.media_type.as_str() {
+                "video" => {
+                    if let Some(fmtp) = &media.fmtp {
+                        match fmtp {
+                            Fmtp::H264(h) if !h.sps.is_empty() && !h.pps.is_empty() => {
+                                let (width, height) = parse_h264_sps_dimensions(&h.sps);
+                                video_cfg = Some(VideoCodecConfig::H264 {
+                                    sps: Bytes::copy_from_slice(&h.sps),
+                                    pps: Bytes::copy_from_slice(&h.pps),
+                                    width,
+                                    height,
+                                });
+                            }
+                            Fmtp::H265(h)
+                                if !h.vps.is_empty() && !h.sps.is_empty() && !h.pps.is_empty() =>
+                            {
+                                let vps = std::str::from_utf8(&h.vps)
+                                    .ok()
+                                    .and_then(decode_b64_param)
+                                    .map(Bytes::from)
+                                    .unwrap_or_else(|| Bytes::copy_from_slice(&h.vps));
+                                let sps = std::str::from_utf8(&h.sps)
+                                    .ok()
+                                    .and_then(decode_b64_param)
+                                    .map(Bytes::from)
+                                    .unwrap_or_else(|| Bytes::copy_from_slice(&h.sps));
+                                let pps = std::str::from_utf8(&h.pps)
+                                    .ok()
+                                    .and_then(decode_b64_param)
+                                    .map(Bytes::from)
+                                    .unwrap_or_else(|| Bytes::copy_from_slice(&h.pps));
+                                video_cfg = Some(VideoCodecConfig::H265 {
+                                    vps,
+                                    sps,
+                                    pps,
+                                    width: 0,
+                                    height: 0,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "audio" => {
+                    let enc = media.rtpmap.encoding_name.to_ascii_lowercase();
+                    let rtpmap_rate = media.rtpmap.clock_rate;
+                    let rtpmap_ch = media.rtpmap.encoding_param.parse::<u8>().ok();
+                    match enc.as_str() {
+                        "mpeg4-generic" => {
+                            let raw_asc = match &media.fmtp {
+                                Some(Fmtp::Mpeg4(m)) if !m.asc.is_empty() => {
+                                    Some(Bytes::copy_from_slice(&m.asc))
+                                }
+                                _ => None,
+                            };
+                            let asc_info = raw_asc.as_deref().and_then(parse_aac_asc_info);
+                            let sample_rate = asc_info
+                                .map(|(sr, _)| sr)
+                                .or((rtpmap_rate > 0).then_some(rtpmap_rate))
+                                .unwrap_or(48_000);
+                            let channels = rtpmap_ch
+                                .or_else(|| asc_info.map(|(_, ch)| ch))
+                                .unwrap_or(2);
+                            let asc =
+                                raw_asc.unwrap_or_else(|| build_aac_lc_asc(sample_rate, channels));
+                            audio_cfg = Some(AudioCodecConfig::Aac { asc, sample_rate, channels });
+                        }
+                        "pcma" => {
+                            let sample_rate = if rtpmap_rate > 0 { rtpmap_rate } else { 8_000 };
+                            let channels = rtpmap_ch.unwrap_or(1);
+                            audio_cfg = Some(AudioCodecConfig::G711 {
+                                is_alaw: true,
+                                sample_rate,
+                                channels,
+                            });
+                        }
+                        "pcmu" => {
+                            let sample_rate = if rtpmap_rate > 0 { rtpmap_rate } else { 8_000 };
+                            let channels = rtpmap_ch.unwrap_or(1);
+                            audio_cfg = Some(AudioCodecConfig::G711 {
+                                is_alaw: false,
+                                sample_rate,
+                                channels,
+                            });
+                        }
+                        "opus" => {
+                            let sample_rate = if rtpmap_rate > 0 { rtpmap_rate } else { 48_000 };
+                            let channels = rtpmap_ch.unwrap_or(2);
+                            audio_cfg = Some(AudioCodecConfig::Opus { sample_rate, channels });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (video_cfg, audio_cfg)
+    }
+
+    /// Synthesizes a standards-compliant SDP from `TrackCatalog` so streams published via
+    /// RTMP, RTSP, or WHIP can all be played over RTSP (`DESCRIBE` + `SETUP` + `PLAY`).
+    pub fn from_track_catalog(
+        video: Option<&VideoCodecConfig>,
+        audio: Option<&AudioCodecConfig>,
+    ) -> Self {
+        let mut attributes = HashMap::new();
+        attributes.insert("control".to_string(), "*".to_string());
+        let mut medias = Vec::new();
+        let mut stream_idx = 0usize;
+
+        if let Some(v) = video {
+            match v {
+                VideoCodecConfig::H264 { sps, pps, .. } => {
+                    let plid = if sps.len() >= 4 {
+                        format!("{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3])
+                    } else {
+                        "42C01F".to_string()
+                    };
+                    let mut m_attrs = HashMap::new();
+                    m_attrs.insert("control".to_string(), format!("streamid={stream_idx}"));
+                    stream_idx += 1;
+                    medias.push(SdpMediaInfo {
+                        media_type: "video".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![96],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: 96,
+                            encoding_name: "H264".to_string(),
+                            clock_rate: 90_000,
+                            encoding_param: String::new(),
+                        },
+                        fmtp: Some(Fmtp::H264(H264Fmtp {
+                            payload_type: 96,
+                            packetization_mode: 1,
+                            profile_level_id: BytesMut::from(plid.as_str()),
+                            sps: BytesMut::from(sps.as_ref()),
+                            pps: BytesMut::from(pps.as_ref()),
+                        })),
+                        attributes: m_attrs,
+                    });
+                }
+                VideoCodecConfig::H265 { vps, sps, pps, .. } => {
+                    let mut m_attrs = HashMap::new();
+                    m_attrs.insert("control".to_string(), format!("streamid={stream_idx}"));
+                    stream_idx += 1;
+                    medias.push(SdpMediaInfo {
+                        media_type: "video".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![96],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: 96,
+                            encoding_name: "H265".to_string(),
+                            clock_rate: 90_000,
+                            encoding_param: String::new(),
+                        },
+                        fmtp: Some(Fmtp::H265(H265Fmtp {
+                            payload_type: 96,
+                            vps: BytesMut::from(general_purpose::STANDARD.encode(vps).as_str()),
+                            sps: BytesMut::from(general_purpose::STANDARD.encode(sps).as_str()),
+                            pps: BytesMut::from(general_purpose::STANDARD.encode(pps).as_str()),
+                        })),
+                        attributes: m_attrs,
+                    });
+                }
+                VideoCodecConfig::Av1 { .. } => {}
+            }
+        }
+
+        if let Some(a) = audio {
+            let mut m_attrs = HashMap::new();
+            m_attrs.insert("control".to_string(), format!("streamid={stream_idx}"));
+            match a {
+                AudioCodecConfig::Aac { asc, sample_rate, channels } => {
+                    let sr = if *sample_rate > 0 { *sample_rate } else { 48_000 };
+                    let ch = (*channels).max(1);
+                    let asc_bytes = if asc.is_empty() {
+                        build_aac_lc_asc(sr, ch)
+                    } else {
+                        asc.clone()
+                    };
+                    medias.push(SdpMediaInfo {
+                        media_type: "audio".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![97],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: 97,
+                            encoding_name: "MPEG4-GENERIC".to_string(),
+                            clock_rate: sr,
+                            encoding_param: ch.to_string(),
+                        },
+                        fmtp: Some(Fmtp::Mpeg4(Mpeg4Fmtp {
+                            payload_type: 97,
+                            asc: BytesMut::from(asc_bytes.as_ref()),
+                            profile_level_id: BytesMut::from("1"),
+                            mode: "AAC-hbr".to_string(),
+                            size_length: 13,
+                            index_length: 3,
+                            index_delta_length: 3,
+                        })),
+                        attributes: m_attrs,
+                    });
+                }
+                AudioCodecConfig::G711 { is_alaw, sample_rate, channels } => {
+                    let (pt, name) = if *is_alaw { (8u8, "PCMA") } else { (0u8, "PCMU") };
+                    let sr = if *sample_rate > 0 { *sample_rate } else { 8_000 };
+                    let ch = (*channels).max(1);
+                    medias.push(SdpMediaInfo {
+                        media_type: "audio".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![pt],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: u16::from(pt),
+                            encoding_name: name.to_string(),
+                            clock_rate: sr,
+                            encoding_param: ch.to_string(),
+                        },
+                        fmtp: None,
+                        attributes: m_attrs,
+                    });
+                }
+                AudioCodecConfig::Opus { sample_rate, channels } => {
+                    let sr = if *sample_rate > 0 { *sample_rate } else { 48_000 };
+                    let ch = (*channels).max(1);
+                    medias.push(SdpMediaInfo {
+                        media_type: "audio".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![111],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: 111,
+                            encoding_name: "opus".to_string(),
+                            clock_rate: sr,
+                            encoding_param: ch.to_string(),
+                        },
+                        fmtp: None,
+                        attributes: m_attrs,
+                    });
                 }
             }
         }
 
-        Some(sdp)
-    }
-}
-
-// v=0\r\n\
-// o=- 0 0 IN IP4 127.0.0.1\r\n\
-// s=No Name\r\n\
-// c=IN IP4 127.0.0.1\r\n\
-// t=0 0\r\n\
-// a=tool:libavformat 58.76.100\r\n\
-
-impl Marshal for Sdp {
-    fn marshal(&self) -> String {
-        let mut sdp_str = format!(
-            "v={}\r\no={}\r\ns={}\r\nc={}\r\nt={}\r\n",
-            self.version, self.origin, self.session, self.connection, self.timing
-        );
-
-        for (k, v) in &self.attributes {
-            sdp_str = format!("{sdp_str}a={k}:{v}\r\n");
+        Sdp {
+            raw_string: String::new(),
+            version: 0,
+            origin: "- 0 1 IN IP4 0.0.0.0".to_string(),
+            session: "xiu".to_string(),
+            connection: "IN IP4 0.0.0.0".to_string(),
+            timing: "0 0".to_string(),
+            medias,
+            attributes,
         }
-
-        for media_info in &self.medias {
-            sdp_str = format!("{}{}", sdp_str, media_info.marshal());
-        }
-
-        sdp_str
     }
 }
 
 #[cfg(test)]
 mod tests {
-
-    use crate::global_trait::{Marshal, Unmarshal};
-
     use super::Sdp;
+    use crate::global_trait::{Marshal, Unmarshal};
 
     #[test]
     fn test_parse_sdp() {
-        let data2 = "ANNOUNCE rtsp://127.0.0.1:5544/stream RTSP/1.0\r\n\
-        Content-Type: application/sdp\r\n\
-        CSeq: 2\r\n\
-        User-Agent: Lavf58.76.100\r\n\
-        Content-Length: 500\r\n\
-        \r\n\
-        v=0\r\n\
-        o=- 0 0 IN IP4 127.0.0.1\r\n\
-        s=No Name\r\n\
-        c=IN IP4 127.0.0.1\r\n\
-        t=0 0\r\n\
-        a=tool:libavformat 58.76.100\r\n\
-        m=video 0 RTP/AVP 96\r\n\
-        b=AS:284\r\n\
-        a=rtpmap:96 H264/90000\r\n\
-        a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E\r\n\
-        a=control:streamid=0\r\n\
-        m=audio 0 RTP/AVP 97\r\n\
-        b=AS:128\r\n\
-        a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
-        a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config=119056E500\r\n\
-        a=control:streamid=1\r\n";
+        let raw = "v=0\r\n\
+            o=- 0 0 IN IP4 127.0.0.1\r\n\
+            s=No Name\r\n\
+            c=IN IP4 127.0.0.1\r\n\
+            t=0 0\r\n\
+            a=tool:libavformat 58.76.100\r\n\
+            m=video 0 RTP/AVP 96\r\n\
+            b=AS:284\r\n\
+            a=rtpmap:96 H264/90000\r\n\
+            a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E\r\n\
+            a=control:streamid=0\r\n\
+            m=audio 0 RTP/AVP 97\r\n\
+            b=AS:128\r\n\
+            a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
+            a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config=119056E500\r\n\
+            a=control:streamid=1\r\n";
 
-        // v=0：SDP版本号，通常为0。
-        // o=- 0 0 IN IP4 127.0.0.1：会话的所有者和会话ID，以及会话开始时间和会话结束时间的信息。
-        // s=No Name：会话名称或标题。
-        // c=IN IP4 127.0.0.1：表示会话数据传输的地址类型(IPv4)和地址(127.0.0.1)。
-        // t=0 0：会话时间，包括会话开始时间和结束时间，这里的值都是0，表示会话没有预定义的结束时间。
-        // a=tool:libavformat 58.76.100：会话所使用的工具或软件名称和版本号。
-
-        // m=video 0 RTP/AVP 96：媒体类型(video或audio)、媒体格式(RTP/AVP)、媒体格式编号(96)和媒体流的传输地址。
-        // b=AS:284：视频流所使用的带宽大小。
-        // a=rtpmap:96 H264/90000：视频流所使用的编码方式(H.264)和时钟频率(90000)。
-        // a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QAHqzZQKAv+XARAAADAAEAAAMAMg8WLZY=,aOvjyyLA; profile-level-id=64001E：视频流的格式参数，如分片方式、SPS和PPS等。
-        // a=control:streamid=0：指定视频流的流ID。
-
-        // m=audio 0 RTP/AVP 97：媒体类型(audio)、媒体格式(RTP/AVP)、媒体格式编号(97)和媒体流的传输地址。
-        // b=AS:128：音频流所使用的带宽大小。
-        // a=rtpmap:97 MPEG4-GENERIC/48000/2：音频流所使用的编码方式(MPEG4-GENERIC)、采样率(48000Hz)、和通道数(2)。
-        // a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config=119056E500：音频流的格式参数，如编码方式、采样长度、索引长度等。
-        // a=control:streamid=1：指定音频流的流ID。
-
-        if let Some(sdp) = Sdp::unmarshal(data2) {
-            println!("sdp : {sdp:?}");
-
-            println!("sdp str : {}", sdp.marshal());
-        }
-    }
-    #[test]
-    fn test_str() {
-        //let fmts: Vec<u8> = vec![5];
-        //// fmts.push(6);
-        //let fmts_str = fmts
-        //    .iter()
-        //    .map(|b| b.to_string())
-        //    .collect::<Vec<String>>()
-        //    .join(" ");
-
-        //println!("=={fmts_str}==");
+        let sdp = Sdp::unmarshal(raw).unwrap();
+        let (vcfg, acfg) = sdp.extract_codec_configs();
+        assert!(vcfg.is_some());
+        assert!(acfg.is_some());
+        let rebuilt = Sdp::from_track_catalog(vcfg.as_ref(), acfg.as_ref());
+        let marshaled = rebuilt.marshal();
+        let reparsed = Sdp::unmarshal(&marshaled).unwrap();
+        assert_eq!(reparsed.medias.len(), 2);
     }
 }
