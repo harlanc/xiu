@@ -15,10 +15,10 @@ use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
 use xmpegts::ts::TsMuxer;
 
-use xiu_codec::aac::adts_frame;
 use crate::config::HlsRemuxerConfig;
 use crate::errors::MediaError;
 use crate::m3u8::M3u8;
+use xiu_codec::aac::adts_frame;
 
 fn monotonic_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -60,11 +60,7 @@ pub struct HlsManager {
 }
 
 impl HlsManager {
-    pub fn new(
-        hub: Arc<Hub>,
-        config: HlsRemuxerConfig,
-        s3_client: Option<S3Client>,
-    ) -> Arc<Self> {
+    pub fn new(hub: Arc<Hub>, config: HlsRemuxerConfig, s3_client: Option<S3Client>) -> Arc<Self> {
         let mgr = Arc::new(Self {
             hub,
             config,
@@ -111,7 +107,9 @@ impl HlsManager {
     pub async fn on_http_request(self: &Arc<Self>, key: &StreamKey, is_playlist: bool) {
         let existing = {
             let map = self.sessions.lock().unwrap();
-            map.get(key).cloned().filter(|s| !s.closing.load(Ordering::Acquire))
+            map.get(key)
+                .cloned()
+                .filter(|s| !s.closing.load(Ordering::Acquire))
         };
 
         let state = match existing {
@@ -129,7 +127,9 @@ impl HlsManager {
                     let _ = tokio::time::timeout(Duration::from_millis(650), async {
                         loop {
                             let notified = s.ready_notify.notified();
-                            if s.first_ready.load(Ordering::Acquire) || s.closing.load(Ordering::Acquire) {
+                            if s.first_ready.load(Ordering::Acquire)
+                                || s.closing.load(Ordering::Acquire)
+                            {
                                 break;
                             }
                             notified.await;
@@ -157,13 +157,21 @@ impl HlsManager {
         }
 
         let policy = LagPolicy::LiveSmooth { initial_gops: 3 };
-        let (_stream, reader) = if allow_pull {
+        let (stream, mut reader) = if allow_pull {
             self.hub
                 .subscribe_or_pull(key, policy, Duration::from_millis(800))
                 .await?
         } else {
             self.hub.subscribe(key, policy)?
         };
+        if !allow_pull
+            && stream.source_protocol == "webrtc"
+            && stream.ring.tracks.load().audio.is_none()
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(50), reader.next_batch(1)).await;
+        }
+        let reader =
+            stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
 
         let state = {
             let mut map = self.sessions.lock().unwrap();
@@ -183,7 +191,8 @@ impl HlsManager {
         let key_cloned = key.clone();
         let state_bg = Arc::clone(&state);
         tokio::spawn(async move {
-            mgr.run_segmenter_session(key_cloned, reader, state_bg).await;
+            mgr.run_segmenter_session(key_cloned, reader, state_bg)
+                .await;
         });
 
         Some(state)
@@ -282,7 +291,11 @@ impl StreamSegmenter {
         })
     }
 
-    async fn run(&mut self, mut reader: RingReader, mode: HlsTriggerMode) -> Result<(), MediaError> {
+    async fn run(
+        &mut self,
+        mut reader: RingReader,
+        mode: HlsTriggerMode,
+    ) -> Result<(), MediaError> {
         let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
         idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 

@@ -18,7 +18,8 @@ impl TestDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("xiu-hls-test-{label}-{}-{id}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("xiu-hls-test-{label}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)

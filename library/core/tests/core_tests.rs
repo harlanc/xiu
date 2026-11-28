@@ -43,28 +43,58 @@ fn stream_key_validation_blocks_path_traversal() {
     assert_eq!(key.stream(), "camera_01");
     assert_eq!(key.to_string(), "live/camera_01");
 
-    assert_eq!(StreamKey::new("..", "test"), Err(StreamKeyError::InvalidSegment));
-    assert_eq!(StreamKey::new("live", "."), Err(StreamKeyError::InvalidSegment));
-    assert_eq!(StreamKey::new("", "test"), Err(StreamKeyError::InvalidSegment));
-    assert_eq!(StreamKey::new("live", "%2e%2e"), Err(StreamKeyError::InvalidCharacter));
-    assert_eq!(StreamKey::new("live", "a\\b"), Err(StreamKeyError::InvalidCharacter));
-    assert_eq!(StreamKey::new("live", "a/b"), Err(StreamKeyError::InvalidCharacter));
-    assert_eq!(StreamKey::new("live", "a?token=1"), Err(StreamKeyError::InvalidCharacter));
-    assert_eq!(StreamKey::from_path("only_one_segment"), Err(StreamKeyError::InvalidFormat));
+    assert_eq!(
+        StreamKey::new("..", "test"),
+        Err(StreamKeyError::InvalidSegment)
+    );
+    assert_eq!(
+        StreamKey::new("live", "."),
+        Err(StreamKeyError::InvalidSegment)
+    );
+    assert_eq!(
+        StreamKey::new("", "test"),
+        Err(StreamKeyError::InvalidSegment)
+    );
+    assert_eq!(
+        StreamKey::new("live", "%2e%2e"),
+        Err(StreamKeyError::InvalidCharacter)
+    );
+    assert_eq!(
+        StreamKey::new("live", "a\\b"),
+        Err(StreamKeyError::InvalidCharacter)
+    );
+    assert_eq!(
+        StreamKey::new("live", "a/b"),
+        Err(StreamKeyError::InvalidCharacter)
+    );
+    assert_eq!(
+        StreamKey::new("live", "a?token=1"),
+        Err(StreamKeyError::InvalidCharacter)
+    );
+    assert_eq!(
+        StreamKey::from_path("only_one_segment"),
+        Err(StreamKeyError::InvalidFormat)
+    );
 }
 
 #[test]
 fn exact_audio_and_video_clock_conversion_and_rtp_wrap() {
     for rate in [44_100_u32, 48_000, 90_000] {
         let clock = Rational::new(1, rate).unwrap();
-        assert_eq!(Rational::checked_rescale(i64::from(rate), clock, Rational::MS), Ok(1000));
+        assert_eq!(
+            Rational::checked_rescale(i64::from(rate), clock, Rational::MS),
+            Ok(1000)
+        );
     }
     let c44k = Rational::new(1, 44_100).unwrap();
     assert_eq!(Rational::checked_rescale(44, c44k, Rational::MS), Ok(1));
     assert_eq!(Rational::checked_rescale(-44, c44k, Rational::MS), Ok(-1));
 
     let c90k = Rational::MPEG_90K;
-    assert_eq!(Rational::checked_rescale(9_000, c90k, Rational::MS), Ok(100));
+    assert_eq!(
+        Rational::checked_rescale(9_000, c90k, Rational::MS),
+        Ok(100)
+    );
     assert_eq!(Rational::checked_rescale(6_000, c90k, Rational::MS), Ok(67));
     assert_eq!(
         Rational::checked_rescale(i64::MAX, Rational::new(u32::MAX, 1).unwrap(), Rational::MS),
@@ -186,12 +216,16 @@ async fn hub_generation_guard_prevents_stale_drop_from_evicting_reconnected_stre
     let hub = Hub::new();
     let key = StreamKey::new("live", "reconnect").unwrap();
 
-    let guard_old = hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await.unwrap();
+    let guard_old = hub
+        .publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
     let old_gen = guard_old.stream.generation;
 
     // Duplicate publish while active is rejected
     assert!(matches!(
-        hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await,
+        hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+            .await,
         Err(HubError::AlreadyPublished(_))
     ));
 
@@ -199,9 +233,14 @@ async fn hub_generation_guard_prevents_stale_drop_from_evicting_reconnected_stre
     assert!(hub.get(&key).is_none());
 
     // Reconnect publishes a new generation
-    let guard_new = hub.publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None).await.unwrap();
+    let guard_new = hub
+        .publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
     assert!(guard_new.stream.generation > old_gen);
-    assert!(hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 }).is_some());
+    assert!(hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .is_some());
 
     drop(guard_new);
     assert!(hub.get(&key).is_none());
@@ -223,7 +262,10 @@ async fn vectored_packet_queue_flushes_all_slices_across_partial_writes() {
         received
     });
 
-    let written = queue.flush_vectored(&mut client, Duration::from_secs(2)).await.unwrap();
+    let written = queue
+        .flush_vectored(&mut client, Duration::from_secs(2))
+        .await
+        .unwrap();
     drop(client);
 
     assert_eq!(written, expected_len);
@@ -254,7 +296,11 @@ async fn hub_watch_publish_and_subscribe_or_pull_trigger() {
     });
 
     let (_stream, mut reader) = hub
-        .subscribe_or_pull(&key, LagPolicy::LiveSmooth { initial_gops: 1 }, Duration::from_secs(2))
+        .subscribe_or_pull(
+            &key,
+            LagPolicy::LiveSmooth { initial_gops: 1 },
+            Duration::from_secs(2),
+        )
         .await
         .expect("subscribe_or_pull should succeed once background pull publishes");
 
@@ -264,4 +310,154 @@ async fn hub_watch_publish_and_subscribe_or_pull_trigger() {
         ReadBatch::Frames { items, .. } => assert_eq!(items.len(), 1),
         other => panic!("expected frame from pulled stream, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn on_demand_audio_bridge_single_flight_and_auto_release_on_zero_viewers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = Hub::new();
+    let key = StreamKey::new("live", "bridge_lifecycle").unwrap();
+    let pub_guard = hub
+        .publish(key.clone(), "webrtc", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    let stream = Arc::clone(&pub_guard.stream);
+
+    stream.ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
+        pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),
+        width: 64,
+        height: 64,
+    });
+    stream.ring.set_audio_config(AudioCodecConfig::Opus {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    stream.ring.push(make_video_frame(0, true, 0x65));
+    stream.ring.push(Arc::new(MediaFrame {
+        dts_us: 20_000,
+        pts_us: 20_000,
+        payload: FramePayload::Audio {
+            codec: AudioCodec::Opus,
+            data: Bytes::from_static(&[0xFC, 0xFF, 0xFE]),
+        },
+    }));
+
+    let init_calls = Arc::new(AtomicUsize::new(0));
+
+    // Direct Opus subscriber (e.g. WHEP on WHIP stream) must NOT trigger opus_bridge
+    let (_, direct_opus) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let init_calls_opus = Arc::clone(&init_calls);
+    let direct_opus = stream.upgrade_opus_reader(
+        direct_opus,
+        LagPolicy::LiveSmooth { initial_gops: 1 },
+        move |_, _, _| {
+            init_calls_opus.fetch_add(1, Ordering::SeqCst);
+            Some((
+                48_000,
+                2,
+                |_: i64, _: &[u8], _: &mut smallvec::SmallVec<[(i64, Bytes); 4]>| {},
+            ))
+        },
+    );
+    assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stream.reader_count(), 1);
+    drop(direct_opus);
+    assert_eq!(stream.reader_count(), 0);
+
+    // Two cross-codec AAC subscribers must share a single-flight bridge (`init` called once)
+    let make_aac_factory = || {
+        let counter = Arc::clone(&init_calls);
+        move |_sr: u32, _ch: u8| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some((
+                Bytes::from_static(&[0x11, 0x90]),
+                48_000,
+                2,
+                move |pts_us: i64, data: &[u8], out: &mut smallvec::SmallVec<[(i64, Bytes); 4]>| {
+                    out.push((pts_us, Bytes::copy_from_slice(data)));
+                },
+            ))
+        }
+    };
+
+    let (_, r1_raw) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let mut r1 = stream.upgrade_aac_reader(
+        r1_raw,
+        LagPolicy::LiveSmooth { initial_gops: 1 },
+        make_aac_factory(),
+    );
+    let (_, r2_raw) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let mut r2 = stream.upgrade_aac_reader(
+        r2_raw,
+        LagPolicy::LiveSmooth { initial_gops: 1 },
+        make_aac_factory(),
+    );
+
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stream.reader_count(), 2);
+
+    // Verify bridged TrackCatalog reports AAC and bridged frames deliver video + AAC audio
+    match r1.next_batch(8).await {
+        ReadBatch::TracksUpdated(cat) => {
+            assert!(matches!(
+                cat.audio.as_deref(),
+                Some(AudioCodecConfig::Aac { .. })
+            ));
+        }
+        other => panic!("expected TracksUpdated, got {other:?}"),
+    }
+    let mut saw_video = false;
+    let mut saw_aac = false;
+    for _ in 0..3 {
+        if let ReadBatch::Frames { items, .. } = r1.next_batch(8).await {
+            for f in items {
+                match f.payload {
+                    FramePayload::Video { .. } => saw_video = true,
+                    FramePayload::Audio {
+                        codec: AudioCodec::Aac,
+                        ..
+                    } => saw_aac = true,
+                    _ => {}
+                }
+            }
+        }
+        if saw_video && saw_aac {
+            break;
+        }
+    }
+    assert!(saw_video && saw_aac);
+    let _ = r2.next_batch(8).await;
+
+    // Drop both cross-codec viewers -> bridge worker must auto-stop and drop its source reader!
+    drop(r1);
+    drop(r2);
+    for _ in 0..50 {
+        if stream.ring.reader_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(stream.ring.reader_count(), 0);
+    assert_eq!(stream.reader_count(), 0);
+    assert!(stream.aac_bridge.lock().upgrade().is_none());
+
+    // Subsequent viewer after idle shutdown cleanly starts a second bridge instance
+    let (_, r3_raw) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let _r3 = stream.upgrade_aac_reader(
+        r3_raw,
+        LagPolicy::LiveSmooth { initial_gops: 1 },
+        make_aac_factory(),
+    );
+    assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(stream.reader_count(), 1);
 }

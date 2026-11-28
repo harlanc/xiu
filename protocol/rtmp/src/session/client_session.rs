@@ -497,9 +497,14 @@ impl ClientSession {
                     let policy = LagPolicy::LiveSmooth {
                         initial_gops: self.gop_num.max(1),
                     };
-                    let (_s, reader) = self.hub.subscribe(&key, policy).ok_or(SessionError {
+                    let (stream, reader) = self.hub.subscribe(&key, policy).ok_or(SessionError {
                         value: SessionErrorValue::NoMediaDataReceived,
                     })?;
+                    let reader = stream.upgrade_aac_reader(
+                        reader,
+                        policy,
+                        xiu_codec::transcode::opus_to_aac_bridge,
+                    );
                     self.push_reader = Some(reader);
                     self.state = ClientSessionState::StartPublish;
                 }

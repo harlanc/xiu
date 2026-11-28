@@ -284,13 +284,10 @@ impl RtspServerSession {
             }
         };
 
-        let Some((stream, mut reader)) = self
+        let policy = LagPolicy::LiveSmooth { initial_gops: 1 };
+        let Some((stream, reader)) = self
             .hub
-            .subscribe_or_pull(
-                &key,
-                LagPolicy::LiveSmooth { initial_gops: 1 },
-                Duration::from_secs(5),
-            )
+            .subscribe_or_pull(&key, policy, Duration::from_secs(5))
             .await
         else {
             let resp = Self::gen_response(StatusCode::NOT_FOUND, rtsp_request);
@@ -298,16 +295,24 @@ impl RtspServerSession {
             return Ok(());
         };
 
-        let mut catalog = stream.ring.tracks.load_full();
-        if catalog.video.is_none() && catalog.audio.is_none() {
-            if let Ok(ReadBatch::TracksUpdated(updated)) =
-                tokio::time::timeout(Duration::from_millis(1500), reader.next_batch(1)).await
-            {
-                catalog = updated;
-            } else {
-                catalog = stream.ring.tracks.load_full();
+        let mut reader =
+            stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
+        if reader.tracks().video.is_none()
+            && stream.ring.in_frames.load(std::sync::atomic::Ordering::Relaxed) < 25
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                while reader.tracks().video.is_none() && !stream.ring.is_closed() {
+                    if matches!(reader.next_batch(1).await, ReadBatch::Closed) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            if let Some(fresh) = reader.resubscribe(policy) {
+                reader = fresh;
             }
         }
+        let catalog = reader.tracks();
 
         self.sdp = Sdp::from_track_catalog(catalog.video.as_deref(), catalog.audio.as_deref());
         self.rebuild_tracks_from_sdp();
@@ -542,18 +547,17 @@ impl RtspServerSession {
             None => StreamKey::from_path(&rtsp_request.uri.path)?,
         };
 
-        let (stream, reader) = match (self.play_stream.take(), self.play_reader.take()) {
+        let (_stream, reader) = match (self.play_stream.take(), self.play_reader.take()) {
             (Some(s), Some(r)) => (s, r),
             _ => {
-                let Some(sub) = self
-                    .hub
-                    .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
-                else {
+                let policy = LagPolicy::LiveSmooth { initial_gops: 1 };
+                let Some((s, r)) = self.hub.subscribe(&key, policy) else {
                     let resp = Self::gen_response(StatusCode::NOT_FOUND, rtsp_request);
                     self.send_response(&resp).await?;
                     return Ok(());
                 };
-                sub
+                let r = s.upgrade_aac_reader(r, policy, xiu_codec::transcode::opus_to_aac_bridge);
+                (s, r)
             }
         };
 
@@ -566,17 +570,13 @@ impl RtspServerSession {
         self.session_type = define::ServerSessionType::Pull;
         let remote_str = self.remote_addr.to_string();
         self.hub.notify_play(&key, "rtsp", Some(&remote_str));
-        let res = self.run_play_loop(stream, reader).await;
+        let res = self.run_play_loop(reader).await;
         self.hub.notify_stop(&key, "rtsp", Some(&remote_str));
         res
     }
 
-    async fn run_play_loop(
-        &mut self,
-        stream: Arc<Stream>,
-        mut reader: RingReader,
-    ) -> Result<(), SessionError> {
-        let mut current_tracks = stream.ring.tracks.load_full();
+    async fn run_play_loop(&mut self, mut reader: RingReader) -> Result<(), SessionError> {
+        let mut current_tracks = reader.tracks();
         let mut origin_us: Option<i64> = None;
         let mut tcp_queue = VectoredPacketQueue::new();
         let mut pieces: SmallVec<[RtpPiece; 16]> = SmallVec::new();

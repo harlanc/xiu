@@ -3,6 +3,10 @@ name = "xrtsp"
 version = "0.1.1"
 edition = "2021"
 
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
+
 [dependencies]
 async-trait = "0.1.89"
 base64 = "0.22.1"
@@ -35,5 +39,5 @@ tokio = { version = "1.49.0", features = [
 bytesio = { path = "../../library/bytesio/" }
 commonlib = { path = "../../library/common/" }
 streamhub = { path = "../../library/streamhub/" }
-xiu-codec = { path = "../../library/codec/" }
+xiu-codec = { path = "../../library/codec/", default-features = false }
 xiu-core = { path = "../../library/core/" }

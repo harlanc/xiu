@@ -1,14 +1,19 @@
+use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use serde::Deserialize;
+use smallvec::SmallVec;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
 
-use crate::media::StreamKey;
-use crate::ring::{GopRingBuffer, LagPolicy, RingReader};
+use crate::media::{AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey};
+use crate::ring::{GopRingBuffer, LagPolicy, ReadBatch, RingReader, TrackCatalog};
+
+pub type BridgeAudioFrames = SmallVec<[(i64, Bytes); 4]>;
 
 #[derive(Copy, Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -67,9 +72,212 @@ pub struct Stream {
 }
 
 impl Stream {
-    #[inline]
     pub fn reader_count(&self) -> usize {
-        self.ring.reader_count()
+        let mut internal_bridges = 0usize;
+        let mut bridge_viewers = 0usize;
+        for slot in [&self.aac_bridge, &self.opus_bridge] {
+            if let Some(b) = slot.lock().upgrade() {
+                if !b.is_closed() {
+                    internal_bridges += 1;
+                    bridge_viewers += b.reader_count();
+                }
+            }
+        }
+        self.ring.reader_count().saturating_sub(internal_bridges) + bridge_viewers
+    }
+
+    /// Upgrades `reader` to the shared on-demand `Opus -> AAC` bridge if the source audio track is Opus.
+    /// When source audio is already AAC (or absent), returns `reader` untouched with zero overhead.
+    pub fn upgrade_aac_reader<Init, Step>(
+        self: &Arc<Self>,
+        reader: RingReader,
+        policy: LagPolicy,
+        init: Init,
+    ) -> RingReader
+    where
+        Init: FnOnce(u32, u8) -> Option<(Bytes, u32, u8, Step)>,
+        Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
+    {
+        let snap = self.ring.tracks.load_full();
+        let Some(AudioCodecConfig::Opus {
+            sample_rate,
+            channels,
+        }) = snap.audio.as_deref()
+        else {
+            return reader;
+        };
+
+        let mut guard = self.aac_bridge.lock();
+        if let Some(existing) = guard.upgrade() {
+            if let Some(bridged) = existing.try_subscribe(policy) {
+                drop(reader);
+                return bridged;
+            }
+        }
+
+        let Some((asc, out_sr, out_ch, step)) = init(*sample_rate, *channels) else {
+            return reader;
+        };
+        let dst_cfg = AudioCodecConfig::Aac {
+            asc,
+            sample_rate: out_sr,
+            channels: out_ch,
+        };
+        let bridged =
+            self.spawn_audio_bridge(&mut guard, &snap, AudioCodec::Aac, dst_cfg, policy, step);
+        drop(reader);
+        bridged
+    }
+
+    /// Upgrades `reader` to the shared on-demand `AAC -> Opus` bridge if the source audio track is AAC.
+    /// When source audio is already Opus (e.g. `WHIP -> WHEP`) or absent, returns `reader` untouched with zero transcode.
+    pub fn upgrade_opus_reader<Init, Step>(
+        self: &Arc<Self>,
+        reader: RingReader,
+        policy: LagPolicy,
+        init: Init,
+    ) -> RingReader
+    where
+        Init: FnOnce(&[u8], u32, u8) -> Option<(u32, u8, Step)>,
+        Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
+    {
+        let snap = self.ring.tracks.load_full();
+        let Some(AudioCodecConfig::Aac {
+            asc,
+            sample_rate,
+            channels,
+        }) = snap.audio.as_deref()
+        else {
+            return reader;
+        };
+
+        let mut guard = self.opus_bridge.lock();
+        if let Some(existing) = guard.upgrade() {
+            if let Some(bridged) = existing.try_subscribe(policy) {
+                drop(reader);
+                return bridged;
+            }
+        }
+
+        let Some((out_sr, out_ch, step)) = init(asc, *sample_rate, *channels) else {
+            return reader;
+        };
+        let dst_cfg = AudioCodecConfig::Opus {
+            sample_rate: out_sr,
+            channels: out_ch,
+        };
+        let bridged =
+            self.spawn_audio_bridge(&mut guard, &snap, AudioCodec::Opus, dst_cfg, policy, step);
+        drop(reader);
+        bridged
+    }
+
+    fn spawn_audio_bridge<Step>(
+        &self,
+        slot: &mut Weak<GopRingBuffer>,
+        initial_snap: &TrackCatalog,
+        target_codec: AudioCodec,
+        dst_audio_cfg: AudioCodecConfig,
+        policy: LagPolicy,
+        mut step: Step,
+    ) -> RingReader
+    where
+        Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
+    {
+        let bridge_ring = GopRingBuffer::new(self.ring.capacity());
+        if let Some(meta) = &initial_snap.metadata {
+            bridge_ring.set_metadata(Arc::clone(meta));
+        }
+        if let Some(video) = &initial_snap.video {
+            bridge_ring.set_video_config((**video).clone());
+        }
+        bridge_ring.set_audio_config(dst_audio_cfg);
+
+        let first_reader = bridge_ring.subscribe(policy);
+        let weak_bridge = Arc::downgrade(&bridge_ring);
+        let idle_notify = bridge_ring.idle_notify();
+        *slot = weak_bridge.clone();
+        drop(bridge_ring);
+
+        let mut seen_meta = initial_snap.metadata.clone();
+        let mut source_reader = self
+            .ring
+            .subscribe(LagPolicy::LiveSmooth { initial_gops: 1 });
+        tokio::spawn(async move {
+            let mut out_frames: SmallVec<[(i64, Bytes); 4]> = SmallVec::new();
+            loop {
+                let idle = idle_notify.notified();
+                match weak_bridge.upgrade() {
+                    None => break,
+                    Some(b) if b.try_close_if_idle() => break,
+                    Some(_) => {}
+                }
+
+                let batch = tokio::select! {
+                    _ = idle => continue,
+                    b = source_reader.next_batch(32) => b,
+                };
+
+                let Some(bridge) = weak_bridge.upgrade() else {
+                    break;
+                };
+                if bridge.try_close_if_idle() {
+                    break;
+                }
+
+                match batch {
+                    ReadBatch::TracksUpdated(cat) => {
+                        let meta_changed = match (&cat.metadata, &seen_meta) {
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if meta_changed {
+                            if let Some(m) = &cat.metadata {
+                                bridge.set_metadata(Arc::clone(m));
+                            }
+                            seen_meta = cat.metadata.clone();
+                        }
+                        if let Some(v) = &cat.video {
+                            bridge.set_video_config((**v).clone());
+                        }
+                    }
+                    ReadBatch::Frames { items, .. } => {
+                        for frame in items {
+                            match &frame.payload {
+                                FramePayload::Video { .. } | FramePayload::MetaData { .. } => {
+                                    bridge.push(frame);
+                                }
+                                FramePayload::Audio { codec, data } if *codec == target_codec => {
+                                    let _ = data;
+                                    bridge.push(frame);
+                                }
+                                FramePayload::Audio { data, .. } => {
+                                    out_frames.clear();
+                                    step(frame.pts_us, data, &mut out_frames);
+                                    for (pts_us, encoded) in out_frames.drain(..) {
+                                        bridge.push(Arc::new(MediaFrame {
+                                            dts_us: pts_us,
+                                            pts_us,
+                                            payload: FramePayload::Audio {
+                                                codec: target_codec,
+                                                data: encoded,
+                                            },
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ReadBatch::Closed => {
+                        bridge.close();
+                        break;
+                    }
+                }
+            }
+        });
+
+        first_reader
     }
 }
 

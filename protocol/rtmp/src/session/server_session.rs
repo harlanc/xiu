@@ -522,7 +522,7 @@ impl ServerSession {
         let policy = LagPolicy::LiveSmooth {
             initial_gops: self.gop_num.max(1),
         };
-        let Some((_stream, ring_reader)) = self
+        let Some((stream, ring_reader)) = self
             .hub
             .subscribe_or_pull(&key, policy, Duration::from_secs(5))
             .await
@@ -540,6 +540,11 @@ impl ServerSession {
                 value: SessionErrorValue::NoMediaDataReceived,
             });
         };
+        let ring_reader = stream.upgrade_aac_reader(
+            ring_reader,
+            policy,
+            xiu_codec::transcode::opus_to_aac_bridge,
+        );
 
         let mut event_messages = EventMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
         event_messages.write_stream_begin(*stream_id).await?;

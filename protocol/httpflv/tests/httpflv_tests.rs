@@ -60,7 +60,9 @@ async fn httpflv_streams_flv_header_seq_headers_and_media_via_writev() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // 404 for unknown stream
-    let mut c404 = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+    let mut c404 = TcpStream::connect(("127.0.0.1", port as u16))
+        .await
+        .unwrap();
     c404.write_all(b"GET /live/missing.flv HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
@@ -69,7 +71,9 @@ async fn httpflv_streams_flv_header_seq_headers_and_media_via_writev() {
     assert!(String::from_utf8_lossy(&r404).starts_with("HTTP/1.1 404 Not Found"));
 
     // 200 chunked FLV stream for active publication
-    let mut client = TcpStream::connect(("127.0.0.1", port as u16)).await.unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", port as u16))
+        .await
+        .unwrap();
     client
         .write_all(b"GET /live/unit.flv HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await

@@ -1,0 +1,606 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use audiopus::coder::{Decoder as OpusDecoder, Encoder as OpusEncoder};
+use audiopus::packet::Packet as OpusPacket;
+use audiopus::{Application, Channels, MutSignals, SampleRate};
+use bytes::Bytes;
+use fdk_aac::enc::{
+    AudioObjectType, BitRate as AacBitRate, ChannelMode, Encoder as AacEncoder, EncoderParams,
+    Transport as AacEncTransport,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+use webrtc::api::APIBuilder;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp::header::Header as RtpHeader;
+use webrtc::rtp::packet::Packet as RtpPacket;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
+
+use xiu_codec::aac::aac_lc_audio_specific_config;
+use xiu_codec::transcode::opus_to_aac_bridge;
+use xiu_core::hub::Hub;
+use xiu_core::media::{
+    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey, VideoCodec, VideoCodecConfig,
+};
+use xiu_core::ring::{LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
+use xwebrtc::install_default_crypto_provider;
+use xwebrtc::session::{handle_http_connection, SessionRegistry};
+
+const SAMPLE_SPS: &[u8] = &[
+    0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD9, 0x44, 0x26, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+    0x03, 0x00, 0xF0, 0x3C, 0x48, 0x96, 0x58,
+];
+const SAMPLE_PPS: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+async fn spawn_test_webrtc_server(hub: Arc<Hub>) -> SocketAddr {
+    install_default_crypto_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sessions: SessionRegistry =
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+    tokio::spawn(async move {
+        while let Ok((stream, remote)) = listener.accept().await {
+            let h = Arc::clone(&hub);
+            let s = Arc::clone(&sessions);
+            tokio::spawn(async move {
+                let _ = handle_http_connection(stream, remote, h, s, None).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn http_post_sdp(addr: SocketAddr, path_and_query: &str, sdp: &str) -> (u16, String, String) {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sdp}",
+        sdp.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (hdrs, body) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = hdrs.lines();
+    let status: u16 = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut location = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("location") {
+                location = v.trim().to_owned();
+            }
+        }
+    }
+    (status, location, body.to_owned())
+}
+
+async fn http_delete(addr: SocketAddr, location: &str) -> u16 {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!("DELETE {location} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    text.lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn build_webrtc_api() -> webrtc::api::API {
+    install_default_crypto_provider();
+    let mut m = MediaEngine::default();
+    m.register_default_codecs().unwrap();
+    let registry = register_default_interceptors(Registry::new(), &mut m).unwrap();
+    APIBuilder::new()
+        .with_media_engine(m)
+        .with_interceptor_registry(registry)
+        .build()
+}
+
+#[tokio::test]
+async fn whip_to_whep_zero_transcode_and_on_demand_aac_bridge_lifecycle() {
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+    // 1. Start a WHIP publisher client sending H.264 + Opus
+    let pub_api = build_webrtc_api();
+    let pub_pc = Arc::new(
+        pub_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    let v_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            ..Default::default()
+        },
+        "video".to_owned(),
+        "whip-pub".to_owned(),
+    ));
+    let a_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            ..Default::default()
+        },
+        "audio".to_owned(),
+        "whip-pub".to_owned(),
+    ));
+    let v_sender = pub_pc
+        .add_track(Arc::clone(&v_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .unwrap();
+    let a_sender = pub_pc
+        .add_track(Arc::clone(&a_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 1500];
+        while v_sender.read(&mut b).await.is_ok() {}
+    });
+    tokio::spawn(async move {
+        let mut b = [0u8; 1500];
+        while a_sender.read(&mut b).await.is_ok() {}
+    });
+
+    let (pub_connected_tx, pub_connected_rx) = tokio::sync::oneshot::channel();
+    let pub_tx_slot = Arc::new(parking_lot::Mutex::new(Some(pub_connected_tx)));
+    pub_pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+        if s == RTCPeerConnectionState::Connected {
+            if let Some(tx) = pub_tx_slot.lock().take() {
+                let _ = tx.send(());
+            }
+        }
+        Box::pin(async {})
+    }));
+
+    let offer = pub_pc.create_offer(None).await.unwrap();
+    let mut gather = pub_pc.gathering_complete_promise().await;
+    pub_pc.set_local_description(offer).await.unwrap();
+    let _ = gather.recv().await;
+    let offer_sdp = pub_pc.local_description().await.unwrap().sdp;
+
+    let (status, whip_loc, answer_sdp) =
+        http_post_sdp(addr, "/whip?app=live&stream=rtc0", &offer_sdp).await;
+    assert_eq!(status, 201);
+    assert!(!whip_loc.is_empty());
+    pub_pc
+        .set_remote_description(RTCSessionDescription::answer(answer_sdp).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), pub_connected_rx)
+        .await
+        .expect("WHIP DTLS should connect")
+        .unwrap();
+
+    // Background sender task pushing H.264 SPS/PPS/IDR + Opus sine frames
+    let v_send = Arc::clone(&v_track);
+    let a_send = Arc::clone(&a_track);
+    let sender_handle = tokio::spawn(async move {
+        let opus_enc =
+            OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio).unwrap();
+        let mut pcm = vec![0i16; 960 * 2];
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            *slot = (((i / 2) as f64 * 0.05).sin() * 10_000.0) as i16;
+        }
+        let mut opus_raw = vec![0u8; 512];
+        let opus_len = opus_enc.encode(&pcm, &mut opus_raw).unwrap();
+        let opus_bytes = Bytes::copy_from_slice(&opus_raw[..opus_len]);
+
+        let mut v_seq = 1u16;
+        let mut a_seq = 1u16;
+        for step in 0..200u32 {
+            if step % 5 == 0 {
+                let ts_90k = step * 1800;
+                for (m, nalu) in [
+                    (false, Bytes::from_static(SAMPLE_SPS)),
+                    (false, Bytes::from_static(SAMPLE_PPS)),
+                    (true, Bytes::from_static(&[0x65, 0x88, 0x84, 0x21, 0xA0])),
+                ] {
+                    let pkt = RtpPacket {
+                        header: RtpHeader {
+                            version: 2,
+                            marker: m,
+                            sequence_number: v_seq,
+                            timestamp: ts_90k,
+                            ..Default::default()
+                        },
+                        payload: nalu,
+                    };
+                    v_seq = v_seq.wrapping_add(1);
+                    if v_send.write_rtp(&pkt).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let apkt = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    marker: true,
+                    sequence_number: a_seq,
+                    timestamp: step * 960,
+                    ..Default::default()
+                },
+                payload: opus_bytes.clone(),
+            };
+            a_seq = a_seq.wrapping_add(1);
+            if a_send.write_rtp(&apkt).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let key = StreamKey::new("live", "rtc0").unwrap();
+    let stream = hub
+        .get(&key)
+        .expect("WHIP stream must be registered in Hub");
+
+    // Wait for first video & audio frames to populate GopRingBuffer
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stream.ring.tracks.load().video.is_none()
+            || stream.ring.in_frames.load(Ordering::Relaxed) < 4
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Assert 0 transcode bridges exist with 0 cross-codec viewers
+    assert!(stream.aac_bridge.lock().upgrade().is_none());
+    assert!(stream.opus_bridge.lock().upgrade().is_none());
+
+    // 2. Connect a WHEP subscriber -> verify H.264 + Opus arrive AND zero transcoding occurs!
+    let sub_api = build_webrtc_api();
+    let sub_pc = Arc::new(
+        sub_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    sub_pc
+        .add_transceiver_from_kind(
+            RTPCodecType::Video,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    sub_pc
+        .add_transceiver_from_kind(
+            RTPCodecType::Audio,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let got_video = Arc::new(AtomicUsize::new(0));
+    let got_audio = Arc::new(AtomicUsize::new(0));
+    let gv = Arc::clone(&got_video);
+    let ga = Arc::clone(&got_audio);
+    sub_pc.on_track(Box::new(move |track, _, _| {
+        let is_video = track
+            .codec()
+            .capability
+            .mime_type
+            .to_ascii_lowercase()
+            .starts_with("video/");
+        let counter = if is_video {
+            Arc::clone(&gv)
+        } else {
+            Arc::clone(&ga)
+        };
+        tokio::spawn(async move {
+            while let Ok((_pkt, _)) = track.read_rtp().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Box::pin(async {})
+    }));
+
+    let sub_offer = sub_pc.create_offer(None).await.unwrap();
+    let mut sub_gather = sub_pc.gathering_complete_promise().await;
+    sub_pc.set_local_description(sub_offer).await.unwrap();
+    let _ = sub_gather.recv().await;
+    let sub_offer_sdp = sub_pc.local_description().await.unwrap().sdp;
+
+    let (sub_status, whep_loc, sub_answer_sdp) =
+        http_post_sdp(addr, "/whep?app=live&stream=rtc0", &sub_offer_sdp).await;
+    assert_eq!(sub_status, 201);
+    sub_pc
+        .set_remote_description(RTCSessionDescription::answer(sub_answer_sdp).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while got_video.load(Ordering::Relaxed) < 3 || got_audio.load(Ordering::Relaxed) < 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("WHEP subscriber must receive both H264 and Opus RTP packets");
+
+    // Crucial guardrail: WHIP -> WHEP must execute ZERO audio transcoding!
+    assert!(stream.aac_bridge.lock().upgrade().is_none());
+    assert!(stream.opus_bridge.lock().upgrade().is_none());
+
+    // 3. Attach an AAC subscriber (simulating RTMP/FLV/HLS/RTSP) -> aac_bridge starts on demand, then auto-releases!
+    let (_, raw_reader) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    let mut aac_reader = stream.upgrade_aac_reader(
+        raw_reader,
+        LagPolicy::LiveSmooth { initial_gops: 1 },
+        opus_to_aac_bridge,
+    );
+    assert!(stream.aac_bridge.lock().upgrade().is_some());
+
+    let mut received_aac_frames = 0usize;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while received_aac_frames < 3 {
+            if let ReadBatch::Frames { items, .. } = aac_reader.next_batch(16).await {
+                for f in items {
+                    if matches!(
+                        f.payload,
+                        FramePayload::Audio {
+                            codec: AudioCodec::Aac,
+                            ..
+                        }
+                    ) {
+                        received_aac_frames += 1;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("aac_bridge must emit transcoded AAC frames from WHIP Opus");
+
+    drop(aac_reader);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stream.aac_bridge.lock().upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("aac_bridge must auto-release as soon as last AAC viewer disconnects");
+
+    // 4. Clean DELETE teardown for WHEP and WHIP
+    assert_eq!(http_delete(addr, &whep_loc).await, 200);
+    let _ = sub_pc.close().await;
+    assert_eq!(http_delete(addr, &whip_loc).await, 200);
+    sender_handle.abort();
+    let _ = pub_pc.close().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hub.get(&key).is_some() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("DELETE /whip must evict stream from Hub");
+}
+
+#[tokio::test]
+async fn rtmp_aac_source_to_whep_triggers_shared_opus_bridge_and_decodes_cleanly() {
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+    let key = StreamKey::new("live", "aac_src").unwrap();
+
+    let guard = hub
+        .publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    let stream = Arc::clone(&guard.stream);
+
+    let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
+    stream.ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(SAMPLE_SPS),
+        pps: Bytes::from_static(SAMPLE_PPS),
+        width: 64,
+        height: 64,
+    });
+    stream.ring.set_audio_config(AudioCodecConfig::Aac {
+        asc,
+        sample_rate: 48_000,
+        channels: 2,
+    });
+
+    // Background publisher pushing H.264 keyframes + real FDK-encoded 440 Hz AAC frames
+    let ring_pub = Arc::clone(&stream.ring);
+    let pub_task = tokio::spawn(async move {
+        let aac_enc = AacEncoder::new(EncoderParams {
+            bit_rate: AacBitRate::Cbr(128_000),
+            sample_rate: 48_000,
+            transport: AacEncTransport::Raw,
+            channels: ChannelMode::Stereo,
+            audio_object_type: AudioObjectType::Mpeg4LowComplexity,
+        })
+        .unwrap();
+        let mut pcm = vec![0i16; 1024 * 2];
+        let mut aac_buf = vec![0u8; 1500];
+
+        for i in 0..160u64 {
+            let pts_us = ((i * 1024 * 1_000_000) / 48_000) as i64;
+            if i % 5 == 0 {
+                let idr = Bytes::from_static(&[0x65, 0x88, 0x84, 0x21, 0xA0]);
+                ring_pub.push(Arc::new(MediaFrame {
+                    dts_us: pts_us,
+                    pts_us,
+                    payload: FramePayload::Video {
+                        codec: VideoCodec::H264,
+                        is_keyframe: true,
+                        total_bytes: idr.len(),
+                        units: Arc::from([idr]),
+                    },
+                }));
+            }
+            for s in 0..1024 {
+                let phase = ((i as usize * 1024 + s) as f64) * 2.0 * std::f64::consts::PI * 440.0
+                    / 48_000.0;
+                let v = (phase.sin() * 12_000.0) as i16;
+                pcm[s * 2] = v;
+                pcm[s * 2 + 1] = v;
+            }
+            let info = aac_enc.encode(&pcm, &mut aac_buf).unwrap();
+            if info.output_size > 0 {
+                ring_pub.push(Arc::new(MediaFrame {
+                    dts_us: pts_us,
+                    pts_us,
+                    payload: FramePayload::Audio {
+                        codec: AudioCodec::Aac,
+                        data: Bytes::copy_from_slice(&aac_buf[..info.output_size]),
+                    },
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // Wait until initial GOP + AAC frames are in ring, verify opus_bridge is NOT running yet!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(stream.opus_bridge.lock().upgrade().is_none());
+
+    // Subscribe via WHEP -> must spin up opus_bridge and deliver valid Opus + H264 over SRTP!
+    let sub_api = build_webrtc_api();
+    let sub_pc: Arc<RTCPeerConnection> = Arc::new(
+        sub_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    for kind in [RTPCodecType::Video, RTPCodecType::Audio] {
+        sub_pc
+            .add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let video_pkts = Arc::new(AtomicUsize::new(0));
+    let decoded_opus_pkts = Arc::new(AtomicUsize::new(0));
+    let max_pcm_peak = Arc::new(AtomicUsize::new(0));
+
+    let vp = Arc::clone(&video_pkts);
+    let op = Arc::clone(&decoded_opus_pkts);
+    let peak = Arc::clone(&max_pcm_peak);
+    sub_pc.on_track(Box::new(move |track, _, _| {
+        let is_video = track
+            .codec()
+            .capability
+            .mime_type
+            .to_ascii_lowercase()
+            .starts_with("video/");
+        let vp2 = Arc::clone(&vp);
+        let op2 = Arc::clone(&op);
+        let peak2 = Arc::clone(&peak);
+        tokio::spawn(async move {
+            if is_video {
+                while let Ok((_pkt, _)) = track.read_rtp().await {
+                    vp2.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let mut dec = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo).unwrap();
+                let mut pcm_out = vec![0i16; 5760 * 2];
+                while let Ok((pkt, _)) = track.read_rtp().await {
+                    if let Ok(opkt) = OpusPacket::try_from(pkt.payload.as_ref()) {
+                        let sig = MutSignals::try_from(pcm_out.as_mut_slice()).unwrap();
+                        if let Ok(n) = dec.decode(Some(opkt), sig, false) {
+                            let local_max = pcm_out[..n * 2]
+                                .iter()
+                                .map(|s| s.unsigned_abs() as usize)
+                                .max()
+                                .unwrap_or(0);
+                            peak2.fetch_max(local_max, Ordering::Relaxed);
+                            op2.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+        Box::pin(async {})
+    }));
+
+    let offer = sub_pc.create_offer(None).await.unwrap();
+    let mut gather = sub_pc.gathering_complete_promise().await;
+    sub_pc.set_local_description(offer).await.unwrap();
+    let _ = gather.recv().await;
+    let offer_sdp = sub_pc.local_description().await.unwrap().sdp;
+
+    let (status, whep_loc, answer_sdp) =
+        http_post_sdp(addr, "/whep?app=live&stream=aac_src", &offer_sdp).await;
+    assert_eq!(status, 201);
+    assert!(stream.opus_bridge.lock().upgrade().is_some());
+
+    sub_pc
+        .set_remote_description(RTCSessionDescription::answer(answer_sdp).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while video_pkts.load(Ordering::Relaxed) < 3
+            || decoded_opus_pkts.load(Ordering::Relaxed) < 8
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("WHEP should receive video + transcoded Opus from AAC stream");
+
+    assert!(
+        max_pcm_peak.load(Ordering::Relaxed) > 1000,
+        "decoded Opus waveform should carry non-silent 440Hz tone"
+    );
+
+    // Tear down WHEP viewer -> opus_bridge must auto-release while source remains active!
+    assert_eq!(http_delete(addr, &whep_loc).await, 200);
+    let _ = sub_pc.close().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stream.opus_bridge.lock().upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("opus_bridge must auto-release once WHEP viewer disconnects");
+
+    pub_task.abort();
+    drop(guard);
+}

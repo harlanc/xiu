@@ -10,6 +10,10 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 keywords = ["httpflv", "video", "streaming"]
 edition = "2021"
 
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
+
 [dependencies]
 bytes = "1.11.1"
 indexmap = "2.13.0"
@@ -19,7 +23,7 @@ smallvec = "1.15.1"
 
 commonlib = { path = "../../library/common/" }
 xflv = { path = "../../library/container/flv/" }
-xiu-codec = { path = "../../library/codec/" }
+xiu-codec = { path = "../../library/codec/", default-features = false }
 xiu-core = { path = "../../library/core/" }
 
 [dependencies.tokio]

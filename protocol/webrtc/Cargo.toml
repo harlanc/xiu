@@ -1,28 +1,40 @@
 [package]
 name = "xwebrtc"
 version = "0.1.0"
-description = "A whip/whep library."
+description = "Zero-copy WHIP/WHEP WebRTC server backed by xiu-core GopRingBuffer."
 edition = "2021"
 authors = ["HarlanC <wawacry@qq.com>"]
 license = "MIT"
 repository = "https://github.com/harlanc/xiu"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
-indexmap = "2.13.0"
-http = "1.4.0"
-byteorder = "1.5.0"
+base64 = "0.22.1"
 bytes = "1.11.1"
-tokio = "1.49.0"
-failure = "0.1.8"
-log = "0.4"
-webrtc = "0.17.1"
-async-trait = "0.1.89"
-fdk-aac = "0.8.0"
-audiopus = "0.3.0-rc.0"
-
-bytesio = { path = "../../library/bytesio/" }
-streamhub = { path = "../../library/streamhub/" }
-xflv = { path = "../../library/container/flv/" }
 commonlib = { path = "../../library/common/" }
+http = "1.4.0"
+log = "0.4"
+parking_lot = "0.12.5"
+rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+smallvec = "1.15.1"
+tokio = { version = "1.49.0", default-features = false, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+webrtc = "0.17.1"
+xiu-codec = { path = "../../library/codec/", default-features = false }
+xiu-core = { path = "../../library/core/" }
+
+[dev-dependencies]
+audiopus = "0.3.0-rc.0"
+fdk-aac = "0.8.0"
