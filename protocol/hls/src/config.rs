@@ -1,5 +1,8 @@
-#[derive(Debug, Clone)]
+use xiu_core::hub::HlsTriggerMode;
+
+#[derive(Debug, Clone, Default)]
 pub struct HlsRemuxerConfig {
+    pub mode: HlsTriggerMode,
     pub need_record: bool,
     pub path: Option<String>,
     pub fragment: Option<i64>,

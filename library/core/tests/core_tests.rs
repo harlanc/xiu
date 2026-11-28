@@ -219,3 +219,35 @@ async fn vectored_packet_queue_flushes_all_slices_across_partial_writes() {
     assert_eq!(&received[0..17], &[0_u8; 17]);
     assert_eq!(&received[79 * 17..80 * 17], &[79_u8; 17]);
 }
+
+#[tokio::test]
+async fn hub_watch_publish_and_subscribe_or_pull_trigger() {
+    let hub = Hub::new();
+    let mut watch_rx = hub.watch_publish();
+    let (pull_tx, mut pull_rx) = tokio::sync::mpsc::channel(8);
+    hub.set_pull_trigger(pull_tx);
+
+    let key = StreamKey::new("live", "auto_pull").unwrap();
+    let hub_bg = Arc::clone(&hub);
+    let bg = tokio::spawn(async move {
+        let req_key = pull_rx.recv().await.unwrap();
+        let guard = hub_bg
+            .publish(req_key, "rtmp_pull", DEFAULT_RING_CAPACITY, None)
+            .await
+            .unwrap();
+        guard.stream.ring.push(make_video_frame(0, true, 7));
+        guard
+    });
+
+    let (_stream, mut reader) = hub
+        .subscribe_or_pull(&key, LagPolicy::LiveSmooth { initial_gops: 1 }, Duration::from_secs(2))
+        .await
+        .expect("subscribe_or_pull should succeed once background pull publishes");
+
+    assert_eq!(watch_rx.recv().await.unwrap(), key);
+    let _guard = bg.await.unwrap();
+    match reader.next_batch(4).await {
+        ReadBatch::Frames { items, .. } => assert_eq!(items.len(), 1),
+        other => panic!("expected frame from pulled stream, got {other:?}"),
+    }
+}

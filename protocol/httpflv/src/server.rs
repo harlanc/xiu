@@ -123,7 +123,10 @@ async fn handle_client(
         }
     }
 
-    let Some((_stream, reader)) = hub.subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 }) else {
+    let Some((_stream, reader)) = hub
+        .subscribe_or_pull(&key, LagPolicy::LiveSmooth { initial_gops: 1 }, Duration::from_secs(5))
+        .await
+    else {
         write_half.write_all(RESP_NOT_FOUND).await?;
         return Ok(());
     };

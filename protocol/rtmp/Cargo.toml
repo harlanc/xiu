@@ -8,7 +8,7 @@ license = "MIT"
 readme = "README.md"
 categories = ["multimedia", "multimedia::video", 'multimedia::audio']
 keywords = ["rtmp", "video", "streaming"]
-edition = "2018"
+edition = "2021"
 
 [dependencies]
 byteorder = "1.5.0"
@@ -32,7 +32,6 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 
 smallvec = "1.15.1"
 bytesio = { path = "../../library/bytesio/" }
-streamhub = { path = "../../library/streamhub/" }
 h264-decoder = { path = "../../library/codec/h264/" }
 xflv = { path = "../../library/container/flv/" }
 commonlib = { path = "../../library/common/" }
