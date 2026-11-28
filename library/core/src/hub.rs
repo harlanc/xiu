@@ -3,9 +3,9 @@ use dashmap::DashMap;
 use serde::Deserialize;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 
 use crate::media::StreamKey;
 use crate::ring::{GopRingBuffer, LagPolicy, RingReader};
@@ -84,32 +84,21 @@ impl Drop for PublisherGuard {
 pub struct Hub {
     next_gen: AtomicU64,
     streams: DashMap<StreamKey, Arc<Stream>>,
+    publish_tx: broadcast::Sender<StreamKey>,
+    publish_notify: Notify,
+    pull_tx: OnceLock<mpsc::Sender<StreamKey>>,
     webhooks: WebhookConfig,
     http_client: Option<reqwest::Client>,
     notify_tx: Option<mpsc::Sender<(String, serde_json::Value)>>,
 }
 
 impl Hub {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            next_gen: AtomicU64::new(1),
-            streams: DashMap::new(),
-            webhooks: WebhookConfig::default(),
-            http_client: None,
-            notify_tx: None,
-        })
-    }
+    pub fn new() -> Arc<Self> { Self::with_webhooks(WebhookConfig::default()) }
 
     pub fn with_webhooks(cfg: WebhookConfig) -> Arc<Self> {
-        let async_hooks = cfg.on_unpublish.is_some()
-            || cfg.on_play.is_some()
-            || cfg.on_stop.is_some()
-            || cfg.on_hls.is_some();
+        let async_hooks = cfg.on_unpublish.is_some() || cfg.on_play.is_some() || cfg.on_stop.is_some() || cfg.on_hls.is_some();
         let http_client = (cfg.on_publish.is_some() || async_hooks).then(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_millis(cfg.timeout_ms.max(100)))
-                .build()
-                .unwrap_or_default()
+            reqwest::Client::builder().timeout(Duration::from_millis(cfg.timeout_ms.max(100))).build().unwrap_or_default()
         });
         let notify_tx = async_hooks.then(|| {
             let (tx, mut rx) = mpsc::channel::<(String, serde_json::Value)>(256);
@@ -123,8 +112,16 @@ impl Hub {
             });
             tx
         });
-        Arc::new(Self { next_gen: AtomicU64::new(1), streams: DashMap::new(), webhooks: cfg, http_client, notify_tx })
+        let (publish_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            next_gen: AtomicU64::new(1), streams: DashMap::new(), publish_tx,
+            publish_notify: Notify::new(), pull_tx: OnceLock::new(), webhooks: cfg, http_client, notify_tx,
+        })
     }
+
+    pub fn watch_publish(&self) -> broadcast::Receiver<StreamKey> { self.publish_tx.subscribe() }
+
+    pub fn set_pull_trigger(&self, tx: mpsc::Sender<StreamKey>) { let _ = self.pull_tx.set(tx); }
 
     pub async fn publish(
         self: &Arc<Self>,
@@ -141,8 +138,7 @@ impl Hub {
                 "event": "on_publish", "app": key.app(), "stream": key.stream(),
                 "protocol": source_protocol, "remote_addr": remote_addr,
             });
-            let resp = client.post(url).json(&payload).send().await
-                .map_err(|e| HubError::AdmissionDenied(e.to_string()))?;
+            let resp = client.post(url).json(&payload).send().await.map_err(|e| HubError::AdmissionDenied(e.to_string()))?;
             if !resp.status().is_success() {
                 return Err(HubError::AdmissionDenied(format!("status {}", resp.status())));
             }
@@ -150,17 +146,15 @@ impl Hub {
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let stream = Arc::new(Stream {
-            key: key.clone(),
-            generation,
-            source_protocol,
-            ring: GopRingBuffer::new(ring_capacity),
-            aac_bridge: Mutex::new(Weak::new()),
-            opus_bridge: Mutex::new(Weak::new()),
+            key: key.clone(), generation, source_protocol, ring: GopRingBuffer::new(ring_capacity),
+            aac_bridge: Mutex::new(Weak::new()), opus_bridge: Mutex::new(Weak::new()),
         });
         match self.streams.entry(key) {
             Entry::Occupied(e) => Err(HubError::AlreadyPublished(e.key().clone())),
             Entry::Vacant(v) => {
                 v.insert(Arc::clone(&stream));
+                let _ = self.publish_tx.send(stream.key.clone());
+                self.publish_notify.notify_waiters();
                 Ok(PublisherGuard { hub: Arc::clone(self), stream })
             }
         }
@@ -172,13 +166,24 @@ impl Hub {
         Some((stream, reader))
     }
 
-    pub fn get(&self, key: &StreamKey) -> Option<Arc<Stream>> {
-        self.streams.get(key).map(|s| Arc::clone(&*s))
+    pub async fn subscribe_or_pull(&self, key: &StreamKey, policy: LagPolicy, wait: Duration) -> Option<(Arc<Stream>, RingReader)> {
+        if let Some(sub) = self.subscribe(key, policy) {
+            return Some(sub);
+        }
+        let tx = self.pull_tx.get()?;
+        let _ = tx.try_send(key.clone());
+        tokio::time::timeout(wait, async {
+            loop {
+                let notified = self.publish_notify.notified();
+                if let Some(sub) = self.subscribe(key, policy) { return sub; }
+                notified.await;
+            }
+        }).await.ok()
     }
 
-    pub fn list_streams(&self) -> Vec<Arc<Stream>> {
-        self.streams.iter().map(|e| Arc::clone(e.value())).collect()
-    }
+    pub fn get(&self, key: &StreamKey) -> Option<Arc<Stream>> { self.streams.get(key).map(|s| Arc::clone(&*s)) }
+
+    pub fn list_streams(&self) -> Vec<Arc<Stream>> { self.streams.iter().map(|e| Arc::clone(e.value())).collect() }
 
     pub fn notify_play(&self, key: &StreamKey, protocol: &'static str, remote_addr: Option<&str>) {
         self.enqueue(self.webhooks.on_play.as_deref(), "on_play", key, protocol, remote_addr);

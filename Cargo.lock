@@ -1889,10 +1889,9 @@ dependencies = [
  "commonlib",
  "failure",
  "log",
- "streamhub",
  "tokio",
  "tokio-util",
- "xflv",
+ "xiu-core",
  "xmpegts",
 ]
 
@@ -2902,8 +2901,8 @@ dependencies = [
  "env_logger",
  "log",
  "rtmp",
- "streamhub",
  "tokio",
+ "xiu-core",
 ]
 
 [[package]]
@@ -3305,7 +3304,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
- "streamhub",
  "tokio",
  "xflv",
  "xiu-core",

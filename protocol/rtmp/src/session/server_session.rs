@@ -1,76 +1,48 @@
-use async_trait::async_trait;
-use commonlib::auth::SecretCarrier;
-
-use crate::chunk::{errors::UnpackErrorValue, packetizer::ChunkPacketizer};
-
-use {
-    super::{
-        common::Common,
-        define,
-        define::SessionType,
-        errors::{SessionError, SessionErrorValue},
-        publish::RtmpPublisher,
+use commonlib::auth::{Auth, SecretCarrier};
+use indexmap::IndexMap;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::AsyncReadExt,
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpStream,
     },
-    crate::{
-        chunk::{
-            define::CHUNK_SIZE,
-            unpacketizer::{ChunkUnpacketizer, UnpackResult},
-        },
-        config, handshake,
-        handshake::{define::ServerHandshakeState, handshake_server::HandshakeServer},
-        messages::{define::RtmpMessageData, parser::MessageParser},
-        netconnection::writer::{ConnectProperties, NetConnection},
-        netstream::writer::NetStreamWriter,
-        protocol_control_messages::writer::ProtocolControlMessagesWriter,
-        user_control_messages::writer::EventMessagesWriter,
-        utils::RtmpUrlParser,
-    },
-    bytes::{Bytes, BytesMut},
-    bytesio::{
-        bytes_writer::AsyncBytesWriter,
-        bytesio::{NetType, TNetIO},
-        bytesio_errors::{BytesIOError, BytesIOErrorValue},
-    },
-    commonlib::auth::Auth,
-    indexmap::IndexMap,
-    std::{net::SocketAddr, sync::Arc, time::Duration},
-    streamhub::define::StreamHubEventSender,
-    tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{
-            tcp::{OwnedReadHalf, OwnedWriteHalf},
-            TcpStream,
-        },
-        sync::Mutex,
-    },
-    xflv::amf0::Amf0ValueType,
-    xiu_core::{hub::Hub, ring::DEFAULT_RING_CAPACITY},
+    sync::Mutex,
+};
+use xflv::amf0::Amf0ValueType;
+use xiu_core::{
+    hub::Hub,
+    media::StreamKey,
+    ring::{LagPolicy, RingReader, DEFAULT_RING_CAPACITY},
 };
 
-struct WriteOnlyNetIO(OwnedWriteHalf);
-
-#[async_trait]
-impl TNetIO for WriteOnlyNetIO {
-    fn get_net_type(&self) -> NetType {
-        NetType::TCP
-    }
-
-    async fn write(&mut self, bytes: Bytes) -> Result<(), BytesIOError> {
-        self.0.write_all(&bytes).await?;
-        self.0.flush().await?;
-        Ok(())
-    }
-
-    async fn read(&mut self) -> Result<BytesMut, BytesIOError> {
-        Err(BytesIOError {
-            value: BytesIOErrorValue::NoneReturn,
-        })
-    }
-
-    async fn read_timeout(&mut self, _duration: Duration) -> Result<BytesMut, BytesIOError> {
-        self.read().await
-    }
-}
+use super::{
+    define,
+    errors::{SessionError, SessionErrorValue},
+    play::{stream_rtmp_session, SharedWriteHalf},
+    publish::RtmpPublisher,
+};
+use crate::{
+    chunk::{
+        define::CHUNK_SIZE,
+        errors::UnpackErrorValue,
+        unpacketizer::{ChunkUnpacketizer, UnpackResult},
+    },
+    config, handshake,
+    handshake::{define::ServerHandshakeState, handshake_server::HandshakeServer},
+    messages::{define::RtmpMessageData, parser::MessageParser},
+    netconnection::writer::{ConnectProperties, NetConnection},
+    netstream::writer::NetStreamWriter,
+    protocol_control_messages::writer::ProtocolControlMessagesWriter,
+    user_control_messages::writer::EventMessagesWriter,
+    utils::RtmpUrlParser,
+};
+use bytes::BytesMut;
+use bytesio::{
+    bytes_writer::AsyncBytesWriter,
+    bytesio::TNetIO,
+    bytesio_errors::{BytesIOError, BytesIOErrorValue},
+};
 
 enum ServerSessionState {
     Handshake,
@@ -84,6 +56,7 @@ pub struct ServerSession {
     pub stream_name: String,
     pub query: Option<String>,
     reader: OwnedReadHalf,
+    write_slot: Arc<Mutex<Option<OwnedWriteHalf>>>,
     io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>>,
     handshaker: HandshakeServer,
     unpacketizer: ChunkUnpacketizer,
@@ -91,9 +64,9 @@ pub struct ServerSession {
     bytesio_data: BytesMut,
     has_remaing_data: bool,
     connect_properties: ConnectProperties,
-    pub common: Common,
     hub: Arc<Hub>,
     publisher: Option<RtmpPublisher>,
+    play_target: Option<(StreamKey, RingReader, u32)>,
     remote_addr: Option<SocketAddr>,
     gop_num: usize,
     gop_max_frame_num: Option<usize>,
@@ -104,40 +77,32 @@ impl ServerSession {
     pub fn new(
         stream: TcpStream,
         hub: Arc<Hub>,
-        event_producer: StreamHubEventSender,
         gop_num: usize,
         gop_max_frame_num: Option<usize>,
         auth: Option<Auth>,
     ) -> Self {
-        let remote_addr = if let Ok(addr) = stream.peer_addr() {
-            log::info!("server session: {}", addr);
-            Some(addr)
-        } else {
-            None
-        };
+        let remote_addr = stream.peer_addr().ok();
         let _ = stream.set_nodelay(true);
         let (reader, writer) = stream.into_split();
 
-        let tcp_io: Box<dyn TNetIO + Send + Sync> = Box::new(WriteOnlyNetIO(writer));
+        let write_slot = Arc::new(Mutex::new(Some(writer)));
+        let tcp_io: Box<dyn TNetIO + Send + Sync> =
+            Box::new(SharedWriteHalf(Arc::clone(&write_slot)));
         let net_io = Arc::new(Mutex::new(tcp_io));
 
         Self {
-            app_name: String::from(""),
-            stream_name: String::from(""),
+            app_name: String::new(),
+            stream_name: String::new(),
             query: None,
             reader,
+            write_slot,
             io: Arc::clone(&net_io),
             handshaker: HandshakeServer::new(Arc::clone(&net_io)),
             unpacketizer: ChunkUnpacketizer::new(),
             state: ServerSessionState::Handshake,
-            common: Common::new(
-                Some(ChunkPacketizer::new(Arc::clone(&net_io))),
-                event_producer,
-                SessionType::Server,
-                remote_addr,
-            ),
             hub,
             publisher: None,
+            play_target: None,
             remote_addr,
             bytesio_data: BytesMut::with_capacity(8192),
             has_remaing_data: false,
@@ -189,6 +154,7 @@ impl ServerSession {
                 }
                 ServerSessionState::Play => {
                     self.play().await?;
+                    return Ok(());
                 }
                 ServerSessionState::DeleteStream => {
                     self.publisher = None;
@@ -216,9 +182,7 @@ impl ServerSession {
                 self.unpacketizer.extend_data(&left_bytes[..]);
                 self.has_remaing_data = true;
             }
-            log::info!("[ S->C ] [send_set_chunk_size] ");
             self.send_set_chunk_size().await?;
-            return Ok(());
         }
 
         Ok(())
@@ -234,23 +198,22 @@ impl ServerSession {
 
         loop {
             match self.unpacketizer.read_chunks() {
-                Ok(rv) => {
-                    if let UnpackResult::Chunks(chunks) = rv {
-                        for chunk_info in chunks {
-                            let timestamp = chunk_info.message_header.timestamp;
-                            let msg_stream_id = chunk_info.message_header.msg_streamd_id;
+                Ok(UnpackResult::Chunks(chunks)) => {
+                    for chunk_info in chunks {
+                        let timestamp = chunk_info.message_header.timestamp;
+                        let msg_stream_id = chunk_info.message_header.msg_streamd_id;
 
-                            if let Some(mut msg) = MessageParser::new(chunk_info).parse()? {
-                                self.process_messages(&mut msg, &msg_stream_id, &timestamp)
-                                    .await?;
-                            }
+                        if let Some(mut msg) = MessageParser::new(chunk_info).parse()? {
+                            self.process_messages(&mut msg, &msg_stream_id, &timestamp)
+                                .await?;
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(err) => {
                     if let UnpackErrorValue::CannotParse = err.value {
                         self.publisher = None;
-                        return Err(err)?;
+                        return Err(err.into());
                     }
                     break;
                 }
@@ -260,24 +223,33 @@ impl ServerSession {
     }
 
     async fn play(&mut self) -> Result<(), SessionError> {
-        match self.common.send_channel_data().await {
-            Ok(_) => {}
-            Err(err) => {
-                self.common
-                    .unsubscribe_from_stream_hub(self.app_name.clone(), self.stream_name.clone())
-                    .await?;
-                return Err(err);
-            }
-        }
-
-        Ok(())
+        let Some((key, ring_reader, msg_stream_id)) = self.play_target.take() else {
+            return Ok(());
+        };
+        let Some(mut write_half) = self.write_slot.lock().await.take() else {
+            return Ok(());
+        };
+        let remote_str = self.remote_addr.map(|a| a.to_string());
+        self.hub
+            .notify_play(&key, "rtmp", remote_str.as_deref());
+        let res = stream_rtmp_session(
+            &mut self.reader,
+            &mut write_half,
+            &mut self.unpacketizer,
+            ring_reader,
+            msg_stream_id,
+            CHUNK_SIZE as usize,
+        )
+        .await;
+        self.hub
+            .notify_stop(&key, "rtmp", remote_str.as_deref());
+        res
     }
 
     pub async fn send_set_chunk_size(&mut self) -> Result<(), SessionError> {
         let mut controlmessage =
             ProtocolControlMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
         controlmessage.write_set_chunk_size(CHUNK_SIZE).await?;
-
         Ok(())
     }
 
@@ -304,7 +276,7 @@ impl ServerSession {
                 .await?
             }
             RtmpMessageData::SetChunkSize { chunk_size } => {
-                self.on_set_chunk_size(*chunk_size as usize)?;
+                self.unpacketizer.update_max_chunk_size(*chunk_size as usize);
             }
             RtmpMessageData::AudioData { data } => {
                 if let Some(pub_ctx) = &mut self.publisher {
@@ -321,7 +293,6 @@ impl ServerSession {
                     pub_ctx.on_meta_data(std::mem::take(raw_data).freeze(), *timestamp);
                 }
             }
-
             _ => {}
         }
         Ok(())
@@ -335,10 +306,9 @@ impl ServerSession {
         command_object: &Amf0ValueType,
         others: &mut Vec<Amf0ValueType>,
     ) -> Result<(), SessionError> {
-        let empty_cmd_name = &String::new();
         let cmd_name = match command_name {
-            Amf0ValueType::UTF8String(str) => str,
-            _ => empty_cmd_name,
+            Amf0ValueType::UTF8String(s) => s.as_str(),
+            _ => "",
         };
 
         let transaction_id = match transaction_id {
@@ -352,38 +322,22 @@ impl ServerSession {
             _ => &empty_cmd_obj,
         };
 
-        match cmd_name.as_str() {
+        match cmd_name {
             "connect" => {
-                log::info!("[ S<-C ] [connect] ");
                 self.on_connect(transaction_id, obj).await?;
             }
             "createStream" => {
-                log::info!("[ S<-C ] [create stream] ");
                 self.on_create_stream(transaction_id).await?;
             }
             "deleteStream" => {
-                if !others.is_empty() {
-                    let stream_id = match others.pop() {
-                        Some(Amf0ValueType::Number(streamid)) => streamid,
-                        _ => 0.0,
-                    };
-
-                    log::info!(
-                        "[ S<-C ] [delete stream] app_name: {}, stream_name: {}",
-                        self.app_name,
-                        self.stream_name
-                    );
-
-                    self.on_delete_stream(transaction_id, &stream_id).await?;
-                    self.state = ServerSessionState::DeleteStream;
+                if let Some(Amf0ValueType::Number(sid)) = others.pop() {
+                    self.on_delete_stream(transaction_id, &sid).await?;
+                } else {
+                    self.publisher = None;
                 }
+                self.state = ServerSessionState::DeleteStream;
             }
             "play" => {
-                log::info!(
-                    "[ S<-C ] [play]  app_name: {}, stream_name: {}",
-                    self.app_name,
-                    self.stream_name
-                );
                 self.unpacketizer.session_type = config::SERVER_PULL;
                 self.on_play(transaction_id, stream_id, others).await?;
             }
@@ -394,17 +348,6 @@ impl ServerSession {
             _ => {}
         }
 
-        Ok(())
-    }
-
-    fn on_set_chunk_size(&mut self, chunk_size: usize) -> Result<(), SessionError> {
-        log::info!(
-            "[ S<-C ] [set chunk size]  app_name: {}, stream_name: {}, chunk size: {}",
-            self.app_name,
-            self.stream_name,
-            chunk_size
-        );
-        self.unpacketizer.update_max_chunk_size(chunk_size);
         Ok(())
     }
 
@@ -461,9 +404,7 @@ impl ServerSession {
                         self.connect_properties.object_encoding = Some(*object_encoding);
                     }
                 }
-                _ => {
-                    log::warn!("unknown connect properties: {}:{:?}", property, value);
-                }
+                _ => {}
             }
         }
     }
@@ -474,15 +415,11 @@ impl ServerSession {
         command_obj: &IndexMap<String, Amf0ValueType>,
     ) -> Result<(), SessionError> {
         self.parse_connect_properties(command_obj);
-        log::info!("connect properties: {:?}", self.connect_properties);
         let mut control_message =
             ProtocolControlMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
-        log::info!("[ S->C ] [set window_acknowledgement_size]");
         control_message
             .write_window_acknowledgement_size(define::WINDOW_ACKNOWLEDGEMENT_SIZE)
             .await?;
-
-        log::info!("[ S->C ] [set set_peer_bandwidth]",);
         control_message
             .write_set_peer_bandwidth(
                 define::PEER_BANDWIDTH,
@@ -490,17 +427,13 @@ impl ServerSession {
             )
             .await?;
 
-        let obj_encoding = command_obj.get("objectEncoding");
-        let encoding = match obj_encoding {
+        let encoding = match command_obj.get("objectEncoding") {
             Some(Amf0ValueType::Number(encoding)) => encoding,
             _ => &define::OBJENCODING_AMF0,
         };
 
-        let app_name = command_obj.get("app");
-        self.app_name = match app_name {
+        self.app_name = match command_obj.get("app") {
             Some(Amf0ValueType::UTF8String(app)) => {
-                // the value can weirdly have the query params, lets just remove it
-                // example: live/stream?token=123
                 app.split(&['?', '/']).next().unwrap_or(app).to_string()
             }
             _ => {
@@ -511,7 +444,6 @@ impl ServerSession {
         };
 
         let mut netconnection = NetConnection::new(Arc::clone(&self.io));
-        log::info!("[ S->C ] [set connect_response]",);
         netconnection
             .write_connect_response(
                 transaction_id,
@@ -532,22 +464,15 @@ impl ServerSession {
         netconnection
             .write_create_stream_response(transaction_id, &define::STREAM_ID)
             .await?;
-
-        log::info!(
-            "[ S->C ] [create_stream_response]  app_name: {}",
-            self.app_name,
-        );
-
         Ok(())
     }
 
     pub async fn on_delete_stream(
         &mut self,
         transaction_id: &f64,
-        stream_id: &f64,
+        _stream_id: &f64,
     ) -> Result<(), SessionError> {
         self.publisher = None;
-
         let mut netstream = NetStreamWriter::new(Arc::clone(&self.io));
         netstream
             .write_on_status(
@@ -557,131 +482,28 @@ impl ServerSession {
                 "",
             )
             .await?;
-
-        log::info!(
-            "[ S->C ] [delete stream success]  app_name: {}, stream_name: {}",
-            self.app_name,
-            self.stream_name
-        );
-        log::trace!("{}", stream_id);
-
         Ok(())
     }
 
-    fn get_request_url(&mut self, raw_stream_name: String) -> String {
-        if let Some(tc_url) = &self.connect_properties.tc_url {
-            format!("{tc_url}/{raw_stream_name}")
-        } else {
-            format!("{}/{}", self.app_name.clone(), raw_stream_name)
-        }
-    }
-
-    #[allow(clippy::never_loop)]
     pub async fn on_play(
         &mut self,
         transaction_id: &f64,
         stream_id: &u32,
         other_values: &mut Vec<Amf0ValueType>,
     ) -> Result<(), SessionError> {
-        let length = other_values.len() as u8;
-        let mut index: u8 = 0;
-
-        let mut stream_name: Option<String> = None;
-        let mut start: Option<f64> = None;
-        let mut duration: Option<f64> = None;
-        let mut reset: Option<bool> = None;
-
-        loop {
-            if index >= length {
-                break;
+        let raw_stream_name = match other_values.first() {
+            Some(Amf0ValueType::UTF8String(val)) => val.clone(),
+            _ => {
+                return Err(SessionError {
+                    value: SessionErrorValue::Amf0ValueCountNotCorrect,
+                });
             }
-            index += 1;
-            stream_name = match other_values.remove(0) {
-                Amf0ValueType::UTF8String(val) => Some(val),
-                _ => None,
-            };
-
-            if index >= length {
-                break;
-            }
-            index += 1;
-            start = match other_values.remove(0) {
-                Amf0ValueType::Number(val) => Some(val),
-                _ => None,
-            };
-
-            if index >= length {
-                break;
-            }
-            index += 1;
-            duration = match other_values.remove(0) {
-                Amf0ValueType::Number(val) => Some(val),
-                _ => None,
-            };
-
-            if index >= length {
-                break;
-            }
-            //index = index + 1;
-            reset = match other_values.remove(0) {
-                Amf0ValueType::Boolean(val) => Some(val),
-                _ => None,
-            };
-            break;
-        }
-
-        let mut event_messages = EventMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
-        event_messages.write_stream_begin(*stream_id).await?;
-        log::info!(
-            "[ S->C ] [stream begin]  app_name: {}, stream_name: {}",
-            self.app_name,
-            self.stream_name
-        );
-        log::trace!(
-            "{} {} {}",
-            start.is_some(),
-            duration.is_some(),
-            reset.is_some()
-        );
-
-        let mut netstream = NetStreamWriter::new(Arc::clone(&self.io));
-        netstream
-            .write_on_status(transaction_id, "status", "NetStream.Play.Reset", "reset")
-            .await?;
-
-        netstream
-            .write_on_status(
-                transaction_id,
-                "status",
-                "NetStream.Play.Start",
-                "play start",
-            )
-            .await?;
-
-        netstream
-            .write_on_status(
-                transaction_id,
-                "status",
-                "NetStream.Data.Start",
-                "data start.",
-            )
-            .await?;
-
-        netstream
-            .write_on_status(
-                transaction_id,
-                "status",
-                "NetStream.Play.PublishNotify",
-                "play publish notify.",
-            )
-            .await?;
-
-        event_messages.write_stream_is_record(*stream_id).await?;
-
-        let raw_stream_name = stream_name.unwrap();
+        };
+        other_values.clear();
 
         (self.stream_name, self.query) =
             RtmpUrlParser::parse_stream_name_with_query(&raw_stream_name);
+
         if let Some(auth) = &self.auth {
             auth.authenticate(
                 &self.stream_name,
@@ -690,28 +512,69 @@ impl ServerSession {
                     .as_ref()
                     .map(|q| SecretCarrier::Query(q.to_string())),
                 true,
-            )?
+            )?;
         }
 
-        let query = if let Some(query_val) = &self.query {
-            query_val.clone()
-        } else {
-            String::from("none")
+        let key = StreamKey::new(&self.app_name, &self.stream_name).map_err(|_| SessionError {
+            value: SessionErrorValue::NoMediaDataReceived,
+        })?;
+
+        let policy = LagPolicy::LiveSmooth {
+            initial_gops: self.gop_num.max(1),
+        };
+        let Some((_stream, ring_reader)) = self
+            .hub
+            .subscribe_or_pull(&key, policy, Duration::from_secs(5))
+            .await
+        else {
+            let mut netstream = NetStreamWriter::new(Arc::clone(&self.io));
+            let _ = netstream
+                .write_on_status(
+                    transaction_id,
+                    "error",
+                    "NetStream.Play.StreamNotFound",
+                    "stream not found",
+                )
+                .await;
+            return Err(SessionError {
+                value: SessionErrorValue::NoMediaDataReceived,
+            });
         };
 
-        log::info!(
-            "[ S->C ] [stream is record]  app_name: {}, stream_name: {}, query: {}",
-            self.app_name,
-            self.stream_name,
-            query
-        );
+        let mut event_messages = EventMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
+        event_messages.write_stream_begin(*stream_id).await?;
 
-        /*Now it can update the request url*/
-        self.common.request_url = self.get_request_url(raw_stream_name);
-        self.common
-            .subscribe_from_stream_hub(self.app_name.clone(), self.stream_name.clone())
+        let mut netstream = NetStreamWriter::new(Arc::clone(&self.io));
+        netstream
+            .write_on_status(transaction_id, "status", "NetStream.Play.Reset", "reset")
             .await?;
+        netstream
+            .write_on_status(
+                transaction_id,
+                "status",
+                "NetStream.Play.Start",
+                "play start",
+            )
+            .await?;
+        netstream
+            .write_on_status(
+                transaction_id,
+                "status",
+                "NetStream.Data.Start",
+                "data start.",
+            )
+            .await?;
+        netstream
+            .write_on_status(
+                transaction_id,
+                "status",
+                "NetStream.Play.PublishNotify",
+                "play publish notify.",
+            )
+            .await?;
+        event_messages.write_stream_is_record(*stream_id).await?;
 
+        self.play_target = Some((key, ring_reader, (*stream_id).max(1)));
         self.state = ServerSessionState::Play;
 
         Ok(())
@@ -723,9 +586,7 @@ impl ServerSession {
         stream_id: &u32,
         other_values: &mut Vec<Amf0ValueType>,
     ) -> Result<(), SessionError> {
-        let length = other_values.len();
-
-        if length < 2 {
+        if other_values.len() < 2 {
             return Err(SessionError {
                 value: SessionErrorValue::Amf0ValueCountNotCorrect,
             });
@@ -744,24 +605,18 @@ impl ServerSession {
             (self.stream_name, self.query) =
                 RtmpUrlParser::parse_stream_name_with_query(&stream_name_with_query);
         } else {
-            log::warn!("stream_name_with_query is empty, extracing info from swf_url instead...");
             let mut url = RtmpUrlParser::new(
                 self.connect_properties
                     .swf_url
                     .clone()
-                    .unwrap_or("".to_string()),
+                    .unwrap_or_default(),
             );
-
-            match url.parse_url() {
-                Ok(_) => {
-                    self.stream_name = url.stream_name;
-                    self.query = url.query;
-                }
-                Err(e) => {
-                    log::warn!("Failed to parse swf_url: {e}");
-                }
+            if url.parse_url().is_ok() {
+                self.stream_name = url.stream_name;
+                self.query = url.query;
             }
         }
+
         if let Some(auth) = &self.auth {
             auth.authenticate(
                 &self.stream_name,
@@ -770,11 +625,8 @@ impl ServerSession {
                     .as_ref()
                     .map(|q| SecretCarrier::Query(q.to_string())),
                 false,
-            )?
+            )?;
         }
-
-        /*Now it can update the request url*/
-        self.common.request_url = self.get_request_url(stream_name_with_query);
 
         let _ = match other_values.remove(0) {
             Amf0ValueType::UTF8String(val) => val,
@@ -784,26 +636,6 @@ impl ServerSession {
                 });
             }
         };
-
-        let query = if let Some(query_val) = &self.query {
-            query_val.clone()
-        } else {
-            String::from("none")
-        };
-
-        log::info!(
-            "[ S<-C ] [publish]  app_name: {}, stream_name: {}, query: {}",
-            self.app_name,
-            self.stream_name,
-            query
-        );
-
-        log::info!(
-            "[ S->C ] [stream begin]  app_name: {}, stream_name: {}, query: {}",
-            self.app_name,
-            self.stream_name,
-            query
-        );
 
         let ring_cap = self
             .gop_max_frame_num
@@ -826,13 +658,6 @@ impl ServerSession {
         netstream
             .write_on_status(transaction_id, "status", "NetStream.Publish.Start", "")
             .await?;
-        log::info!(
-            "[ S->C ] [NetStream.Publish.Start]  app_name: {}, stream_name: {}",
-            self.app_name,
-            self.stream_name
-        );
-
-        let _ = self.gop_num;
 
         Ok(())
     }

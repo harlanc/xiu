@@ -6,6 +6,7 @@ use hls::config::{HlsRemuxerConfig, S3UploadConfig};
 use serde_derive::Deserialize;
 use std::{fs, vec::Vec};
 use streamhub::notify::HttpNotifierConfig as StreamhubHttpNotifierConfig;
+use xiu_core::hub::HlsTriggerMode;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -58,6 +59,8 @@ impl Config {
             enabled: true,
             port: hls_port,
             need_record: false,
+            mode: None,
+            idle_timeout_secs: None,
             auth: None,
             path: None,
             fragment: None,
@@ -129,7 +132,10 @@ pub struct HttpFlvConfig {
 pub struct HlsConfig {
     pub enabled: bool,
     pub port: usize,
+    #[serde(default)]
     pub need_record: bool,
+    pub mode: Option<String>,
+    pub idle_timeout_secs: Option<u64>,
     pub auth: Option<AuthConfig>,
     pub path: Option<String>,
     pub fragment: Option<i64>,
@@ -141,17 +147,30 @@ pub struct HlsConfig {
 
 impl HlsConfig {
     pub fn remuxer_config(&self) -> HlsRemuxerConfig {
+        let s3_enabled = self.s3.as_ref().is_some_and(|s| s.enabled);
+        let idle_timeout_secs = self.idle_timeout_secs.unwrap_or(15);
+        let mode = match self.mode.as_deref() {
+            Some("eager_record") => HlsTriggerMode::EagerRecord,
+            Some("on_demand") => HlsTriggerMode::OnDemand { idle_timeout_secs },
+            _ if self.need_record || s3_enabled => HlsTriggerMode::EagerRecord,
+            _ => HlsTriggerMode::OnDemand { idle_timeout_secs },
+        };
         HlsRemuxerConfig {
+            mode,
             need_record: self.need_record,
             path: self.path.clone(),
             fragment: self.fragment,
             aof_ratio: self.aof_ratio,
             live_ts_count: self.live_ts_count,
             prefix: self.prefix.clone(),
-            s3: self.s3.as_ref().map(|config| S3UploadConfig {
-                bucket: config.bucket.clone(),
-                prefix: config.prefix.clone(),
-            }),
+            s3: self
+                .s3
+                .as_ref()
+                .filter(|c| c.enabled)
+                .map(|config| S3UploadConfig {
+                    bucket: config.bucket.clone(),
+                    prefix: config.prefix.clone(),
+                }),
         }
     }
 }

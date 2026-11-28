@@ -8,7 +8,7 @@ license = "MIT"
 readme = "README.md"
 categories = ["multimedia", "multimedia::video", 'multimedia::audio']
 keywords = ["hls", "video", "streaming"]
-edition = "2018"
+edition = "2021"
 
 [dependencies]
 byteorder = "1.5.0"
@@ -20,10 +20,9 @@ tokio-util = { version = "0.7.18", features = ["codec"] }
 aws-config = { version = "1.8.14", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1.124.0"
 
-streamhub = { path = "../../library/streamhub/" }
 xmpegts = { path = "../../library/container/mpegts/" }
-xflv = { path = "../../library/container/flv/" }
 commonlib = { path = "../../library/common/" }
+xiu-core = { path = "../../library/core/" }
 
 [dependencies.tokio]
 version = "1.49.0"

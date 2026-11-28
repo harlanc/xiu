@@ -1,76 +1,97 @@
-use {
-    super::errors::ClientError,
-    crate::session::client_session::{ClientSession, ClientSessionType},
-    streamhub::{
-        define::{StreamHubEventSender, BroadcastEvent, BroadcastEventReceiver},
-        stream::StreamIdentifier,
-    },
-    tokio::net::TcpStream,
-};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpStream;
+use tokio::sync::broadcast::error::RecvError;
+use xiu_core::hub::Hub;
+use xiu_core::media::StreamKey;
+
+use super::errors::ClientError;
+use crate::session::client_session::{ClientSession, ClientSessionType};
+
+struct ActivePushGuard {
+    active: Arc<Mutex<HashSet<StreamKey>>>,
+    key: StreamKey,
+}
+
+impl Drop for ActivePushGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
 
 pub struct PushClient {
     address: String,
-    client_event_consumer: BroadcastEventReceiver,
-    channel_event_producer: StreamHubEventSender,
+    hub: Arc<Hub>,
 }
 
 impl PushClient {
-    pub fn new(
-        address: String,
-        consumer: BroadcastEventReceiver,
-        producer: StreamHubEventSender,
-    ) -> Self {
-        Self {
-            address,
-
-            client_event_consumer: consumer,
-            channel_event_producer: producer,
-        }
+    pub fn new(address: String, hub: Arc<Hub>) -> Self {
+        Self { address, hub }
     }
 
     pub async fn run(&mut self) -> Result<(), ClientError> {
-        log::info!("push client run...");
+        let mut publish_rx = self.hub.watch_publish();
+        let active: Arc<Mutex<HashSet<StreamKey>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        for stream in self.hub.list_streams() {
+            self.spawn_push(stream.key.clone(), &active);
+        }
 
         loop {
-            let val = self.client_event_consumer.recv().await?;
-
-            match val {
-                BroadcastEvent::Publish { identifier } => {
-                    if let StreamIdentifier::Rtmp {
-                        app_name,
-                        stream_name,
-                    } = identifier
-                    {
-                        log::info!(
-                            "publish app_name: {} stream_name: {} address: {}",
-                            app_name.clone(),
-                            stream_name.clone(),
-                            self.address.clone()
-                        );
-                        let stream = TcpStream::connect(self.address.clone()).await?;
-
-                        let mut client_session = ClientSession::new(
-                            stream,
-                            ClientSessionType::Push,
-                            self.address.clone(),
-                            app_name,
-                            stream_name,
-                            self.channel_event_producer.clone(),
-                            0,
-                        );
-
-                        tokio::spawn(async move {
-                            if let Err(err) = client_session.run().await {
-                                log::error!("client_session as push client run error: {}", err);
-                            }
-                        });
+            match publish_rx.recv().await {
+                Ok(key) => self.spawn_push(key, &active),
+                Err(RecvError::Lagged(_)) => {
+                    for stream in self.hub.list_streams() {
+                        self.spawn_push(stream.key.clone(), &active);
                     }
                 }
-
-                _ => {
-                    log::info!("push client receive other events");
-                }
+                Err(RecvError::Closed) => break,
             }
         }
+        Ok(())
+    }
+
+    fn spawn_push(&self, key: StreamKey, active: &Arc<Mutex<HashSet<StreamKey>>>) {
+        if self.hub.get(&key).is_none() {
+            return;
+        }
+        {
+            let mut set = active.lock().unwrap();
+            if !set.insert(key.clone()) {
+                return;
+            }
+        }
+        let guard = ActivePushGuard {
+            active: Arc::clone(active),
+            key: key.clone(),
+        };
+        let address = self.address.clone();
+        let hub = Arc::clone(&self.hub);
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            log::info!("rtmp push relay starting for {key} -> {address}");
+            match TcpStream::connect(&address).await {
+                Ok(stream) => {
+                    let mut session = ClientSession::new(
+                        stream,
+                        ClientSessionType::Push,
+                        address,
+                        key.app().to_owned(),
+                        key.stream().to_owned(),
+                        hub,
+                        1,
+                    );
+                    if let Err(err) = session.run().await {
+                        log::info!("rtmp push relay finished for {key}: {err}");
+                    }
+                }
+                Err(err) => {
+                    log::error!("rtmp push relay connect failed ({address}) for {key}: {err}");
+                }
+            }
+        });
     }
 }

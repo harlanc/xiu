@@ -34,6 +34,9 @@ impl SimpleHandshakeClient {
     pub fn extend_data(&mut self, data: &[u8]) {
         self.reader.extend_from_slice(data);
     }
+    pub fn get_remaining_bytes(&mut self) -> BytesMut {
+        self.reader.extract_remaining_bytes()
+    }
     pub async fn flush(&mut self) -> Result<(), HandshakeError> {
         self.writer.flush().await?;
         Ok(())
