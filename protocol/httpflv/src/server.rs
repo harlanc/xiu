@@ -56,7 +56,10 @@ pub async fn run(
     let sock_addr = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port_u16));
     let listener = TcpListener::bind(sock_addr).await?;
 
-    log::info!("Httpflv server listening on http://{}", listener.local_addr()?);
+    log::info!(
+        "Httpflv server listening on http://{}",
+        listener.local_addr()?
+    );
 
     loop {
         let (tcp_stream, remote_addr) = listener.accept().await?;
@@ -123,13 +126,16 @@ async fn handle_client(
         }
     }
 
-    let Some((_stream, reader)) = hub
-        .subscribe_or_pull(&key, LagPolicy::LiveSmooth { initial_gops: 1 }, Duration::from_secs(5))
+    let policy = LagPolicy::LiveSmooth { initial_gops: 1 };
+    let Some((stream, reader)) = hub
+        .subscribe_or_pull(&key, policy, Duration::from_secs(5))
         .await
     else {
         write_half.write_all(RESP_NOT_FOUND).await?;
         return Ok(());
     };
+    let reader =
+        stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
 
     let remote_str = remote_addr.to_string();
     hub.notify_play(&key, "httpflv", Some(&remote_str));
@@ -138,7 +144,9 @@ async fn handle_client(
     res
 }
 
-async fn read_http_header(reader: &mut tokio::net::tcp::OwnedReadHalf) -> Result<Vec<u8>, HttpFlvError> {
+async fn read_http_header(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+) -> Result<Vec<u8>, HttpFlvError> {
     let mut buf = Vec::with_capacity(512);
     let mut scratch = [0u8; 1024];
     let read_fut = async {

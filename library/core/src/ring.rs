@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use crate::media::{AudioCodecConfig, SharedFrame, VideoCodecConfig};
 
 pub const DEFAULT_RING_CAPACITY: usize = 2048;
+const IDLE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
 
 #[derive(Clone, Default, Debug)]
 pub struct TrackCatalog {
@@ -33,6 +34,7 @@ pub struct GopRingBuffer {
     recent_gop_seqs: RwLock<SmallVec<[u64; 8]>>,
     pub tracks: ArcSwap<TrackCatalog>,
     notify: Notify,
+    idle_notify: Arc<Notify>,
     closed: AtomicBool,
     readers: AtomicUsize,
     pub in_bytes: AtomicU64,
@@ -54,11 +56,22 @@ impl GopRingBuffer {
             recent_gop_seqs: RwLock::new(SmallVec::new()),
             tracks: ArcSwap::from_pointee(TrackCatalog::default()),
             notify: Notify::new(),
+            idle_notify: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
             readers: AtomicUsize::new(0),
             in_bytes: AtomicU64::new(0),
             in_frames: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn idle_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.idle_notify)
     }
 
     pub fn set_video_config(&self, cfg: VideoCodecConfig) {
@@ -121,6 +134,20 @@ impl GopRingBuffer {
         self.notify.notify_waiters();
     }
 
+    /// Atomically marks the ring closed if and only if active reader count is 0.
+    pub fn try_close_if_idle(&self) -> bool {
+        if self
+            .readers
+            .compare_exchange(0, IDLE_CLOSED_BIT, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.close();
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -128,11 +155,34 @@ impl GopRingBuffer {
 
     #[inline]
     pub fn reader_count(&self) -> usize {
-        self.readers.load(Ordering::Acquire)
+        self.readers.load(Ordering::Acquire) & !IDLE_CLOSED_BIT
     }
 
     pub fn subscribe(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
         self.readers.fetch_add(1, Ordering::AcqRel);
+        self.build_reader(policy)
+    }
+
+    /// Subscribes only if the ring has not been closed or idle-retired.
+    pub fn try_subscribe(self: &Arc<Self>, policy: LagPolicy) -> Option<RingReader> {
+        let mut cur = self.readers.load(Ordering::Acquire);
+        loop {
+            if (cur & IDLE_CLOSED_BIT) != 0 || self.is_closed() {
+                return None;
+            }
+            match self.readers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(self.build_reader(policy)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn build_reader(self: &Arc<Self>, policy: LagPolicy) -> RingReader {
         let head = self.write_seq.load(Ordering::Acquire);
         let min_valid = head.saturating_sub(self.capacity as u64);
         let gops = self.recent_gop_seqs.read();
@@ -176,11 +226,24 @@ pub struct RingReader {
 
 impl Drop for RingReader {
     fn drop(&mut self) {
-        self.ring.readers.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.ring.readers.fetch_sub(1, Ordering::AcqRel);
+        if (prev & !IDLE_CLOSED_BIT) == 1 {
+            self.ring.idle_notify.notify_waiters();
+        }
     }
 }
 
 impl RingReader {
+    #[inline]
+    pub fn tracks(&self) -> Arc<TrackCatalog> {
+        self.ring.tracks.load_full()
+    }
+
+    /// Creates a fresh cursor on the same underlying ring buffer (e.g. starting at the latest GOP keyframe).
+    #[inline]
+    pub fn resubscribe(&self, policy: LagPolicy) -> Option<RingReader> {
+        self.ring.try_subscribe(policy)
+    }
     pub async fn next_batch(&mut self, max_batch: usize) -> ReadBatch {
         let batch_cap = max_batch.max(1) as u64;
         let cap_u64 = self.ring.capacity as u64;

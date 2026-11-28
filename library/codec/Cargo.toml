@@ -1,10 +1,16 @@
 [package]
 name = "xiu-codec"
-description = "Stateless codec bitstream parsers, sequence header builders, and audio framing for xiu"
+description = "Stateless codec bitstream parsers, sequence header builders, and on-demand audio transcoders for xiu"
 version = "0.1.0"
 license = "MIT"
 edition = "2021"
 
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["dep:audiopus", "dep:fdk-aac"]
+
 [dependencies]
+audiopus = { version = "0.3.0-rc.0", optional = true }
 bytes = "1.11.1"
+fdk-aac = { version = "0.8.0", optional = true }
 smallvec = "1.15.1"

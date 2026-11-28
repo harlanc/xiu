@@ -60,9 +60,10 @@ impl M3u8 {
             _ => format!("{app_name}/{stream_name}"),
         };
 
-        let prefix = hls_config.prefix.as_deref().map(|p| {
-            format!("{}/{}/{}/", p.trim_end_matches('/'), app_name, stream_name)
-        });
+        let prefix = hls_config
+            .prefix
+            .as_deref()
+            .map(|p| format!("{}/{}/{}/", p.trim_end_matches('/'), app_name, stream_name));
 
         let target_duration_ms = target_duration_secs.max(1) * 1_000;
         let mut m3u8 = Self {
@@ -150,7 +151,9 @@ impl M3u8 {
             self.version, target_secs
         );
         if is_vod {
-            hdr.push_str("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ALLOW-CACHE:YES\n");
+            hdr.push_str(
+                "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ALLOW-CACHE:YES\n",
+            );
         } else {
             hdr.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.sequence_no));
         }
@@ -176,7 +179,9 @@ impl M3u8 {
 
         fs::create_dir_all(&self.m3u8_folder)?;
         let final_path = self.m3u8_folder.join(&self.live_m3u8_name);
-        let tmp_path = self.m3u8_folder.join(format!(".{}.tmp", self.live_m3u8_name));
+        let tmp_path = self
+            .m3u8_folder
+            .join(format!(".{}.tmp", self.live_m3u8_name));
         {
             let mut f = File::create(&tmp_path)?;
             f.write_all(content.as_bytes())?;

@@ -12,7 +12,7 @@ edition = "2018"
 [dependencies]
 toml = "1.0.3"
 serde_derive = "1.0"
-serde = { version = "1.0.228", optional = true, features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive"] }
 anyhow = "^1.0"
 log = "0.4.29"
 failure = "0.1.8"
@@ -33,15 +33,22 @@ env_logger_extend = { path = "../../library/logger/" }
 streamhub = { path = "../../library/streamhub/" }
 commonlib = { path = "../../library/common/" }
 xiu-core = { path = "../../library/core/" }
-rtmp = { path = "../../protocol/rtmp/" }
-xrtsp = { path = "../../protocol/rtsp/" }
-xwebrtc = { path = "../../protocol/webrtc/" }
-httpflv = { path = "../../protocol/httpflv/" }
-hls = { path = "../../protocol/hls/" }
+rtmp = { path = "../../protocol/rtmp/", default-features = false }
+xrtsp = { path = "../../protocol/rtsp/", default-features = false }
+xwebrtc = { path = "../../protocol/webrtc/", default-features = false }
+httpflv = { path = "../../protocol/httpflv/", default-features = false }
+hls = { path = "../../protocol/hls/", default-features = false }
 
 [features]
-default = ["std"]
-std = ["serde"]
+default = ["audio-transcode", "std"]
+std = []
+audio-transcode = [
+    "rtmp/audio-transcode",
+    "httpflv/audio-transcode",
+    "hls/audio-transcode",
+    "xrtsp/audio-transcode",
+    "xwebrtc/audio-transcode",
+]
 
 [dependencies.tokio]
 version = "1.49.0"

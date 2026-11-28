@@ -20,4 +20,4 @@ indexmap = "2.13.0"
 serde_json = "1"
 
 bytesio = { path = "../../bytesio/" }
-xiu-codec = { path = "../../codec/" }
+xiu-codec = { path = "../../codec/", default-features = false }

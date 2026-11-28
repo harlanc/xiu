@@ -247,7 +247,12 @@ pub fn encode_media_frame(
     let dts_ms = dts_ms_i64 as u32;
 
     match &frame.payload {
-        FramePayload::Video { codec, is_keyframe, units, .. } => {
+        FramePayload::Video {
+            codec,
+            is_keyframe,
+            units,
+            ..
+        } => {
             if units.is_empty() {
                 return Ok(());
             }
@@ -279,7 +284,13 @@ pub fn encode_media_frame(
                     let data_size = (5 + body_len) as u32;
                     let mut hdr = [0u8; 16];
                     put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, dts_ms);
-                    hdr[11..16].copy_from_slice(&[0x80 | (frame_type << 4) | 0x03, b'a', b'v', b'0', b'1']);
+                    hdr[11..16].copy_from_slice(&[
+                        0x80 | (frame_type << 4) | 0x03,
+                        b'a',
+                        b'v',
+                        b'0',
+                        b'1',
+                    ]);
                     out.push(Bytes::copy_from_slice(&hdr));
                     for u in units.iter() {
                         out.push(u.clone());

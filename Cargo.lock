@@ -5217,7 +5217,9 @@ dependencies = [
 name = "xiu-codec"
 version = "0.1.0"
 dependencies = [
+ "audiopus",
  "bytes",
+ "fdk-aac",
  "smallvec",
 ]
 
@@ -5283,21 +5285,21 @@ dependencies = [
 name = "xwebrtc"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "audiopus",
- "byteorder",
+ "base64",
  "bytes",
- "bytesio",
  "commonlib",
- "failure",
  "fdk-aac",
  "http 1.4.0",
- "indexmap",
  "log",
- "streamhub",
+ "parking_lot",
+ "rand 0.10.0",
+ "rustls 0.23.37",
+ "smallvec",
  "tokio",
  "webrtc",
- "xflv",
+ "xiu-codec",
+ "xiu-core",
 ]
 
 [[package]]

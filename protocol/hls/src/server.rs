@@ -175,11 +175,7 @@ async fn handle_connection(
         if let Some(auth_val) = &state.auth {
             let stream_name = hls_path.key.stream().to_owned();
             if auth_val
-                .authenticate(
-                    &stream_name,
-                    &query_string.map(SecretCarrier::Query),
-                    true,
-                )
+                .authenticate(&stream_name, &query_string.map(SecretCarrier::Query), true)
                 .is_err()
             {
                 return response_unauthorized();
