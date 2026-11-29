@@ -16,6 +16,7 @@ pub struct TsMuxer {
     pat_continuity_counter: u8,
     pmt_continuity_counter: u8,
     h264_h265_with_aud: bool,
+    has_emitted_pat: bool,
     pid: u16,
     pat_period: i64,
     pcr_period: i64,
@@ -39,6 +40,7 @@ impl TsMuxer {
             pat_continuity_counter: 0,
             pmt_continuity_counter: 0,
             h264_h265_with_aud: false,
+            has_emitted_pat: false,
             pid: 0x0100,
             pat_period: 0,
             pcr_period: 80 * 90,
@@ -51,6 +53,7 @@ impl TsMuxer {
     }
 
     pub fn reset(&mut self) {
+        self.has_emitted_pat = false;
         self.pat_period = 0;
         self.pcr_period = 80 * 90;
         self.pcr_clock = 0;
@@ -87,6 +90,7 @@ impl TsMuxer {
                 && (cur_pmt.pcr_pid != cur_stream.pid))
         {
             cur_pmt.pcr_pid = cur_stream.pid;
+            self.has_emitted_pat = false;
             self.pat_period = 0;
         }
 
@@ -97,13 +101,15 @@ impl TsMuxer {
         cur_stream.pts = pts;
         cur_stream.dts = dts;
 
-        if (flags & define::MPEG_FLAG_IDR_FRAME) > 0 {
+        let is_idr = (flags & define::MPEG_FLAG_IDR_FRAME) > 0;
+        if is_idr {
             cur_stream.data_alignment_indicator = 1; // idr frame
         } else {
             cur_stream.data_alignment_indicator = 0; // idr frame
         }
 
-        if 0 == self.pat_period || (self.pat_period + define::PAT_PERIOD) <= dts {
+        if !self.has_emitted_pat || is_idr || (self.pat_period + define::PAT_PERIOD) <= dts {
+            self.has_emitted_pat = true;
             self.pat_period = dts;
             let pat_data = pat::PatMuxer::new().write(self.pat.clone())?;
 

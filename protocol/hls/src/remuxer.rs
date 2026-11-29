@@ -238,7 +238,8 @@ struct StreamSegmenter {
     key: StreamKey,
     hub: Arc<Hub>,
     ts_muxer: TsMuxer,
-    video_pid: u16,
+    video_pid: Option<u16>,
+    video_codec: Option<VideoCodec>,
     audio_pid: u16,
     m3u8: M3u8,
     video_cfg: Option<Arc<VideoCodecConfig>>,
@@ -264,7 +265,6 @@ impl StreamSegmenter {
     ) -> Result<Self, MediaError> {
         let mut ts_muxer = TsMuxer::new();
         let audio_pid = ts_muxer.add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())?;
-        let video_pid = ts_muxer.add_stream(epsi_stream_type::PSI_STREAM_H264, BytesMut::new())?;
 
         let fragment_secs = cfg.fragment.unwrap_or(2).max(1);
         let aof_ratio = cfg.aof_ratio.unwrap_or(5).max(1);
@@ -274,7 +274,8 @@ impl StreamSegmenter {
             key,
             hub,
             ts_muxer,
-            video_pid,
+            video_pid: None,
+            video_codec: None,
             audio_pid,
             m3u8,
             video_cfg: None,
@@ -289,6 +290,24 @@ impl StreamSegmenter {
             stream_closed: false,
             state,
         })
+    }
+
+    fn ensure_video_pid(&mut self, codec: VideoCodec) -> Result<Option<u16>, MediaError> {
+        if self.video_codec == Some(codec) {
+            return Ok(self.video_pid);
+        }
+        if self.video_pid.is_some() {
+            return Ok(None);
+        }
+        let stream_type = match codec {
+            VideoCodec::H264 => epsi_stream_type::PSI_STREAM_H264,
+            VideoCodec::H265 => epsi_stream_type::PSI_STREAM_H265,
+            _ => return Ok(None),
+        };
+        let pid = self.ts_muxer.add_stream(stream_type, BytesMut::new())?;
+        self.video_pid = Some(pid);
+        self.video_codec = Some(codec);
+        Ok(Some(pid))
     }
 
     async fn run(
@@ -315,6 +334,17 @@ impl StreamSegmenter {
                 batch = reader.next_batch(32) => {
                     match batch {
                         ReadBatch::TracksUpdated(cat) => {
+                            if let Some(vcfg) = cat.video.as_deref() {
+                                match vcfg {
+                                    VideoCodecConfig::H264 { .. } => {
+                                        let _ = self.ensure_video_pid(VideoCodec::H264)?;
+                                    }
+                                    VideoCodecConfig::H265 { .. } => {
+                                        let _ = self.ensure_video_pid(VideoCodec::H265)?;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             self.video_cfg = cat.video.clone();
                             self.audio_cfg = cat.audio.clone();
                         }
@@ -339,11 +369,14 @@ impl StreamSegmenter {
     async fn process_frame(&mut self, frame: &MediaFrame, skipped: bool) -> Result<(), MediaError> {
         match &frame.payload {
             FramePayload::Video {
-                codec: VideoCodec::H264,
+                codec: codec @ (VideoCodec::H264 | VideoCodec::H265),
                 is_keyframe,
                 units,
                 ..
             } => {
+                let Some(video_pid) = self.ensure_video_pid(*codec)? else {
+                    return Ok(());
+                };
                 self.has_seen_video = true;
                 if *is_keyframe && self.has_packets_in_seg {
                     let seg_start = self.seg_start_dts_us.unwrap_or(frame.dts_us);
@@ -358,29 +391,62 @@ impl StreamSegmenter {
                     }
                 }
 
-                let mut payload = BytesMut::with_capacity(frame.byte_len() + 64);
-                if *is_keyframe {
-                    let has_inline_sps_pps = units.iter().any(|u| {
-                        let t = u.first().map(|b| b & 0x1f).unwrap_or(0);
-                        t == 7 || t == 8
-                    });
-                    if !has_inline_sps_pps {
-                        if let Some(VideoCodecConfig::H264 { sps, pps, .. }) =
-                            self.video_cfg.as_deref()
-                        {
+                let mut payload = BytesMut::with_capacity(frame.byte_len() + 96);
+                match codec {
+                    VideoCodec::H264 => {
+                        if *is_keyframe {
+                            let has_inline_sps_pps = units.iter().any(|u| {
+                                let t = u.first().map(|b| b & 0x1f).unwrap_or(0);
+                                t == 7 || t == 8
+                            });
+                            if !has_inline_sps_pps {
+                                if let Some(VideoCodecConfig::H264 { sps, pps, .. }) =
+                                    self.video_cfg.as_deref()
+                                {
+                                    payload.extend_from_slice(&[0, 0, 0, 1]);
+                                    payload.extend_from_slice(sps);
+                                    payload.extend_from_slice(&[0, 0, 0, 1]);
+                                    payload.extend_from_slice(pps);
+                                }
+                            }
+                        }
+                        for u in units.iter() {
+                            if u.is_empty() || (u[0] & 0x1f) == 9 {
+                                continue;
+                            }
                             payload.extend_from_slice(&[0, 0, 0, 1]);
-                            payload.extend_from_slice(sps);
-                            payload.extend_from_slice(&[0, 0, 0, 1]);
-                            payload.extend_from_slice(pps);
+                            payload.extend_from_slice(u);
                         }
                     }
-                }
-                for u in units.iter() {
-                    if u.is_empty() || (u[0] & 0x1f) == 9 {
-                        continue;
+                    VideoCodec::H265 => {
+                        if *is_keyframe {
+                            let has_inline_params = units.iter().any(|u| {
+                                matches!(u.first().map(|b| (b >> 1) & 0x3f), Some(32..=34))
+                            });
+                            if !has_inline_params {
+                                if let Some(VideoCodecConfig::H265 { vps, sps, pps, .. }) =
+                                    self.video_cfg.as_deref()
+                                {
+                                    if !vps.is_empty() {
+                                        payload.extend_from_slice(&[0, 0, 0, 1]);
+                                        payload.extend_from_slice(vps);
+                                    }
+                                    payload.extend_from_slice(&[0, 0, 0, 1]);
+                                    payload.extend_from_slice(sps);
+                                    payload.extend_from_slice(&[0, 0, 0, 1]);
+                                    payload.extend_from_slice(pps);
+                                }
+                            }
+                        }
+                        for u in units.iter() {
+                            if u.is_empty() || ((u[0] >> 1) & 0x3f) == 35 {
+                                continue;
+                            }
+                            payload.extend_from_slice(&[0, 0, 0, 1]);
+                            payload.extend_from_slice(u);
+                        }
                     }
-                    payload.extend_from_slice(&[0, 0, 0, 1]);
-                    payload.extend_from_slice(u);
+                    _ => unreachable!(),
                 }
                 if payload.is_empty() {
                     return Ok(());
@@ -394,7 +460,7 @@ impl StreamSegmenter {
                 self.last_dts_us = frame.dts_us;
                 self.has_packets_in_seg = true;
                 self.ts_muxer
-                    .write(self.video_pid, pts_90k, dts_90k, flags, payload)?;
+                    .write(video_pid, pts_90k, dts_90k, flags, payload)?;
             }
             FramePayload::Audio {
                 codec: AudioCodec::Aac,

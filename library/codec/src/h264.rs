@@ -2,17 +2,31 @@
 
 use bytes::Bytes;
 
-struct RbspBitReader<'a> {
+pub(crate) fn unescape_rbsp(nalu_payload: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nalu_payload.len());
+    let mut zeros = 0usize;
+    for &b in nalu_payload {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    rbsp
+}
+
+pub(crate) struct RbspBitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> RbspBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn read_bit(&mut self) -> Option<u8> {
+    pub(crate) fn read_bit(&mut self) -> Option<u8> {
         let byte_idx = self.bit_pos >> 3;
         if byte_idx >= self.data.len() {
             return None;
@@ -22,7 +36,7 @@ impl<'a> RbspBitReader<'a> {
         Some((self.data[byte_idx] >> shift) & 1)
     }
 
-    fn read_bits(&mut self, count: u8) -> Option<u32> {
+    pub(crate) fn read_bits(&mut self, count: u8) -> Option<u32> {
         let mut val = 0u32;
         for _ in 0..count {
             val = (val << 1) | u32::from(self.read_bit()?);
@@ -30,7 +44,16 @@ impl<'a> RbspBitReader<'a> {
         Some(val)
     }
 
-    fn read_ue(&mut self) -> Option<u32> {
+    pub(crate) fn skip_bits(&mut self, count: usize) -> Option<()> {
+        let end = self.bit_pos.checked_add(count)?;
+        if end > self.data.len().checked_mul(8)? {
+            return None;
+        }
+        self.bit_pos = end;
+        Some(())
+    }
+
+    pub(crate) fn read_ue(&mut self) -> Option<u32> {
         let mut lz = 0u8;
         while self.read_bit()? == 0 {
             lz += 1;
@@ -45,7 +68,7 @@ impl<'a> RbspBitReader<'a> {
         }
     }
 
-    fn read_se(&mut self) -> Option<i32> {
+    pub(crate) fn read_se(&mut self) -> Option<i32> {
         let v = self.read_ue()?;
         let mag = (v.saturating_add(1) >> 1) as i32;
         Some(if (v & 1) != 0 { mag } else { -mag })
@@ -85,16 +108,7 @@ fn parse_sps_dimensions_inner(mut sps: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
 
-    let mut rbsp = Vec::with_capacity(sps.len() - 1);
-    let mut zeros = 0usize;
-    for &b in &sps[1..] {
-        if zeros == 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        rbsp.push(b);
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-    }
+    let rbsp = unescape_rbsp(&sps[1..]);
 
     let mut r = RbspBitReader::new(&rbsp);
     let profile_idc = r.read_bits(8)? as u8;

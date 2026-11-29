@@ -1,6 +1,7 @@
 //! Pure-Rust ISO/IEC 14496-3 AudioSpecificConfig and ADTS framing utilities.
 
 use bytes::{Bytes, BytesMut};
+use smallvec::SmallVec;
 
 pub const AAC_SAMPLE_RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
@@ -11,6 +12,14 @@ pub const AAC_SAMPLE_RATES: [u32; 13] = [
 pub enum AacError {
     UnsupportedConfig,
     FrameTooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdtsFrame {
+    pub asc: Bytes,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub raw_aac: Bytes,
 }
 
 /// Parses `(sample_rate, channels)` from an AudioSpecificConfig, returning `None` if `channelConfiguration == 0`.
@@ -118,6 +127,56 @@ pub fn adts_frame(config: &[u8], frame: &[u8]) -> Result<BytesMut, AacError> {
     Ok(output)
 }
 
+/// Zero-copy split and parse of one or more concatenated ADTS frames within a single PES packet.
+/// Supports both 7-byte (`protection_absent == 1`) and 9-byte CRC (`protection_absent == 0`) headers.
+pub fn parse_adts_frames(data: &Bytes) -> SmallVec<[AdtsFrame; 4]> {
+    let mut frames = SmallVec::new();
+    let buf = data.as_ref();
+    let mut off = 0;
+    while off + 7 <= buf.len() {
+        if buf[off] != 0xFF || (buf[off + 1] & 0xF6) != 0xF0 {
+            break;
+        }
+        let protection_absent = (buf[off + 1] & 0x01) != 0;
+        let hdr_len = if protection_absent { 7 } else { 9 };
+        let b2 = buf[off + 2];
+        let b3 = buf[off + 3];
+        let b4 = buf[off + 4];
+        let b5 = buf[off + 5];
+
+        let audio_object_type = u16::from((b2 >> 6) & 0x03) + 1;
+        let freq_idx = ((b2 >> 2) & 0x0F) as usize;
+        let Some(&sample_rate) = AAC_SAMPLE_RATES.get(freq_idx) else {
+            break;
+        };
+        let ch_cfg = ((b2 & 0x01) << 2) | (b3 >> 6);
+        let channels = match ch_cfg {
+            1..=6 => ch_cfg,
+            7 => 8,
+            _ => break,
+        };
+
+        let frame_len =
+            (usize::from(b3 & 0x03) << 11) | (usize::from(b4) << 3) | usize::from(b5 >> 5);
+        if frame_len <= hdr_len || off + frame_len > buf.len() {
+            break;
+        }
+
+        let asc_bits =
+            (audio_object_type << 11) | ((freq_idx as u16) << 7) | (u16::from(ch_cfg) << 3);
+        let asc = Bytes::copy_from_slice(&asc_bits.to_be_bytes());
+        let raw_aac = data.slice(off + hdr_len..off + frame_len);
+        frames.push(AdtsFrame {
+            asc,
+            sample_rate,
+            channels,
+            raw_aac,
+        });
+        off += frame_len;
+    }
+    frames
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +200,55 @@ mod tests {
             adts_frame(&[0x11, 0x90], &[0; 8185]),
             Err(AacError::FrameTooLarge)
         );
+    }
+
+    #[test]
+    fn parse_multi_frame_adts_and_crc_headers() {
+        let asc_48k_stereo = aac_lc_audio_specific_config(48_000, 2).unwrap();
+        let f1 = adts_frame(&asc_48k_stereo, &[0xAA, 0xBB, 0xCC]).unwrap();
+
+        // Build a 9-byte CRC ADTS frame (44.1 kHz mono: freq_idx = 4, ch_cfg = 1, total len = 9 + 4 = 13)
+        let crc_frame: [u8; 13] = [
+            0xFF,
+            0xF0, // protection_absent = 0 -> 9-byte header
+            (1 << 6) | (4 << 2),
+            (1 << 6),
+            (13 >> 3) as u8,
+            ((13 & 7) << 5) as u8 | 0x1F,
+            0xFC,
+            0xBE,
+            0xEF, // 16-bit CRC
+            0x10,
+            0x20,
+            0x30,
+            0x40,
+        ];
+
+        let f3 = adts_frame(&asc_48k_stereo, &[0xDD, 0xEE]).unwrap();
+
+        let mut combined = BytesMut::new();
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&crc_frame);
+        combined.extend_from_slice(&f3);
+        let payload = combined.freeze();
+
+        let parsed = parse_adts_frames(&payload);
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].asc, asc_48k_stereo);
+        assert_eq!(parsed[0].sample_rate, 48_000);
+        assert_eq!(parsed[0].channels, 2);
+        assert_eq!(parsed[0].raw_aac.as_ref(), &[0xAA, 0xBB, 0xCC]);
+
+        assert_eq!(
+            parsed[1].asc,
+            aac_lc_audio_specific_config(44_100, 1).unwrap()
+        );
+        assert_eq!(parsed[1].sample_rate, 44_100);
+        assert_eq!(parsed[1].channels, 1);
+        assert_eq!(parsed[1].raw_aac.as_ref(), &[0x10, 0x20, 0x30, 0x40]);
+
+        assert_eq!(parsed[2].asc, asc_48k_stereo);
+        assert_eq!(parsed[2].raw_aac.as_ref(), &[0xDD, 0xEE]);
     }
 }
