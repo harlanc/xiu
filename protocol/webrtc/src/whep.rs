@@ -6,10 +6,7 @@ use parking_lot::Mutex;
 use rand::RngExt;
 use smallvec::SmallVec;
 use tokio::sync::watch;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS};
-use webrtc::api::APIBuilder;
-use webrtc::interceptor::registry::Registry;
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS};
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -28,8 +25,8 @@ use xiu_core::media::{
 use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 
 use crate::errors::WebRTCError;
-use crate::install_default_crypto_provider;
 use crate::rtp::WebRtcRtpPacketizer;
+use crate::{build_webrtc_api, install_default_crypto_provider};
 
 const WHEP_LAG_POLICY: LagPolicy = LagPolicy::RealTime {
     max_lag_frames: 120,
@@ -113,13 +110,7 @@ pub async fn start_whep(
         probe_reader
     };
 
-    let mut media_engine = MediaEngine::default();
-    media_engine.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
-    let api = APIBuilder::new()
-        .with_media_engine(media_engine)
-        .with_interceptor_registry(registry)
-        .build();
+    let api = build_webrtc_api(&offer)?;
 
     let peer_connection = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
 

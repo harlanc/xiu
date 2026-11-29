@@ -604,3 +604,132 @@ async fn rtmp_aac_source_to_whep_triggers_shared_opus_bridge_and_decodes_cleanly
     pub_task.abort();
     drop(guard);
 }
+
+#[tokio::test]
+async fn whip_negotiates_main_profile_h264_includes_loopback_and_accepts_trickle_patch() {
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+    // 1. Embedded index.html & whep.js fallback must work out of the box without manual file copy.
+    for path in ["/", "/whep.js"] {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for {path}, got: {}",
+            text.lines().next().unwrap_or("")
+        );
+    }
+
+    // 2. OBS-like WHIP SDP offer: H.264 Main Profile (4d401f) ONLY, zero initial candidates,
+    //    sent with `Expect: 100-continue` (libcurl behavior for >1KB SDP bodies).
+    let offer_sdp = concat!(
+        "v=0\r\n",
+        "o=- 42 2 IN IP4 127.0.0.1\r\n",
+        "s=-\r\n",
+        "t=0 0\r\n",
+        "a=group:BUNDLE 0 1\r\n",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:0\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:obs1\r\n",
+        "a=ice-pwd:obspassword12345678901234\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:111 opus/48000/2\r\n",
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:1\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:obs1\r\n",
+        "a=ice-pwd:obspassword12345678901234\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:96 H264/90000\r\n",
+        "a=fmtp:96 packetization-mode=1;profile-level-id=4d401f;level-asymmetry-allowed=1\r\n",
+    );
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let hdrs = format!(
+        "POST /whip?app=live&stream=obs_main HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/sdp\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        offer_sdp.len()
+    );
+    sock.write_all(hdrs.as_bytes()).await.unwrap();
+
+    let mut cont_buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut cont_buf))
+        .await
+        .expect("server must reply 100 Continue immediately")
+        .unwrap();
+    let cont_str = std::str::from_utf8(&cont_buf[..n]).unwrap();
+    assert!(
+        cont_str.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+        "expected 100 Continue, got: {cont_str:?}"
+    );
+
+    sock.write_all(offer_sdp.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let resp = String::from_utf8(raw).unwrap();
+    let (resp_hdrs, answer_sdp) = resp.split_once("\r\n\r\n").unwrap();
+    assert!(
+        resp_hdrs.starts_with("HTTP/1.1 201 Created"),
+        "expected 201 Created, got: {resp_hdrs}"
+    );
+    let location = resp_hdrs
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("location")
+                .then(|| v.trim().to_owned())
+        })
+        .expect("Location header missing");
+
+    // Verify video m-line was accepted (port != 0), DTLS role is passive, and 127.0.0.1 host candidate is present.
+    assert!(
+        answer_sdp.contains("m=video 9 "),
+        "Main Profile H.264 must not be rejected with port 0:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains("a=setup:passive"),
+        "WHIP answer should use a=setup:passive:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains(" 127.0.0.1 "),
+        "WHIP answer must include 127.0.0.1 loopback candidate:\n{answer_sdp}"
+    );
+
+    // 3. Trickle ICE PATCH to Location must return 204 No Content and apply candidate.
+    let trickle_frag = concat!(
+        "a=ice-ufrag:obs1\r\n",
+        "a=ice-pwd:obspassword12345678901234\r\n",
+        "m=audio 9 RTP/AVP 0\r\n",
+        "a=mid:0\r\n",
+        "a=candidate:1 1 udp 2122260223 127.0.0.1 54321 typ host\r\n",
+        "a=end-of-candidates\r\n",
+    );
+    let mut patch_sock = TcpStream::connect(addr).await.unwrap();
+    let patch_req = format!(
+        "PATCH {location} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/trickle-ice-sdpfrag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{trickle_frag}",
+        trickle_frag.len()
+    );
+    patch_sock.write_all(patch_req.as_bytes()).await.unwrap();
+    let mut patch_raw = Vec::new();
+    patch_sock.read_to_end(&mut patch_raw).await.unwrap();
+    let patch_resp = String::from_utf8(patch_raw).unwrap();
+    assert!(
+        patch_resp.starts_with("HTTP/1.1 204 No Content"),
+        "expected 204 No Content for Trickle ICE PATCH, got: {patch_resp}"
+    );
+
+    assert_eq!(http_delete(addr, &location).await, 200);
+}

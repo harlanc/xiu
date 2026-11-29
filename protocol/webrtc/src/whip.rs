@@ -4,10 +4,6 @@ use std::time::Duration;
 use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::APIBuilder;
-use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -27,8 +23,8 @@ use xiu_core::media::{
 use xiu_core::ring::{GopRingBuffer, DEFAULT_RING_CAPACITY};
 
 use crate::errors::WebRTCError;
-use crate::install_default_crypto_provider;
 use crate::rtp::{H264RtpDepacketizer, H265RtpDepacketizer};
+use crate::{build_webrtc_api, install_default_crypto_provider};
 
 pub struct WhipHandle {
     pub peer_connection: Arc<RTCPeerConnection>,
@@ -175,13 +171,7 @@ pub async fn start_whip(
         });
     }
 
-    let mut media_engine = MediaEngine::default();
-    media_engine.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
-    let api = APIBuilder::new()
-        .with_media_engine(media_engine)
-        .with_interceptor_registry(registry)
-        .build();
+    let api = build_webrtc_api(&offer)?;
 
     let peer_connection = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
 

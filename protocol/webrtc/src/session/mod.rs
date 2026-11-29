@@ -11,7 +11,9 @@ use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
 
 use xiu_core::hub::{Hub, HubError};
 use xiu_core::media::StreamKey;
@@ -23,6 +25,8 @@ use crate::whip::{start_whip, WhipHandle};
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_SDP_BODY_BYTES: usize = 256 * 1024;
+const EMBEDDED_INDEX_HTML: &str = include_str!("../clients/index.html");
+const EMBEDDED_WHEP_JS: &str = include_str!("../clients/whep.js");
 
 pub enum ActiveWebRtcSession {
     Whip(Arc<WhipHandle>),
@@ -30,6 +34,13 @@ pub enum ActiveWebRtcSession {
 }
 
 impl ActiveWebRtcSession {
+    pub fn peer_connection(&self) -> Arc<RTCPeerConnection> {
+        match self {
+            Self::Whip(h) => Arc::clone(&h.peer_connection),
+            Self::Whep(h) => Arc::clone(&h.peer_connection),
+        }
+    }
+
     pub async fn close(self) {
         match self {
             Self::Whip(h) => h.close().await,
@@ -74,7 +85,7 @@ pub async fn handle_http_connection(
     let _ = tcp_stream.set_nodelay(true);
     let (mut read_half, mut write_half) = tcp_stream.into_split();
 
-    let req = read_http_request(&mut read_half).await?;
+    let req = read_http_request(&mut read_half, &mut write_half).await?;
     let method = req.method.as_str();
 
     if method.eq_ignore_ascii_case("OPTIONS") {
@@ -88,6 +99,24 @@ pub async fn handle_http_connection(
     }
 
     if method.eq_ignore_ascii_case("PATCH") {
+        if let Some(sid) = extract_session_id(&req) {
+            let pc = sessions.lock().get(&sid).map(|s| s.peer_connection());
+            let Some(pc) = pc else {
+                write_http_response(&mut write_half, StatusCode::NOT_FOUND, &[], "not found")
+                    .await?;
+                return Ok(());
+            };
+            apply_trickle_ice_candidates(&pc, &req.body).await;
+            let etag = format!("\"{sid}\"");
+            write_http_response(
+                &mut write_half,
+                StatusCode::NO_CONTENT,
+                &[("ETag", etag.as_str())],
+                "",
+            )
+            .await?;
+            return Ok(());
+        }
         write_http_response(&mut write_half, StatusCode::NO_CONTENT, &[], "").await?;
         return Ok(());
     }
@@ -291,14 +320,47 @@ fn extract_session_id(req: &ParsedSignalingRequest) -> Option<String> {
         .map(str::to_owned)
 }
 
+async fn apply_trickle_ice_candidates(pc: &RTCPeerConnection, sdp_frag: &str) {
+    let mut current_mid: Option<String> = None;
+    for raw_line in sdp_frag.lines() {
+        let line = raw_line.trim();
+        if let Some(mid) = line.strip_prefix("a=mid:") {
+            current_mid = Some(mid.trim().to_owned());
+            continue;
+        }
+        let cand_line = line
+            .strip_prefix("a=candidate:")
+            .map(|rest| format!("candidate:{rest}"))
+            .or_else(|| line.starts_with("candidate:").then(|| line.to_owned()));
+        if let Some(candidate) = cand_line {
+            let init = RTCIceCandidateInit {
+                candidate,
+                sdp_mid: current_mid.clone(),
+                ..Default::default()
+            };
+            if let Err(err) = pc.add_ice_candidate(init).await {
+                log::debug!("webrtc trickle ice candidate ignored: {err}");
+            }
+        }
+    }
+}
+
 async fn serve_static_asset(
     write_half: &mut OwnedWriteHalf,
     path: &str,
 ) -> Result<(), WebRTCError> {
-    let (file_name, content_type) = match path {
-        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8"),
-        "/whip.js" => ("whip.js", "application/javascript; charset=utf-8"),
-        "/whep.js" => ("whep.js", "application/javascript; charset=utf-8"),
+    let (file_name, content_type, fallback) = match path {
+        "/" | "/index.html" => (
+            "index.html",
+            "text/html; charset=utf-8",
+            Some(EMBEDDED_INDEX_HTML),
+        ),
+        "/whip.js" => ("whip.js", "application/javascript; charset=utf-8", None),
+        "/whep.js" => (
+            "whep.js",
+            "application/javascript; charset=utf-8",
+            Some(EMBEDDED_WHEP_JS),
+        ),
         _ => {
             write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await?;
             return Ok(());
@@ -321,12 +383,24 @@ async fn serve_static_asset(
             )
             .await
         }
-        Err(_) => write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await,
+        Err(_) => match fallback {
+            Some(body) => {
+                write_http_response(
+                    write_half,
+                    StatusCode::OK,
+                    &[("Content-Type", content_type)],
+                    body,
+                )
+                .await
+            }
+            None => write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await,
+        },
     }
 }
 
 async fn read_http_request(
     read_half: &mut OwnedReadHalf,
+    write_half: &mut OwnedWriteHalf,
 ) -> Result<ParsedSignalingRequest, WebRTCError> {
     let mut buf = Vec::with_capacity(2048);
     let mut scratch = [0u8; 2048];
@@ -363,6 +437,7 @@ async fn read_http_request(
 
         let mut content_length = 0usize;
         let mut auth_header = None;
+        let mut expect_continue = false;
         for line in lines {
             if line.is_empty() {
                 break;
@@ -376,12 +451,22 @@ async fn read_http_request(
                         .map_err(|_| WebRTCError::BadRequest("invalid content-length"))?;
                 } else if k.eq_ignore_ascii_case("authorization") {
                     auth_header = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")
+                {
+                    expect_continue = true;
                 }
             }
         }
 
         if content_length > MAX_SDP_BODY_BYTES {
             return Err(WebRTCError::BadRequest("sdp body too large"));
+        }
+
+        if expect_continue && buf.len() < header_end + content_length {
+            write_half
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await?;
+            write_half.flush().await?;
         }
 
         let total_needed = header_end + content_length;
