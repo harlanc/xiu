@@ -1,0 +1,35 @@
+[package]
+name = "xsrt"
+description = "Pure Safe Rust Live SRT protocol library for xiu."
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
+
+[dependencies]
+aes = "0.8"
+bitflags = "2"
+bytes = "1.11.1"
+cipher = "0.4"
+ctr = "0.9"
+hmac = "0.12"
+log = "0.4"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+smallvec = "1.15.1"
+thiserror = "2"
+tokio = { version = "1.49.0", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+xiu-codec = { path = "../../library/codec/", default-features = false }
+xiu-core = { path = "../../library/core/" }

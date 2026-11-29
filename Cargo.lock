@@ -4968,6 +4968,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "xsrt"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "bitflags 2.11.0",
+ "bytes",
+ "cipher",
+ "ctr",
+ "hmac",
+ "log",
+ "rand 0.10.0",
+ "serde",
+ "sha1",
+ "smallvec",
+ "thiserror 2.0.18",
+ "tokio",
+ "xiu-codec",
+ "xiu-core",
+]
+
+[[package]]
 name = "xwebrtc"
 version = "0.1.0"
 dependencies = [
