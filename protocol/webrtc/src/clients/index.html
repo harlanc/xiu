@@ -90,7 +90,7 @@
         <label for="stream-name">Stream Name:</label>
         <input type="text" id="stream-name" name="stream-name" value="test"><br>
         <label for="token">Token:</label>
-        <input type="text" id="token" name="token" value="123">
+        <input type="text" id="token" name="token" value="">
         <label for="use-header">Use Authorization header:</label>
         <input type="checkbox" id="use-header" name="use-header">
         <br><br>
@@ -129,7 +129,7 @@
             //Create whep client
             const whep = new WHEPClient();
 
-            const url = location.origin + "/whep?app=" + appName + "&stream=" + streamName + (!useHeader ? "&token=" + token : "");
+            const url = location.origin + "/whep?app=" + appName + "&stream=" + streamName + (!useHeader && token ? "&token=" + encodeURIComponent(token) : "");
             //const token = ""
 
             //Start viewing
