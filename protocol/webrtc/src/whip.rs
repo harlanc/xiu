@@ -280,7 +280,7 @@ async fn run_whip_remote_track(
     let mime = cap.mime_type.to_ascii_lowercase();
     let clock_rate = cap.clock_rate;
 
-    if mime.starts_with("video/") {
+    if mime == "video/h264" || mime == "video/h265" || mime == "video/hevc" {
         let media_ssrc = track.ssrc();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;

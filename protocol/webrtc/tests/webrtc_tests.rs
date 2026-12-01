@@ -733,3 +733,93 @@ async fn whip_negotiates_main_profile_h264_includes_loopback_and_accepts_trickle
 
     assert_eq!(http_delete(addr, &location).await, 200);
 }
+
+#[tokio::test]
+async fn whip_chrome_offer_with_av1_vp8_vp9_negotiates_h264_and_opus() {
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+    // Simulates a Chrome 121+ getDisplayMedia/getUserMedia WHIP SDP offer that lists
+    // VP8, VP9, and AV1 (with RTX) ahead of H.264, plus RED and G722 on audio.
+    let offer_sdp = concat!(
+        "v=0\r\n",
+        "o=- 7234567890123456789 2 IN IP4 127.0.0.1\r\n",
+        "s=-\r\n",
+        "t=0 0\r\n",
+        "a=group:BUNDLE 0 1\r\n",
+        "a=msid-semantic: WMS chrome-screen\r\n",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:0\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:chr1\r\n",
+        "a=ice-pwd:chromepassword123456789012\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:111 opus/48000/2\r\n",
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n",
+        "a=rtpmap:63 red/48000/2\r\n",
+        "a=fmtp:63 111/111\r\n",
+        "a=rtpmap:9 G722/8000\r\n",
+        "a=rtpmap:0 PCMU/8000\r\n",
+        "a=rtpmap:8 PCMA/8000\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 45 46 102 103 108 109\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:1\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:chr1\r\n",
+        "a=ice-pwd:chromepassword123456789012\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:96 VP8/90000\r\n",
+        "a=rtpmap:97 rtx/90000\r\n",
+        "a=fmtp:97 apt=96\r\n",
+        "a=rtpmap:98 VP9/90000\r\n",
+        "a=fmtp:98 profile-id=0\r\n",
+        "a=rtpmap:99 rtx/90000\r\n",
+        "a=fmtp:99 apt=98\r\n",
+        "a=rtpmap:45 AV1/90000\r\n",
+        "a=fmtp:45 level-idx=5;profile=0;tier=0\r\n",
+        "a=rtpmap:46 rtx/90000\r\n",
+        "a=fmtp:46 apt=45\r\n",
+        "a=rtpmap:102 H264/90000\r\n",
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n",
+        "a=rtpmap:103 rtx/90000\r\n",
+        "a=fmtp:103 apt=102\r\n",
+        "a=rtpmap:108 H264/90000\r\n",
+        "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+        "a=rtpmap:109 rtx/90000\r\n",
+        "a=fmtp:109 apt=108\r\n",
+    );
+
+    let (status, location, answer_sdp) =
+        http_post_sdp(addr, "/whip?app=live&stream=chrome_screen", offer_sdp).await;
+    assert_eq!(status, 201, "WHIP offer with AV1/VP8/VP9 failed:\n{answer_sdp}");
+
+    assert!(
+        answer_sdp.contains("m=video 9 "),
+        "video m-line must be accepted:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains("m=audio 9 "),
+        "audio m-line must be accepted:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains("H264/90000"),
+        "answer must negotiate H.264:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains("opus/48000/2"),
+        "answer must negotiate Opus:\n{answer_sdp}"
+    );
+    for unsupported in ["AV1/90000", "VP8/90000", "VP9/90000", "G722/8000"] {
+        assert!(
+            !answer_sdp.contains(unsupported),
+            "answer must not advertise unsupported codec {unsupported}:\n{answer_sdp}"
+        );
+    }
+
+    assert_eq!(http_delete(addr, &location).await, 200);
+}
