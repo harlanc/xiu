@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "xiu"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "aws-config",

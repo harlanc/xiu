@@ -2,7 +2,12 @@
 name = "xiu-codec"
 description = "Stateless codec bitstream parsers, sequence header builders, and on-demand audio transcoders for xiu"
 version = "0.1.0"
+authors = ["HarlanC <wawacry@qq.com>"]
+repository = "https://github.com/harlanc/xiu"
 license = "MIT"
+readme = "README.md"
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+keywords = ["h264", "h265", "aac", "opus", "codec"]
 edition = "2021"
 
 [features]

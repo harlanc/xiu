@@ -7,7 +7,7 @@ repository = "https://github.com/harlanc/xiu"
 license = "MIT"
 readme = "README.md"
 categories = ["multimedia", "multimedia::video", "multimedia::audio"]
-keywords = ["rtmp", "rtsp", "webrtc", "hls", "httpflv"]
+keywords = ["rtmp", "rtsp", "webrtc", "srt", "hls", "httpflv"]
 edition = "2021"
 
 [dependencies]
@@ -29,6 +29,7 @@ httpflv = { version = "0.4.6", default-features = false }
 rtmp = { version = "0.6.6", default-features = false }
 xiu-core = "0.1.0"
 xrtsp = { version = "0.3.1", default-features = false }
+xsrt = { version = "0.1.0", default-features = false }
 xwebrtc = { version = "0.3.6", default-features = false }
 
 [features]
@@ -39,5 +40,6 @@ audio-transcode = [
     "httpflv/audio-transcode",
     "hls/audio-transcode",
     "xrtsp/audio-transcode",
+    "xsrt/audio-transcode",
     "xwebrtc/audio-transcode",
 ]

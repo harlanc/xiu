@@ -209,10 +209,18 @@ def replace_in_section(text: str, section: str, key: str, value: str) -> str:
     end = next_header.start() if next_header else len(text)
     body = text[match.end() : end]
     assignment = re.compile(rf'(?m)^(\s*{re.escape(key)}\s*=\s*)"[^"]*"(\s*(?:#.*)?$)')
-    if not assignment.search(body):
-        raise ReleaseError(f"missing string assignment {key!r} in [{section}]")
-    body = assignment.sub(rf'\g<1>"{value}"\2', body, count=1)
-    return text[: match.end()] + body + text[end:]
+    if assignment.search(body):
+        body = assignment.sub(rf'\g<1>"{value}"\2', body, count=1)
+        return text[: match.end()] + body + text[end:]
+
+    inline_table = re.compile(
+        rf'(?m)^(\s*{re.escape(key)}\s*=\s*\{{[^}}]*\bversion\s*=\s*)"[^"]*"([^}}]*\}}\s*(?:#.*)?$)'
+    )
+    if inline_table.search(body):
+        body = inline_table.sub(rf'\g<1>"{value}"\2', body, count=1)
+        return text[: match.end()] + body + text[end:]
+
+    raise ReleaseError(f"missing string or inline-table version assignment {key!r} in [{section}]")
 
 
 def update_manifest(path: Path, package: Package, versions: dict[str, str]) -> None:

@@ -1,2 +1,23 @@
-A rtsp library.
+# xrtsp
 
+Pure Rust RTSP server and client library for the [xiu](https://github.com/harlanc/xiu) live media server.
+
+## Overview
+
+`xrtsp` implements RTSP publishing, subscribing, and SDP/RTP/RTCP handling backed by `xiu-core`:
+
+- **Transport modes**: Both TCP (Interleaved) and UDP.
+- **Codecs**: H.264, H.265, AAC, and Opus.
+- **Cross-protocol conversion**: Seamless remuxing with RTMP, WebRTC, SRT, HTTP-FLV, and HLS.
+- **Optional audio transcoding** (`audio-transcode` feature, enabled by default).
+
+## Usage
+
+```toml
+[dependencies]
+xrtsp = "0.3"
+```
+
+## License
+
+MIT — see the [xiu repository](https://github.com/harlanc/xiu) for details.

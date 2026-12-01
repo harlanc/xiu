@@ -11,6 +11,8 @@
 [![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
 ![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
 [![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
+![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
+[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
 ![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
 [![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
 ![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
@@ -45,29 +47,42 @@ If you’re looking for a meeting recording API, consider checking out [Recall.a
 ## Overview
 
 
-Xiu is a simple,high performance and secure live media server written in pure Rust, it now supports popular live protocols like RTMP[cluster]/RTSP/WebRTC[Whip/Whep]/HLS/HTTP-FLV.
+Xiu is a simple, high-performance, and secure live media server written in pure Rust powered by a zero-copy microkernel. It supports popular live protocols including RTMP, RTSP, WebRTC (WHIP/WHEP), SRT, HLS, and HTTP-FLV, with seamless cross-protocol remuxing.
+
+## Protocol Conversion Matrix
+
+Rows are **input (ingest)** protocols and columns are **output (egress)** protocols. Powered by the zero-copy `xiu-core` microkernel, all ingest protocols can be remuxed to any egress protocol (with automatic on-demand Opus ↔ AAC audio transcoding when `audio-transcode` is enabled):
+
+| Input \ Output | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## Features
-- [x] Support multiple platforms(Linux/MacOS/Windows).
+- [x] Support multiple platforms (Linux/macOS/Windows).
 - [x] Support RTMP.
-   - [x] Support publishing or subscribing H.264/AAC streams.
-   - [x] Support GOP cache which can be configured in the configuration file.
-   - [x] Support protocol conversion from RTMP to HTTP-FLV/HLS.
-   - [x] Support cluster.
+  - [x] Support publishing or subscribing H.264/H.265/AAC streams.
+  - [x] Support GOP cache (zero-copy `GopRingBuffer`) for instant playback.
+  - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/HTTP-FLV/HLS.
+  - [x] Support cluster relay (static push & pull).
 - [x] Support RTSP.
-  - [x] Support publishing or subscribing H.265/H.264/AAC stream over both TCP(Interleaved) and UDP.
-  - [x] Support protocol conversion from RTSP to RTMP/HLS/HTTP-FLV.
-- [x] Support WebRTC(Whip/Whep).
-  - [x] Support publishing rtc stream using Whip.
-  - [x] Support subscribing rtc stream using Whep.
-  - [x] Support protocol conversion from WHIP to RTMP/HLS/HTTP-FLV.
-- [x] Support HTTP-FLV/HLS protocols(Transferred from RTMP/RTSP).
-- [x] Support configuring the service using command line or a configuration file.
-- [x] Support HTTP API/Notifications.
-  - [x] Support querying stream information.
-  - [x] Support notification of stream status.
-- [x] Support token authentications.
-- [x] Support recording live streams into HLS files(m3u8+ts).
+  - [x] Support publishing or subscribing H.265/H.264/AAC/Opus streams over both TCP (Interleaved) and UDP.
+  - [x] Support protocol conversion from RTSP to RTMP/WebRTC/SRT/HLS/HTTP-FLV.
+- [x] Support WebRTC (WHIP/WHEP).
+  - [x] Support publishing RTC streams using WHIP.
+  - [x] Support subscribing RTC streams using WHEP.
+  - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion to/from RTMP/RTSP/SRT/HLS/HTTP-FLV.
+- [x] Support SRT (Pure Safe Rust Live SRT).
+  - [x] Support publishing and subscribing MPEG-TS over SRT (Caller/Listener with StreamID routing).
+  - [x] Support AES encryption via passphrase (`pbkeylen`: 16/24/32) and configurable latency.
+  - [x] Support cross-protocol conversion to/from RTMP/RTSP/WebRTC/HTTP-FLV/HLS.
+- [x] Support HTTP-FLV/HLS protocols (on-demand and eager recording modes).
+- [x] Support configuring the service using command line or a v2 TOML configuration file.
+- [x] Support HTTP API and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
+- [x] Support token authentication.
+- [x] Support recording live streams into HLS files (m3u8 + ts).
 
 
 ## Contributors
