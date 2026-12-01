@@ -192,7 +192,7 @@ async fn send_ts_buffer(conn: &SrtConnection, ts_bytes: &[u8]) -> Result<usize, 
     Ok(sent)
 }
 
-async fn run_publish(args: ProbeArgs, conn: SrtConnection) -> Result<(), SrtError> {
+async fn run_publish(args: ProbeArgs, mut conn: SrtConnection) -> Result<(), SrtError> {
     let mut total_bytes = 0usize;
 
     if args.input == "-" || args.input == "stdin" {
@@ -220,20 +220,49 @@ async fn run_publish(args: ProbeArgs, conn: SrtConnection) -> Result<(), SrtErro
         });
 
         let mut staging = BytesMut::with_capacity(8192);
-        while let Some(chunk_res) = rx.recv().await {
-            let data = chunk_res?;
-            staging.extend_from_slice(&data);
-            while staging.len() >= conn.max_ts_payload_size {
-                let chunk = staging.split_to(conn.max_ts_payload_size).freeze();
-                total_bytes += chunk.len();
-                conn.send_data(conn.elapsed_us(), chunk).await?;
+        let mut peer_closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                incoming = conn.recv_data() => {
+                    if incoming.is_none() {
+                        peer_closed = true;
+                        break;
+                    }
+                }
+                chunk_opt = rx.recv() => {
+                    let Some(chunk_res) = chunk_opt else {
+                        break;
+                    };
+                    let data = chunk_res?;
+                    staging.extend_from_slice(&data);
+                    while staging.len() >= TS_PACKET_SIZE {
+                        let max_pkts = (conn.max_ts_payload_size / TS_PACKET_SIZE).max(1);
+                        let take_pkts = (staging.len() / TS_PACKET_SIZE).min(max_pkts);
+                        let chunk = staging.split_to(take_pkts * TS_PACKET_SIZE).freeze();
+                        total_bytes += chunk.len();
+                        match conn.send_data(conn.elapsed_us(), chunk).await {
+                            Ok(()) => {}
+                            Err(SrtError::ConnectionClosed) => {
+                                peer_closed = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if peer_closed {
+                        break;
+                    }
+                }
             }
         }
-        let rem = (staging.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
-        if rem > 0 {
-            let chunk = staging.split_to(rem).freeze();
-            total_bytes += chunk.len();
-            conn.send_data(conn.elapsed_us(), chunk).await?;
+        if !peer_closed {
+            let rem = (staging.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+            if rem > 0 {
+                let chunk = staging.split_to(rem).freeze();
+                total_bytes += chunk.len();
+                let _ = conn.send_data(conn.elapsed_us(), chunk).await;
+            }
         }
     } else if args.input == "synthetic" {
         // Valid 64x64 High Profile H.264 SPS + PPS + synthetic IDR/P slices + 48kHz Stereo AAC ADTS
@@ -348,8 +377,12 @@ async fn run_play(args: ProbeArgs, mut conn: SrtConnection) -> Result<(), SrtErr
         ts_bytes_total += chunk.len();
 
         if let Some(out) = &mut stdout {
-            out.write_all(&chunk)?;
-            out.flush()?;
+            if let Err(e) = out.write_all(&chunk).and_then(|()| out.flush()) {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(e.into());
+            }
         } else if let Some(file) = &mut out_file {
             file.write_all(&chunk)?;
         }

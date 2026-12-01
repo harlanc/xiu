@@ -30,6 +30,7 @@ httpflv = { path = "../../protocol/httpflv/", default-features = false }
 rtmp = { path = "../../protocol/rtmp/", default-features = false }
 xiu-core = { path = "../../library/core/" }
 xrtsp = { path = "../../protocol/rtsp/", default-features = false }
+xsrt = { path = "../../protocol/srt/", default-features = false }
 xwebrtc = { path = "../../protocol/webrtc/", default-features = false }
 
 [features]
@@ -40,8 +41,11 @@ audio-transcode = [
     "httpflv/audio-transcode",
     "hls/audio-transcode",
     "xrtsp/audio-transcode",
+    "xsrt/audio-transcode",
     "xwebrtc/audio-transcode",
 ]
 
 [dev-dependencies]
 bytes = "1.11.1"
+xiu-codec = { path = "../../library/codec/", default-features = false }
+xmpegts = { path = "../../library/container/mpegts/" }
