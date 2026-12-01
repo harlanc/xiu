@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.1.6] - 2026-12-01
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- feat(rtmp,hls,core): implement RTMP play/relay writev and dual-mode HLS
+
 ## [0.1.5] - 2026-10-17
 - Pr/versions (#184)
 - kick_stream (#180)

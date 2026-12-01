@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.7] - 2026-12-01
+- fix(webrtc): register only supported codecs to negotiate H.264/H.265 with browser offers (#196)
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- fix(webrtc): improve OBS WHIP/WHEP H.264 profile negotiation, loopback ICE, and 100-continue
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+- feat(webrtc,codec,core): implement WHIP/WHEP hub integration and on-demand audio bridges
+
 ## [0.3.6] - 2026-10-17
 - log ports from listeners' local addrs (#189)
 - Pr/versions (#184)

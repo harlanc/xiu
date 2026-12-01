@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.2] - 2026-12-01
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+- feat(webrtc,codec,core): implement WHIP/WHEP hub integration and on-demand audio bridges
+- refactor(core,codec): unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+- feat(rtsp): implement zero-copy RTP/RTSP hub integration and cross-protocol passthrough
+
 ## [0.3.1] - 2026-10-17
 - remove deprecated calls (#186)
 - log ports from listeners' local addrs (#189)

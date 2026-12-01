@@ -1,6 +1,6 @@
 [package]
 name = "bytesio"
-version = "0.3.5"
+version = "0.3.6"
 authors = ["HarlanC <wawacry@qq.com>"]
 edition = "2021"
 description = "In-memory byte and bit buffer readers/writers for xiu."

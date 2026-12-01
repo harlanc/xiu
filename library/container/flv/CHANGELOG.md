@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.6] - 2026-12-01
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+- feat(webrtc,codec,core): implement WHIP/WHEP hub integration and on-demand audio bridges
+- refactor(core,codec): unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+
 ## [0.4.5] - 2026-10-17
 - add STRICT_ARRAY support (#183)
 - Pr/versions (#184)

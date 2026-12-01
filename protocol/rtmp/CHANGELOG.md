@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.7] - 2026-12-01
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+- feat(webrtc,codec,core): implement WHIP/WHEP hub integration and on-demand audio bridges
+- refactor(core,codec): unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+- feat(rtmp,hls,core): implement RTMP play/relay writev and dual-mode HLS
+- feat(core,rtmp,httpflv): implement microkernel and RTMP-to-HTTP-FLV slice
+
 ## [0.6.6] - 2026-10-17
 - log ports from listeners' local addrs (#189)
 - fix GOP cache memory leak for audio-only streams (#191)

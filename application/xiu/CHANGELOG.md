@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.15.0] - 2026-12-01
+- fix(release): limit xiu crate keywords to 5 for crates.io
+- fix(release): avoid trailing blank line in new CHANGELOGs
+- fix(webrtc): register only supported codecs to negotiate H.264/H.265 with browser offers (#196)
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- feat(xiu,srt): integrate SRT listener, fail-fast UDP pre-bind, and 4x6=24 E2E matrix
+- feat(srt): implement Live ARQ transport, SrtConnection, Hub sessions, and srt_probe
+- feat(srt): implement Sans-IO packets, symmetric HSv5 handshake, StreamID, and AES-CTR crypto
+- feat(codec,mpegts,hls): implement bitstream helpers, H.265 muxing, and TsDemuxer
+- fix(webrtc): improve OBS WHIP/WHEP H.264 profile negotiation, loopback ICE, and 100-continue
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+- feat(webrtc,codec,core): implement WHIP/WHEP hub integration and on-demand audio bridges
+- refactor(core,codec): unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+- feat(rtsp): implement zero-copy RTP/RTSP hub integration and cross-protocol passthrough
+- feat(rtmp,hls,core): implement RTMP play/relay writev and dual-mode HLS
+- feat(core,rtmp,httpflv): implement microkernel and RTMP-to-HTTP-FLV slice
+- skip UPX compress for macos
+- fix build error
+- fix build error
+
 ## [0.14.0] - 2026-10-17
 - fix release error
 - fix: update crate CHANGELOG and release error

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.6] - 2026-12-01
+- chore(release): prepare manifests, scripts, and docs for v0.15.0
+- feat(codec,mpegts,hls): implement bitstream helpers, H.265 muxing, and TsDemuxer
+- feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API
+
 ## [0.2.5] - 2026-10-17
 - Pr/versions (#184)
 - ignore lint warning:non_local_definitions
