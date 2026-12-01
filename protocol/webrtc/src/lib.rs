@@ -8,7 +8,9 @@ pub mod whip;
 use std::collections::HashSet;
 
 use ::webrtc::api::interceptor_registry::register_default_interceptors;
-use ::webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use ::webrtc::api::media_engine::{
+    MediaEngine, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MIME_TYPE_PCMA, MIME_TYPE_PCMU,
+};
 use ::webrtc::api::setting_engine::SettingEngine;
 use ::webrtc::api::{APIBuilder, API};
 use ::webrtc::dtls_transport::dtls_role::DTLSRole;
@@ -30,7 +32,45 @@ pub fn install_default_crypto_provider() {
     });
 }
 
-const EXTRA_H264_PROFILES: &[(u8, &str)] = &[
+const SUPPORTED_H264_PROFILES: &[(u8, &str)] = &[
+    // Baseline / Constrained Baseline (standard WebRTC defaults)
+    (
+        102,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+    ),
+    (
+        127,
+        "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+    ),
+    (
+        125,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    ),
+    (
+        108,
+        "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+    ),
+    // High Profile (Chrome / Safari / OBS hardware encoders)
+    (
+        123,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+    ),
+    (
+        118,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640028",
+    ),
+    (
+        119,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640029",
+    ),
+    (
+        120,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a",
+    ),
+    (
+        121,
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033",
+    ),
     // Main Profile (OBS x264 / Apple VT / NVENC)
     (
         103,
@@ -64,18 +104,57 @@ const EXTRA_H264_PROFILES: &[(u8, &str)] = &[
     ),
 ];
 
-const DYNAMIC_H264_FALLBACK_PTS: &[u8] = &[112, 113, 114, 115, 117, 122, 124];
+const DYNAMIC_H264_FALLBACK_PTS: &[u8] = &[96, 97, 98, 99, 100, 101, 112, 113, 114, 115, 117, 122, 124];
 
 /// Builds a `webrtc-rs` API configured for WHIP/WHEP compatibility:
 /// - Enables loopback (`127.0.0.1`) host ICE candidates for local OBS / browser workflows.
 /// - Sets RFC 5763 answering DTLS role (`passive` unless remote explicitly offered `passive`).
-/// - Registers H.264 Main / Constrained High / Baseline profiles plus any custom H.264 `fmtp`
-///   lines present in the incoming SDP offer so OBS encoders are never rejected with `m=video 0`.
+/// - Registers only codecs xiu actually handles (H.264, H.265/HEVC, Opus, PCMU, PCMA) so browser
+///   offers listing VP8/VP9/AV1 ahead of H.264 negotiate H.264/H.265 instead of unsupported codecs.
+/// - Dynamically registers any custom H.264 `fmtp` lines present in the incoming SDP offer so
+///   browser / OBS encoders are never rejected with `m=video 0`.
 pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, WebRTCError> {
     install_default_crypto_provider();
 
     let mut media_engine = MediaEngine::default();
-    media_engine.register_default_codecs()?;
+
+    for codec in [
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_PCMU.to_owned(),
+                clock_rate: 8_000,
+                channels: 0,
+                sdp_fmtp_line: String::new(),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: 0,
+            ..Default::default()
+        },
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_PCMA.to_owned(),
+                clock_rate: 8_000,
+                channels: 0,
+                sdp_fmtp_line: String::new(),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: 8,
+            ..Default::default()
+        },
+    ] {
+        media_engine.register_codec(codec, RTPCodecType::Audio)?;
+    }
 
     let video_rtcp_feedback = vec![
         RTCPFeedback {
@@ -96,7 +175,7 @@ pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, Web
         },
     ];
 
-    for &(pt, fmtp) in EXTRA_H264_PROFILES {
+    for &(pt, fmtp) in SUPPORTED_H264_PROFILES {
         media_engine.register_codec(
             RTCRtpCodecParameters {
                 capability: RTCRtpCodecCapability {
@@ -113,9 +192,24 @@ pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, Web
         )?;
     }
 
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_HEVC.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: String::new(),
+                rtcp_feedback: video_rtcp_feedback.clone(),
+            },
+            payload_type: 126,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+
     let mut answering_role = DTLSRole::Server;
     if let Ok(parsed) = offer.unmarshal() {
-        let mut seen_fmtps: HashSet<String> = EXTRA_H264_PROFILES
+        let mut seen_fmtps: HashSet<String> = SUPPORTED_H264_PROFILES
             .iter()
             .map(|(_, f)| (*f).to_ascii_lowercase())
             .collect();
