@@ -21,7 +21,9 @@ async fn main() -> Result<()> {
                 .value_name("path")
                 .help("Specify the xiu v2 TOML configuration file path.")
                 .value_parser(value_parser!(String))
-                .conflicts_with_all(["rtmp", "rtsp", "webrtc", "httpflv", "hls", "api", "log"]),
+                .conflicts_with_all([
+                    "rtmp", "rtsp", "webrtc", "srt", "httpflv", "hls", "api", "log",
+                ]),
         )
         .arg(
             Arg::new("rtmp")
@@ -45,6 +47,14 @@ async fn main() -> Result<()> {
                 .short('w')
                 .value_name("port")
                 .help("Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).")
+                .value_parser(value_parser!(u16)),
+        )
+        .arg(
+            Arg::new("srt")
+                .long("srt")
+                .short('u')
+                .value_name("port")
+                .help("Specify the SRT UDP listening port (e.g. 9000).")
                 .value_parser(value_parser!(u16)),
         )
         .arg(
@@ -92,11 +102,13 @@ async fn main() -> Result<()> {
         let rtmp_port = matches.get_one::<u16>("rtmp").copied();
         let rtsp_port = matches.get_one::<u16>("rtsp").copied();
         let webrtc_port = matches.get_one::<u16>("webrtc").copied();
+        let srt_port = matches.get_one::<u16>("srt").copied();
         let httpflv_port = matches.get_one::<u16>("httpflv").copied();
         let hls_port = matches.get_one::<u16>("hls").copied();
         let api_port = matches.get_one::<u16>("api").copied();
-        if rtmp_port.is_none() && rtsp_port.is_none() && webrtc_port.is_none() {
-            bail!("when not using --config, enable at least one ingress protocol (--rtmp, --rtsp, or --webrtc)");
+        if rtmp_port.is_none() && rtsp_port.is_none() && webrtc_port.is_none() && srt_port.is_none()
+        {
+            bail!("when not using --config, enable at least one ingress protocol (--rtmp, --rtsp, --webrtc, or --srt)");
         }
         let log_level = matches
             .get_one::<String>("log")
@@ -106,6 +118,7 @@ async fn main() -> Result<()> {
             rtmp_port,
             rtsp_port,
             webrtc_port,
+            srt_port,
             httpflv_port,
             hls_port,
             api_port,

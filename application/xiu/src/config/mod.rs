@@ -9,6 +9,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use xiu_core::hub::WebhookConfig;
 use xiu_core::ring::DEFAULT_RING_CAPACITY;
+use xsrt::config::{
+    DEFAULT_LATENCY_MS as DEFAULT_SRT_LATENCY_MS,
+    DEFAULT_MAX_FLOW_WINDOW as DEFAULT_SRT_MAX_FLOW_WINDOW,
+    DEFAULT_MAX_PACKET_SIZE as DEFAULT_SRT_MAX_PACKET_SIZE, DEFAULT_SRT_PORT,
+};
+use xsrt::crypto::KeySize as SrtKeySize;
 
 fn default_true() -> bool {
     true
@@ -32,6 +38,22 @@ fn default_rtsp_port() -> u16 {
 
 fn default_webrtc_port() -> u16 {
     8900
+}
+
+fn default_srt_port() -> u16 {
+    DEFAULT_SRT_PORT
+}
+
+fn default_srt_latency_ms() -> u16 {
+    DEFAULT_SRT_LATENCY_MS
+}
+
+fn default_srt_max_packet_size() -> u32 {
+    DEFAULT_SRT_MAX_PACKET_SIZE
+}
+
+fn default_srt_max_flow_window() -> u32 {
+    DEFAULT_SRT_MAX_FLOW_WINDOW
 }
 
 fn default_httpflv_port() -> u16 {
@@ -72,6 +94,7 @@ pub struct Config {
     pub rtmp: Option<RtmpConfig>,
     pub rtsp: Option<RtspConfig>,
     pub webrtc: Option<WebRtcConfig>,
+    pub srt: Option<SrtConfig>,
     pub httpflv: Option<HttpFlvConfig>,
     pub hls: Option<HlsConfig>,
     pub api: Option<ApiConfig>,
@@ -82,10 +105,12 @@ pub struct Config {
 }
 
 impl Config {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_cli(
         rtmp_port: Option<u16>,
         rtsp_port: Option<u16>,
         webrtc_port: Option<u16>,
+        srt_port: Option<u16>,
         httpflv_port: Option<u16>,
         hls_port: Option<u16>,
         api_port: Option<u16>,
@@ -112,6 +137,19 @@ impl Config {
                 enabled: true,
                 bind: default_bind_any(),
                 port,
+                auth: None,
+            }),
+            srt: srt_port.filter(|&p| p > 0).map(|port| SrtConfig {
+                enabled: true,
+                bind: default_bind_any(),
+                port,
+                latency_ms: default_srt_latency_ms(),
+                passphrase: None,
+                pbkeylen: None,
+                max_packet_size: default_srt_max_packet_size(),
+                max_flow_window: default_srt_max_flow_window(),
+                initial_gops: default_initial_gops(),
+                ring_capacity: default_ring_capacity(),
                 auth: None,
             }),
             httpflv: httpflv_port.filter(|&p| p > 0).map(|port| HttpFlvConfig {
@@ -151,43 +189,64 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut active = 0usize;
-        let mut check = |name: &str, enabled: bool, port: u16| -> Result<(), ConfigError> {
+        let mut bound_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
+        let mut check = |name: &'static str,
+                         enabled: bool,
+                         bind: IpAddr,
+                         port: u16|
+         -> Result<(), ConfigError> {
             if enabled {
                 if port == 0 {
                     return Err(ConfigError::Invalid(format!("{name}.port must be > 0")));
                 }
-                active += 1;
+                for &(prev_name, prev_bind, prev_port) in &bound_listeners {
+                    if prev_port == port && ips_overlap(prev_bind, bind) {
+                        return Err(ConfigError::Invalid(format!(
+                                "port conflict on port {port} between '{prev_name}' ({prev_bind}:{prev_port}) and '{name}' ({bind}:{port})"
+                            )));
+                    }
+                }
+                bound_listeners.push((name, bind, port));
             }
             Ok(())
         };
 
         if let Some(c) = &self.rtmp {
-            check("rtmp", c.enabled, c.port)?;
+            check("rtmp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.rtsp {
-            check("rtsp", c.enabled, c.port)?;
+            check("rtsp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.webrtc {
-            check("webrtc", c.enabled, c.port)?;
+            check("webrtc", c.enabled, c.bind, c.port)?;
+        }
+        if let Some(c) = &self.srt {
+            c.to_protocol_config()
+                .validate()
+                .map_err(|e| ConfigError::Invalid(format!("srt: {e}")))?;
+            check("srt", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.httpflv {
-            check("httpflv", c.enabled, c.port)?;
+            check("httpflv", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.hls {
-            check("hls", c.enabled, c.port)?;
+            check("hls", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.api {
-            check("api", c.enabled, c.port)?;
+            check("api", c.enabled, c.bind, c.port)?;
         }
 
-        if active == 0 {
+        if bound_listeners.is_empty() {
             return Err(ConfigError::Invalid(
                 "at least one listener must be enabled".to_owned(),
             ));
         }
         Ok(())
     }
+}
+
+fn ips_overlap(a: IpAddr, b: IpAddr) -> bool {
+    a == b || a.is_unspecified() || b.is_unspecified()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -258,6 +317,51 @@ pub struct WebRtcConfig {
 impl WebRtcConfig {
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SrtConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_bind_any")]
+    pub bind: IpAddr,
+    #[serde(default = "default_srt_port")]
+    pub port: u16,
+    #[serde(default = "default_srt_latency_ms")]
+    pub latency_ms: u16,
+    pub passphrase: Option<String>,
+    pub pbkeylen: Option<SrtKeySize>,
+    #[serde(default = "default_srt_max_packet_size")]
+    pub max_packet_size: u32,
+    #[serde(default = "default_srt_max_flow_window")]
+    pub max_flow_window: u32,
+    #[serde(default = "default_initial_gops")]
+    pub initial_gops: usize,
+    #[serde(default = "default_ring_capacity")]
+    pub ring_capacity: usize,
+    pub auth: Option<AuthConfig>,
+}
+
+impl SrtConfig {
+    pub fn socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.port)
+    }
+
+    pub fn to_protocol_config(&self) -> xsrt::config::SrtConfig {
+        xsrt::config::SrtConfig {
+            enabled: self.enabled,
+            bind: self.bind.to_string(),
+            port: self.port,
+            latency_ms: self.latency_ms,
+            passphrase: self.passphrase.clone(),
+            pbkeylen: self.pbkeylen,
+            max_packet_size: self.max_packet_size,
+            max_flow_window: self.max_flow_window,
+            initial_gops: self.initial_gops,
+            ring_capacity: self.ring_capacity,
+        }
     }
 }
 

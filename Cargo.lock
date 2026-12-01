@@ -4896,8 +4896,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "xiu-codec",
  "xiu-core",
+ "xmpegts",
  "xrtsp",
+ "xsrt",
  "xwebrtc",
 ]
 

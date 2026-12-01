@@ -17,6 +17,16 @@ enabled = true
 bind = "0.0.0.0"
 port = 8900
 
+[srt]
+enabled = true
+bind = "0.0.0.0"
+port = 9000
+latency_ms = 120
+# passphrase = "optional-10-to-79-char-secret"
+# pbkeylen = 16
+initial_gops = 1
+ring_capacity = 2048
+
 [httpflv]
 enabled = true
 bind = "0.0.0.0"

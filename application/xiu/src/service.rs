@@ -8,12 +8,13 @@ use hls::server as hls_server;
 use httpflv::server as httpflv_server;
 use rtmp::relay::{pull_client::PullClient, push_client::PushClient};
 use rtmp::rtmp::RtmpServer;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use xiu_core::hub::Hub;
 use xrtsp::relay::pull_client_manager::RtspPullClientManager;
 use xrtsp::rtsp::RtspServer;
+use xsrt::srt::SrtServer;
 use xwebrtc::webrtc::WebRTCServer;
 
 use crate::api::{self, ApiState};
@@ -55,7 +56,7 @@ impl Service {
         ))
     }
 
-    /// Pre-binds all configured TCP listeners synchronously before spawning workers (Fail-fast).
+    /// Pre-binds all configured TCP/UDP listeners synchronously before spawning workers (Fail-fast).
     pub async fn run(&mut self) -> Result<()> {
         self.cfg.validate()?;
         xwebrtc::install_default_crypto_provider();
@@ -81,6 +82,14 @@ impl Service {
             Some(c) if c.enabled => {
                 Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
                     format!("failed to bind WebRTC listener on {}", c.socket_addr())
+                })?)
+            }
+            _ => None,
+        };
+        let srt_socket = match &self.cfg.srt {
+            Some(c) if c.enabled => {
+                Some(UdpSocket::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind SRT UDP listener on {}", c.socket_addr())
                 })?)
             }
             _ => None,
@@ -224,6 +233,19 @@ impl Service {
             self.tasks.push(tokio::spawn(async move {
                 if let Err(err) = WebRTCServer::serve_listener(listener, hub_rtc, auth, rx).await {
                     log::error!("webrtc server error: {err}");
+                }
+            }));
+        }
+
+        if let (Some(socket), Some(c)) = (srt_socket, &self.cfg.srt) {
+            let hub_srt = Arc::clone(&hub);
+            let srt_cfg = c.to_protocol_config();
+            let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = SrtServer::serve_socket(socket, srt_cfg, hub_srt, auth, rx).await
+                {
+                    log::error!("srt server error: {err}");
                 }
             }));
         }
