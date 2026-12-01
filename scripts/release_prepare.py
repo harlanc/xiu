@@ -271,12 +271,16 @@ def update_changelog(plan: dict, package: Package) -> None:
     # Releases are maintained in China Standard Time; GitHub-hosted runners
     # use UTC and can otherwise produce the previous calendar date.
     release_date = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    heading = f"## [{version}] - {release_date}\n{entries}\n\n"
     unreleased = re.compile(r"(?m)^## \[Unreleased\].*\n")
     match = unreleased.search(text)
     if not match:
         raise ReleaseError("CHANGELOG must contain a ## [Unreleased] heading")
-    path.write_text(text[: match.end()] + "\n" + heading + text[match.end() :])
+    rest = text[match.end() :].lstrip("\n")
+    if rest:
+        updated = f"{text[: match.end()]}\n## [{version}] - {release_date}\n{entries}\n\n{rest}"
+    else:
+        updated = f"{text[: match.end()]}\n## [{version}] - {release_date}\n{entries}\n"
+    path.write_text(updated)
 
 
 def main() -> int:
