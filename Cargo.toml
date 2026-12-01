@@ -13,6 +13,7 @@ members = [
   "application/http-server",
   "application/pprtmp",
   "library/container/flv",
+  "library/container/fmp4",
   "library/container/mpegts",
   "library/codec",
   "library/logger",

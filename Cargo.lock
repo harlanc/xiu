@@ -4876,6 +4876,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xfmp4"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "xiu-codec",
+]
+
+[[package]]
 name = "xiu"
 version = "0.15.0"
 dependencies = [

@@ -97,6 +97,25 @@ pub fn aac_lc_asc_or_default(sample_rate: u32, channels: u8) -> Bytes {
     })
 }
 
+/// Builds an RFC 6381 `CODECS` identifier (e.g. `"mp4a.40.2"`) from an ISO/IEC 14496-3
+/// `AudioSpecificConfig`. Falls back to `"mp4a.40.2"` if empty or invalid.
+pub fn rfc6381_codec(asc: &[u8]) -> String {
+    let Some(&b0) = asc.first() else {
+        return "mp4a.40.2".to_string();
+    };
+    let mut aot = b0 >> 3;
+    if aot == 31 {
+        let Some(&b1) = asc.get(1) else {
+            return "mp4a.40.2".to_string();
+        };
+        aot = 32 + (((b0 & 0x07) << 3) | (b1 >> 5));
+    }
+    if aot == 0 {
+        return "mp4a.40.2".to_string();
+    }
+    format!("mp4a.40.{aot}")
+}
+
 /// Wraps a raw AAC-LC frame in the 7-byte ADTS header required by MPEG-TS.
 pub fn adts_frame(config: &[u8], frame: &[u8]) -> Result<BytesMut, AacError> {
     if config.len() < 2 {
@@ -186,6 +205,11 @@ mod tests {
         let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
         assert_eq!(asc.as_ref(), &[0x11, 0x90]);
         assert_eq!(parse_asc(&asc), Some((48_000, 2)));
+        assert_eq!(rfc6381_codec(&asc), "mp4a.40.2");
+        assert_eq!(rfc6381_codec(&[0x2B, 0x92]), "mp4a.40.5");
+        assert_eq!(rfc6381_codec(&[0xF9, 0x40]), "mp4a.40.42");
+        assert_eq!(rfc6381_codec(&[]), "mp4a.40.2");
+        assert_eq!(rfc6381_codec(&[0x00, 0x00]), "mp4a.40.2");
         assert!(aac_lc_audio_specific_config(48_000, 0).is_none());
         assert!(aac_lc_audio_specific_config(47_000, 2).is_none());
 

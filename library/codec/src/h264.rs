@@ -92,18 +92,24 @@ impl<'a> RbspBitReader<'a> {
     }
 }
 
+pub(crate) fn strip_annexb_prefix(nalu: &[u8]) -> &[u8] {
+    if let Some(rest) = nalu.strip_prefix(&[0, 0, 0, 1]) {
+        rest
+    } else if let Some(rest) = nalu.strip_prefix(&[0, 0, 1]) {
+        rest
+    } else {
+        nalu
+    }
+}
+
 /// Panic-free H.264 SPS dimension parser (accepts raw NALU with or without Annex-B start code).
 /// Unescapes RBSP `00 00 03` emulation-prevention bytes, skips scaling lists, and handles cropping.
 pub fn parse_sps_dimensions(sps: &[u8]) -> (u32, u32) {
     parse_sps_dimensions_inner(sps).unwrap_or((0, 0))
 }
 
-fn parse_sps_dimensions_inner(mut sps: &[u8]) -> Option<(u32, u32)> {
-    if sps.starts_with(&[0, 0, 0, 1]) {
-        sps = &sps[4..];
-    } else if sps.starts_with(&[0, 0, 1]) {
-        sps = &sps[3..];
-    }
+fn parse_sps_dimensions_inner(sps: &[u8]) -> Option<(u32, u32)> {
+    let sps = strip_annexb_prefix(sps);
     if sps.len() < 4 || (sps[0] & 0x1F) != 7 {
         return None;
     }
@@ -248,6 +254,8 @@ pub fn parse_avcc(body: &Bytes) -> Option<(usize, Bytes, Bytes, u32, u32)> {
 
 /// Builds an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (4-byte NALU length size) from raw `sps` and `pps`.
 pub fn build_avcc(sps: &[u8], pps: &[u8]) -> Bytes {
+    let sps = strip_annexb_prefix(sps);
+    let pps = strip_annexb_prefix(pps);
     let profile_idc = sps.get(1).copied().unwrap_or(0x42);
     let profile_compat = sps.get(2).copied().unwrap_or(0x00);
     let level_idc = sps.get(3).copied().unwrap_or(0x1F);
@@ -265,6 +273,19 @@ pub fn build_avcc(sps: &[u8], pps: &[u8]) -> Bytes {
         avcc.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]);
     }
     Bytes::from(avcc)
+}
+
+/// Builds an RFC 6381 `CODECS` identifier (e.g. `"avc1.64001f"`) from an H.264 SPS NALU
+/// (with or without an Annex-B start code). Falls back to `"avc1.64001f"` if malformed.
+pub fn rfc6381_codec(sps: &[u8]) -> String {
+    let sps = strip_annexb_prefix(sps);
+    if sps.len() >= 4 && (sps[0] & 0x80) == 0 && (sps[0] & 0x1F) == 7 {
+        let rbsp = unescape_rbsp(&sps[1..sps.len().min(8)]);
+        if rbsp.len() >= 3 {
+            return format!("avc1.{:02x}{:02x}{:02x}", rbsp[0], rbsp[1], rbsp[2]);
+        }
+    }
+    "avc1.64001f".to_string()
 }
 
 #[cfg(test)]
@@ -285,5 +306,13 @@ mod tests {
         assert_eq!(out_sps.as_ref(), sps);
         assert_eq!(out_pps.as_ref(), pps);
         assert!(w > 0 && h > 0);
+
+        assert_eq!(rfc6381_codec(sps), "avc1.64000a");
+        assert_eq!(
+            rfc6381_codec(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E]),
+            "avc1.42c01e"
+        );
+        assert_eq!(rfc6381_codec(&[]), "avc1.64001f");
+        assert_eq!(rfc6381_codec(pps), "avc1.64001f");
     }
 }

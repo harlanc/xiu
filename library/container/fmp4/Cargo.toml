@@ -1,0 +1,13 @@
+[package]
+name = "xfmp4"
+description = "Stateless ISO BMFF / CMAF fMP4 initialization and media fragment packer for xiu"
+version = "0.1.0"
+license = "MIT"
+readme = "README.md"
+edition = "2021"
+
+[dependencies]
+bytes = "1.11.1"
+
+[dev-dependencies]
+xiu-codec = { path = "../../codec", default-features = false }
