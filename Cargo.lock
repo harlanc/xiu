@@ -4975,8 +4975,10 @@ dependencies = [
  "bitflags 2.11.0",
  "bytes",
  "cipher",
+ "commonlib",
  "ctr",
  "hmac",
+ "httpflv",
  "log",
  "rand 0.10.0",
  "serde",
@@ -4986,6 +4988,7 @@ dependencies = [
  "tokio",
  "xiu-codec",
  "xiu-core",
+ "xmpegts",
 ]
 
 [[package]]

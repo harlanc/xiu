@@ -31,5 +31,10 @@ tokio = { version = "1.49.0", features = [
     "time",
 ] }
 
+commonlib = { path = "../../library/common/" }
 xiu-codec = { path = "../../library/codec/", default-features = false }
 xiu-core = { path = "../../library/core/" }
+xmpegts = { path = "../../library/container/mpegts/" }
+
+[dev-dependencies]
+httpflv = { path = "../httpflv/", default-features = false }
