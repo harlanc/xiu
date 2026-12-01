@@ -726,3 +726,1087 @@ fn memory_handshake_rejects_badsecret_and_unsecure_and_forged_cookie() {
     let spoofed_addr: SocketAddr = "10.0.0.99:50000".parse().unwrap();
     assert!(!jar.verify(spoofed_addr, 100, c));
 }
+
+// ============================================================================
+// 6. Window 3: Sans-IO Live ARQ (NAK Recovery, RTT, TLPKTDROP, DropReq)
+// ============================================================================
+
+#[test]
+fn sans_io_live_arq_nak_recovery_rtt_tlpktdrop_and_dropreq() {
+    use std::time::{Duration, Instant};
+    use xsrt::transport::{LiveReceiver, LiveSender};
+
+    let t0 = Instant::now();
+    let wrap_isn = SeqNumber::new_truncate(SeqNumber::MASK - 3);
+    let peer_addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+
+    let tx_session = NegotiatedSession {
+        local_socket_id: 100,
+        peer_socket_id: 200,
+        peer_addr,
+        init_send_seq: wrap_isn,
+        init_recv_seq: wrap_isn,
+        max_packet_size: 1500,
+        max_flow_window: 256,
+        max_ts_payload_size: 1316,
+        recv_latency_ms: 80,
+        send_latency_ms: 80,
+        peer_flags: SrtShakeFlags::LIVE_DEFAULT,
+        raw_stream_id: None,
+        stream_id: None,
+        crypto: None,
+    };
+    let mut rx_session = tx_session.clone();
+    rx_session.local_socket_id = 200;
+    rx_session.peer_socket_id = 100;
+
+    let mut sender = LiveSender::new(&tx_session);
+    let mut receiver = LiveReceiver::new(t0, &rx_session);
+
+    let mut tx_data = Vec::new();
+    let mut tx_ctrl = Vec::new();
+    let mut rx_ctrl = Vec::new();
+    let mut delivered = Vec::new();
+
+    // Send 8 packets across the 31-bit wrap boundary (`MASK-3 ..= 3`).
+    let mut original_payloads = Vec::new();
+    for i in 0..8u32 {
+        let now = t0 + Duration::from_millis(u64::from(i) * 5);
+        let ts_us = i * 5_000;
+        let payload = Bytes::from(vec![i as u8; 188]);
+        original_payloads.push(payload.clone());
+        sender
+            .send_payload(now, ts_us, payload, &tx_session, &mut tx_data, &mut tx_ctrl)
+            .unwrap();
+    }
+    assert_eq!(tx_data.len(), 8);
+
+    // Deliver packets 0, 1, DROP 2, 3, 4 (spanning 0x7FFF_FFFF -> 0!), deliver 5, 6, 7.
+    for (idx, wire) in tx_data.drain(..).enumerate() {
+        if matches!(idx, 2..=4) {
+            continue;
+        }
+        let arr_time = t0 + Duration::from_millis((idx as u64) * 5 + 2);
+        let pkt = DataPacket::parse(&wire).unwrap();
+        receiver.on_data_packet(
+            arr_time,
+            idx as u32 * 5_000,
+            pkt,
+            &mut rx_ctrl,
+            &mut delivered,
+        );
+    }
+
+    // Receiver must immediately emit a compressed NAK covering the 3-packet gap!
+    let nak_ranges = rx_ctrl
+        .drain(..)
+        .find_map(|c| match c.control_type {
+            ControlType::Nak(r) => Some(r),
+            _ => None,
+        })
+        .expect("immediate NAK on sequence gap");
+
+    // Simulate first retransmission of packet #4 getting lost again; packets #2 and #3 arrive!
+    let mut rexmit_wires = Vec::new();
+    sender.on_nak(30_000, &nak_ranges, &mut rexmit_wires, &mut tx_ctrl);
+    assert_eq!(rexmit_wires.len(), 3);
+    for (k, wire) in rexmit_wires.drain(..).enumerate() {
+        if k == 2 {
+            continue; // drop packet #4 again to exercise periodic NAK!
+        }
+        let pkt = DataPacket::parse(&wire).unwrap();
+        assert!(pkt.retransmitted);
+        receiver.on_data_packet(
+            t0 + Duration::from_millis(32),
+            32_000,
+            pkt,
+            &mut rx_ctrl,
+            &mut delivered,
+        );
+    }
+
+    // Before first ACKACK sample, initial RTT = 100ms -> nak_interval = max(20ms, 100ms/2) = 50ms.
+    // Gap was detected at `t0 + 27ms`, so at `t0 + 78ms` (`51ms >= 50ms`) both Full ACK and periodic NAK fire!
+    let t_periodic = t0 + Duration::from_millis(78);
+    receiver.poll_timers(t_periodic, 78_000, &mut rx_ctrl, &mut delivered);
+
+    let mut got_periodic_nak = false;
+    let mut got_full_ack = false;
+    for ctrl in rx_ctrl.drain(..) {
+        match ctrl.control_type {
+            ControlType::Nak(ranges) => {
+                got_periodic_nak = true;
+                sender.on_nak(80_000, &ranges, &mut rexmit_wires, &mut tx_ctrl);
+            }
+            ControlType::Ack(ack_info) => {
+                got_full_ack = true;
+                let ack2 = sender
+                    .on_ack(80_000, &ack_info)
+                    .expect("Full ACK yields ACKACK");
+                if let ControlType::AckAck(ack_no) = ack2.control_type {
+                    receiver.on_ack_ack(t_periodic + Duration::from_millis(4), ack_no);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(got_periodic_nak, "expected periodic NAK for missing #4");
+    assert!(got_full_ack, "expected Full ACK");
+    assert!(
+        receiver.rtt_us() < 20_000,
+        "RTT should update from 4ms ACKACK sample, got {}",
+        receiver.rtt_us()
+    );
+
+    // Feed second retransmission of packet #4 -> gap completely healed!
+    assert_eq!(rexmit_wires.len(), 1);
+    let pkt4 = DataPacket::parse(&rexmit_wires.pop().unwrap()).unwrap();
+    receiver.on_data_packet(
+        t0 + Duration::from_millis(82),
+        82_000,
+        pkt4,
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+
+    // Advance past TSBPD latency (`80ms + 40ms`) -> all 8 packets delivered in exact sequence!
+    receiver.poll_timers(
+        t0 + Duration::from_millis(130),
+        130_000,
+        &mut rx_ctrl,
+        &mut delivered,
+    );
+    assert_eq!(delivered.len(), 8);
+    assert_eq!(receiver.dropped_packets(), 0);
+    assert!(receiver.recovered_packets() >= 3);
+    for (i, (_, payload)) in delivered.drain(..).enumerate() {
+        assert_eq!(payload, original_payloads[i]);
+    }
+
+    // Verify TLPKTDROP: send #8 (permanently lost) and #9; after TSBPD deadline, #8 is skipped and #9 delivered!
+    let t_p8 = t0 + Duration::from_millis(140);
+    sender
+        .send_payload(
+            t_p8,
+            140_000,
+            Bytes::from_static(&[0xAA; 188]),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    let _lost_wire_8 = tx_data.remove(0);
+
+    let t_p9 = t0 + Duration::from_millis(150);
+    sender
+        .send_payload(
+            t_p9,
+            150_000,
+            Bytes::from_static(&[0xBB; 188]),
+            &tx_session,
+            &mut tx_data,
+            &mut tx_ctrl,
+        )
+        .unwrap();
+    let pkt9 = DataPacket::parse(&tx_data.remove(0)).unwrap();
+    receiver.on_data_packet(t_p9, 150_000, pkt9, &mut rx_ctrl, &mut delivered);
+    assert!(delivered.is_empty());
+
+    // Advance past #9's TSBPD delivery time (`150ms + 80ms = 230ms`): TLPKTDROP skips #8 and delivers #9!
+    let t_after_drop = t0 + Duration::from_millis(245);
+    receiver.poll_timers(t_after_drop, 245_000, &mut rx_ctrl, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].1.as_ref(), &[0xBB; 188]);
+    assert_eq!(receiver.dropped_packets(), 1);
+
+    // Verify Sender DropReq when head packet remains unacked past `latency_ms * 1.25` (100ms):
+    tx_ctrl.clear();
+    sender.poll_timers(t0 + Duration::from_millis(300), 300_000, &mut tx_ctrl);
+    assert!(
+        tx_ctrl
+            .iter()
+            .any(|c| matches!(c.control_type, ControlType::DropReq { .. })),
+        "expected sender DropReq on unacknowledged head timeout"
+    );
+}
+
+// ============================================================================
+// 7. Window 3: UDP Lossy Proxy, AES-256 H.265 E2E, Auth, Kick & HTTP-FLV Gate
+// ============================================================================
+
+fn build_h264_aac_ts_sample(frame_count: usize) -> Bytes {
+    use xiu_codec::aac::{aac_lc_audio_specific_config, adts_frame};
+    use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
+    use xmpegts::ts::TsMuxer;
+
+    let sps: &[u8] = &[
+        0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD9, 0x44, 0x26, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00,
+        0x00, 0x03, 0x00, 0xF0, 0x3C, 0x48, 0x96, 0x58,
+    ];
+    let pps: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+    let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
+
+    let mut muxer = TsMuxer::new();
+    let v_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_H264, BytesMut::new())
+        .unwrap();
+    let a_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())
+        .unwrap();
+
+    for i in 0..frame_count {
+        let is_idr = i % 10 == 0;
+        let pts_90k = 90_000 + (i as i64) * 3_600;
+        let mut v_buf = BytesMut::new();
+        if is_idr {
+            v_buf.extend_from_slice(&[0, 0, 0, 1]);
+            v_buf.extend_from_slice(sps);
+            v_buf.extend_from_slice(&[0, 0, 0, 1]);
+            v_buf.extend_from_slice(pps);
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, (i & 0xFF) as u8]);
+            v_buf.extend_from_slice(&[0x42; 600]);
+        } else {
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, (i & 0xFF) as u8]);
+            v_buf.extend_from_slice(&[0x24; 240]);
+        }
+        muxer
+            .write(
+                v_pid,
+                pts_90k,
+                pts_90k,
+                if is_idr { MPEG_FLAG_IDR_FRAME } else { 0 },
+                v_buf,
+            )
+            .unwrap();
+
+        let aac_raw = [0x21, 0x10, 0x04, 0x60, (i & 0xFF) as u8, 0x1C];
+        let adts = adts_frame(&asc, &aac_raw).unwrap();
+        muxer.write(a_pid, pts_90k, pts_90k, 0, adts).unwrap();
+    }
+
+    muxer.get_data().freeze()
+}
+
+/// Spawns a bidirectional UDP proxy between Caller and `server_addr` that deterministically drops
+/// ~25% of initial DataPackets (`retransmitted == false`) in both directions, forcing live NAK ARQ recovery!
+async fn spawn_lossy_udp_proxy(
+    server_addr: SocketAddr,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> SocketAddr {
+    use tokio::net::UdpSocket;
+
+    let proxy_sock = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_addr = proxy_sock.local_addr().unwrap();
+    let upstream_sock = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+    let p1 = std::sync::Arc::clone(&proxy_sock);
+    let u1 = std::sync::Arc::clone(&upstream_sock);
+    let client_holder = std::sync::Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+    let ch1 = std::sync::Arc::clone(&client_holder);
+
+    tokio::spawn(async move {
+        let mut buf1 = vec![0u8; 2048];
+        let mut buf2 = vec![0u8; 2048];
+        let mut c2s_data_idx = 0usize;
+        let mut s2c_data_idx = 0usize;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                res = p1.recv_from(&mut buf1) => {
+                    let Ok((n, client_addr)) = res else { break };
+                    *ch1.lock().unwrap() = Some(client_addr);
+                    // Drop every 4th non-retransmitted DataPacket (MSB=0 and R-bit=0)
+                    if n >= 16 && (buf1[0] & 0x80) == 0 && (buf1[4] & 0x04) == 0 {
+                        c2s_data_idx += 1;
+                        if c2s_data_idx.is_multiple_of(4) {
+                            continue;
+                        }
+                    }
+                    let _ = u1.send_to(&buf1[..n], server_addr).await;
+                }
+                res = u1.recv_from(&mut buf2) => {
+                    let Ok((n, _)) = res else { break };
+                    let target = *ch1.lock().unwrap();
+                    if let Some(client_addr) = target {
+                        if n >= 16 && (buf2[0] & 0x80) == 0 && (buf2[4] & 0x04) == 0 {
+                            s2c_data_idx += 1;
+                            if s2c_data_idx.is_multiple_of(4) {
+                                continue;
+                            }
+                        }
+                        let _ = p1.send_to(&buf2[..n], client_addr).await;
+                    }
+                }
+            }
+        }
+    });
+
+    proxy_addr
+}
+
+#[tokio::test]
+async fn udp_lossy_proxy_srt_push_and_play_nak_recovery() {
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::sync::watch;
+    use xiu_core::hub::Hub;
+    use xiu_core::media::StreamKey;
+    use xmpegts::demux::TsDemuxer;
+    use xsrt::conn::SrtConnection;
+    use xsrt::srt::SrtServer;
+
+    let hub = Hub::new();
+    let cfg = SrtConfig {
+        enabled: true,
+        latency_ms: 100,
+        ..SrtConfig::default()
+    };
+    let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_sock.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let hub_srv = std::sync::Arc::clone(&hub);
+    let srv_cfg = cfg.clone();
+    tokio::spawn(async move {
+        let _ = SrtServer::serve_socket(server_sock, srv_cfg, hub_srv, None, shutdown_rx).await;
+    });
+
+    let (proxy_stop_tx, proxy_stop_rx) = watch::channel(false);
+    let pub_proxy_addr = spawn_lossy_udp_proxy(server_addr, proxy_stop_rx.clone()).await;
+    let play_proxy_addr = spawn_lossy_udp_proxy(server_addr, proxy_stop_rx).await;
+
+    // 1. Connect Publisher through 25%-packet-loss UDP proxy
+    let pub_conn = SrtConnection::connect(
+        pub_proxy_addr,
+        100,
+        Some("#!::r=live/lossy,m=publish".to_string()),
+        None,
+    )
+    .await
+    .expect("lossy publisher connect");
+
+    // Push first keyframe + frames so Hub has GOP cached, then attach lossy Player
+    let ts_stream = build_h264_aac_ts_sample(20);
+    let mid = ((ts_stream.len() / 2) / 188) * 188;
+    for chunk in ts_stream[..mid].chunks(1316) {
+        pub_conn
+            .send_data(pub_conn.elapsed_us(), Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Wait briefly for TSBPD delivery of initial GOP into Hub
+    let key = StreamKey::new("live", "lossy").unwrap();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    // 2. Connect Player through a separate 25%-packet-loss UDP proxy!
+    let mut play_conn = SrtConnection::connect(
+        play_proxy_addr,
+        100,
+        Some("play:live/lossy".to_string()),
+        None,
+    )
+    .await
+    .expect("lossy player connect");
+
+    // Push second half of frames under active 25% packet loss on BOTH publish and play links
+    for chunk in ts_stream[mid..].chunks(1316) {
+        pub_conn
+            .send_data(pub_conn.elapsed_us(), Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    pub_conn.close().await;
+
+    // Drain all MPEG-TS packets recovered by Player
+    let mut demuxer = TsDemuxer::new();
+    let mut es_packets = Vec::new();
+    while let Ok(Some((_, chunk))) =
+        tokio::time::timeout(Duration::from_millis(500), play_conn.recv_data()).await
+    {
+        demuxer.push(&chunk, &mut es_packets).unwrap();
+    }
+    demuxer.flush(&mut es_packets);
+
+    // Every single one of the 20 video + 20 audio frames must be recovered via NAK retransmission!
+    assert_eq!(
+        es_packets.len(),
+        40,
+        "expected all 40 ES frames (20 video + 20 audio) recovered across lossy publish & play links, got {}",
+        es_packets.len()
+    );
+    let _ = key;
+    let _ = proxy_stop_tx.send(true);
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn e2e_encrypted_aes256_h265_and_multi_adts_srt_roundtrip() {
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::sync::watch;
+    use xiu_codec::aac::{aac_lc_audio_specific_config, adts_frame};
+    use xiu_core::hub::Hub;
+    use xiu_core::media::StreamKey;
+    use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
+    use xmpegts::demux::TsDemuxer;
+    use xmpegts::ts::TsMuxer;
+    use xsrt::conn::SrtConnection;
+    use xsrt::srt::SrtServer;
+
+    let secret = "window3-aes256-super-secret";
+    let hub = Hub::new();
+    let cfg = SrtConfig {
+        enabled: true,
+        latency_ms: 60,
+        passphrase: Some(secret.to_string()),
+        pbkeylen: Some(KeySize::Aes256),
+        ..SrtConfig::default()
+    };
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let hub_srv = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = SrtServer::serve_socket(sock, cfg, hub_srv, None, shutdown_rx).await;
+    });
+
+    // 1. Wrong passphrase must be rejected over real UDP with BadSecret (1010)
+    let bad_err = SrtConnection::connect(
+        addr,
+        60,
+        Some("publish:live/hevc_enc".to_string()),
+        Some(("wrong-passphrase-1234".to_string(), KeySize::Aes256)),
+    )
+    .await
+    .err()
+    .expect("expected BadSecret error");
+    assert!(matches!(
+        bad_err,
+        SrtError::HandshakeRejected(RejectReason::Core(CoreRejectReason::BadSecret))
+    ));
+
+    // 2. Valid AES-256 Publisher pushing 1080p H.265 + multi-frame ADTS PES
+    let pub_conn = SrtConnection::connect(
+        addr,
+        60,
+        Some("#!::r=live/hevc_enc,m=publish".to_string()),
+        Some((secret.to_string(), KeySize::Aes256)),
+    )
+    .await
+    .expect("AES-256 publisher connect");
+
+    let vps: &[u8] = &[0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+    let sps_1080p: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5, 0x96, 0x56, 0x69, 0x24,
+    ];
+    let pps: &[u8] = &[0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89];
+    let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
+
+    let mut muxer = TsMuxer::new();
+    let v_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_H265, BytesMut::new())
+        .unwrap();
+    let a_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())
+        .unwrap();
+
+    for i in 0..8usize {
+        let pts_90k = 90_000 + (i as i64) * 3_600;
+        let mut v_buf = BytesMut::new();
+        let is_idr = i == 0;
+        if is_idr {
+            for param in [vps, sps_1080p, pps] {
+                v_buf.extend_from_slice(&[0, 0, 0, 1]);
+                v_buf.extend_from_slice(param);
+            }
+            // IDR_W_RADL (nalu_type = 19 -> byte0 = 19 << 1 = 0x26)
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+            v_buf.extend_from_slice(&[0x55; 400]);
+        } else {
+            // TRAIL_R (nalu_type = 1 -> byte0 = 0x02)
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, i as u8]);
+            v_buf.extend_from_slice(&[0x33; 180]);
+        }
+        muxer
+            .write(
+                v_pid,
+                pts_90k,
+                pts_90k,
+                if is_idr { MPEG_FLAG_IDR_FRAME } else { 0 },
+                v_buf,
+            )
+            .unwrap();
+
+        // Concatenate TWO ADTS frames inside a single audio PES packet!
+        let mut multi_adts = BytesMut::new();
+        multi_adts.extend_from_slice(&adts_frame(&asc, &[0x11, 0x22, i as u8]).unwrap());
+        multi_adts.extend_from_slice(&adts_frame(&asc, &[0x33, 0x44, i as u8]).unwrap());
+        muxer.write(a_pid, pts_90k, pts_90k, 0, multi_adts).unwrap();
+    }
+
+    let ts_data = muxer.get_data().freeze();
+    for chunk in ts_data.chunks(1316) {
+        pub_conn
+            .send_data(pub_conn.elapsed_us(), Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Verify Hub snapshot captured exact H.265 1920x1080 dimensions & 24 frames (8 video + 16 split AAC)!
+    let key = StreamKey::new("live", "hevc_enc").unwrap();
+    let snap = hub.snapshot_stream(&key).expect("active H.265 stream");
+    let v_snap = snap.video.expect("video track");
+    assert_eq!(v_snap.codec, "h265");
+    assert_eq!((v_snap.width, v_snap.height), (1920, 1080));
+    let a_snap = snap.audio.expect("audio track");
+    assert_eq!(a_snap.codec, "aac");
+    assert_eq!((a_snap.sample_rate, a_snap.channels), (48_000, 2));
+    assert_eq!(snap.in_frames, 24);
+
+    // 3. Connect AES-256 Player and verify GOP fast-start delivers all H.265 + AAC frames!
+    let mut play_conn = SrtConnection::connect(
+        addr,
+        60,
+        Some("srt://127.0.0.1:9000/live/hevc_enc".to_string()),
+        Some((secret.to_string(), KeySize::Aes256)),
+    )
+    .await
+    .expect("AES-256 player connect");
+
+    pub_conn.close().await;
+
+    let mut demux = TsDemuxer::new();
+    let mut out_es = Vec::new();
+    while let Ok(Some((_, chunk))) =
+        tokio::time::timeout(Duration::from_millis(400), play_conn.recv_data()).await
+    {
+        assert_eq!(chunk.len() % 188, 0);
+        assert!(chunk.len() <= 1316);
+        demux.push(&chunk, &mut out_es).unwrap();
+    }
+    demux.flush(&mut out_es);
+
+    let hevc_count = out_es
+        .iter()
+        .filter(|p| p.stream_type == epsi_stream_type::PSI_STREAM_H265)
+        .count();
+    let aac_count = out_es
+        .iter()
+        .filter(|p| p.stream_type == epsi_stream_type::PSI_STREAM_AAC)
+        .count();
+    assert_eq!(hevc_count, 8);
+    assert_eq!(aac_count, 16);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn srt_server_auth_idempotent_conclusion_and_api_kick() {
+    use commonlib::auth::{Auth, AuthAlgorithm, AuthType};
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::sync::watch;
+    use xiu_core::hub::Hub;
+    use xiu_core::media::StreamKey;
+    use xsrt::conn::SrtConnection;
+    use xsrt::srt::SrtServer;
+
+    let hub = Hub::new();
+    let auth = Auth::new(
+        "k".to_string(),
+        "pull_tok_123".to_string(),
+        Some("push_tok_456".to_string()),
+        AuthAlgorithm::Simple,
+        AuthType::Both,
+    );
+    let cfg = SrtConfig {
+        enabled: true,
+        latency_ms: 50,
+        ..SrtConfig::default()
+    };
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = sock.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let hub_srv = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = SrtServer::serve_socket(sock, cfg, hub_srv, Some(auth), shutdown_rx).await;
+    });
+
+    // 1. Missing/wrong push token -> 2401 Unauthorized
+    let unauth = SrtConnection::connect(
+        server_addr,
+        50,
+        Some("#!::r=live/sec,m=publish,s=wrong".to_string()),
+        None,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        unauth,
+        SrtError::HandshakeRejected(RejectReason::Server(ServerRejectReason::Unauthorized))
+    ));
+
+    // 2. Play on non-existent stream with valid pull token -> 2404 NotFound
+    let not_found = SrtConnection::connect(
+        server_addr,
+        50,
+        Some("play:live/sec?token=pull_tok_123".to_string()),
+        None,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        not_found,
+        SrtError::HandshakeRejected(RejectReason::Server(ServerRejectReason::NotFound))
+    ));
+
+    // 3. Manual raw Caller handshake replaying identical Conclusion packet 3 times -> idempotent!
+    let raw_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local_ip = raw_sock.local_addr().unwrap().ip();
+    let mut raw_caller = HandshakeCaller::new(
+        0x7788,
+        local_ip,
+        50,
+        Some("#!::r=live/sec,m=publish,s=push_tok_456".to_string()),
+        None,
+    )
+    .unwrap();
+    let mut rx_buf = [0u8; 1500];
+
+    let ind_req = raw_caller.build_induction_req(100);
+    raw_sock
+        .send_to(&ind_req.to_bytes(), server_addr)
+        .await
+        .unwrap();
+    let (n, _) = raw_sock.recv_from(&mut rx_buf).await.unwrap();
+    let SrtPacket::Control(ind_rsp) =
+        SrtPacket::parse(&Bytes::copy_from_slice(&rx_buf[..n])).unwrap()
+    else {
+        panic!("expected control");
+    };
+    let conc_req = raw_caller.handle_induction_rsp(&ind_rsp, 200).unwrap();
+    let conc_bytes = conc_req.to_bytes();
+
+    // Send the same Conclusion 3 times! All 3 must return identical Conclusion responses (not Conflict!)
+    let mut server_sockids = Vec::new();
+    for _ in 0..3 {
+        raw_sock.send_to(&conc_bytes, server_addr).await.unwrap();
+        let (m, _) = raw_sock.recv_from(&mut rx_buf).await.unwrap();
+        let SrtPacket::Control(c_rsp) =
+            SrtPacket::parse(&Bytes::copy_from_slice(&rx_buf[..m])).unwrap()
+        else {
+            panic!("expected control");
+        };
+        let ControlType::Handshake(hs_rsp) = c_rsp.control_type else {
+            panic!("expected Handshake response");
+        };
+        assert_eq!(hs_rsp.shake_type, ShakeType::Conclusion);
+        server_sockids.push(hs_rsp.socket_id);
+    }
+    assert_eq!(server_sockids[0], server_sockids[1]);
+    assert_eq!(server_sockids[1], server_sockids[2]);
+    assert_eq!(hub.stats().active_streams, 1);
+
+    // 4. Concurrent DIFFERENT socket attempting to publish same stream -> 2409 Conflict
+    let conflict = SrtConnection::connect(
+        server_addr,
+        50,
+        Some("publish:live/sec?token=push_tok_456".to_string()),
+        None,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        conflict,
+        SrtError::HandshakeRejected(RejectReason::Server(ServerRejectReason::Conflict))
+    ));
+
+    // 5. Kick stream via Hub (`DELETE /api/v1/streams/live/sec` path) -> server emits SRT Shutdown!
+    let key = StreamKey::new("live", "sec").unwrap();
+    assert!(hub.kick(&key));
+    let (k_len, _) =
+        tokio::time::timeout(Duration::from_millis(500), raw_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("receive Shutdown on kick")
+            .unwrap();
+    let SrtPacket::Control(kick_ctrl) =
+        SrtPacket::parse(&Bytes::copy_from_slice(&rx_buf[..k_len])).unwrap()
+    else {
+        panic!("expected Shutdown control packet");
+    };
+    assert_eq!(kick_ctrl.control_type, ControlType::Shutdown);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn prototype_slice_gate_srt_push_to_hub_to_srt_play_and_http_flv() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::sync::watch;
+    use xiu_core::hub::Hub;
+    use xsrt::srt::SrtServer;
+
+    let hub = Hub::new();
+
+    // 1. Bind SRT Server
+    let srt_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srt_addr = srt_sock.local_addr().unwrap();
+    let (srt_stop_tx, srt_stop_rx) = watch::channel(false);
+    let hub_srt = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = SrtServer::serve_socket(
+            srt_sock,
+            SrtConfig {
+                enabled: true,
+                latency_ms: 60,
+                ..SrtConfig::default()
+            },
+            hub_srt,
+            None,
+            srt_stop_rx,
+        )
+        .await;
+    });
+
+    // 2. Bind HTTP-FLV Server sharing the exact same `Hub`
+    let flv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flv_addr = flv_listener.local_addr().unwrap();
+    let (flv_stop_tx, flv_stop_rx) = watch::channel(false);
+    let hub_flv = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = httpflv::server::serve_listener(flv_listener, hub_flv, None, flv_stop_rx).await;
+    });
+
+    // Build `srt_probe` example binary if not yet built, then invoke it as real OS processes!
+    // Wait: inside `cargo test`, let's drive BOTH in-process `SrtConnection` AND verify HTTP-FLV + SRT Play!
+    let pub_conn = xsrt::conn::SrtConnection::connect(
+        srt_addr,
+        60,
+        Some("#!::r=live/gate,m=publish".to_string()),
+        None,
+    )
+    .await
+    .expect("SRT Push connect");
+
+    let ts_sample = build_h264_aac_ts_sample(25);
+    // Push initial ~6 frames (within first GOP starting at i=0 IDR) before viewers join
+    // so `initial_gops = 1` replays from i=0 IDR and delivers all 25 video + 25 audio frames!
+    let first_burst = ((ts_sample.len() / 5) / 188) * 188;
+
+    for chunk in ts_sample[..first_burst].chunks(1316) {
+        pub_conn
+            .send_data(pub_conn.elapsed_us(), Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 3. Connect SRT Play subscriber AND HTTP-FLV subscriber concurrently!
+    let mut srt_player_conn =
+        xsrt::conn::SrtConnection::connect(srt_addr, 60, Some("play:live/gate".to_string()), None)
+            .await
+            .expect("SRT Play connect");
+
+    let mut flv_tcp = TcpStream::connect(flv_addr).await.unwrap();
+    flv_tcp
+        .write_all(b"GET /live/gate.flv HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Push remaining live frames while both SRT Play and HTTP-FLV are subscribed!
+    for chunk in ts_sample[first_burst..].chunks(1316) {
+        pub_conn
+            .send_data(pub_conn.elapsed_us(), Bytes::copy_from_slice(chunk))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(4)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Connect a late-joining SRT Play viewer after IDR i=20 has been cached:
+    // `initial_gops = 1` must lock onto the latest GOP (i=20..24 -> 5 video + 5 audio = 10 ES frames) immediately!
+    let mut late_player_conn = xsrt::conn::SrtConnection::connect(
+        srt_addr,
+        60,
+        Some("#!::r=live/gate,m=request".to_string()),
+        None,
+    )
+    .await
+    .expect("late SRT Play connect");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    pub_conn.close().await;
+
+    // 4. Verify primary SRT Play output: valid MPEG-TS containing all 25 H.264 + 25 AAC frames!
+    let mut ts_demux = xmpegts::demux::TsDemuxer::new();
+    let mut es_items = Vec::new();
+    while let Ok(Some((_, chunk))) =
+        tokio::time::timeout(Duration::from_millis(400), srt_player_conn.recv_data()).await
+    {
+        ts_demux.push(&chunk, &mut es_items).unwrap();
+    }
+    ts_demux.flush(&mut es_items);
+    assert_eq!(es_items.len(), 50, "SRT Play must receive all 50 ES frames");
+
+    // Verify late-joining SRT Play instant GOP lock (i=20..24 = 10 ES frames, starting with RAI keyframe)
+    let mut late_demux = xmpegts::demux::TsDemuxer::new();
+    let mut late_es = Vec::new();
+    while let Ok(Some((_, chunk))) =
+        tokio::time::timeout(Duration::from_millis(400), late_player_conn.recv_data()).await
+    {
+        late_demux.push(&chunk, &mut late_es).unwrap();
+    }
+    late_demux.flush(&mut late_es);
+    assert_eq!(
+        late_es.len(),
+        10,
+        "late SRT Play must start at latest GOP (10 ES frames)"
+    );
+    assert!(late_es.iter().any(|p| p.is_random_access));
+
+    // 5. Verify HTTP-FLV output: HTTP 200 + FLV\x01\x05 header + AVC & AAC sequence headers + media tags!
+    let mut raw_http = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), flv_tcp.read_to_end(&mut raw_http))
+        .await
+        .expect("HTTP-FLV EOF after SRT publisher close")
+        .unwrap();
+
+    let hdr_end = raw_http
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response headers")
+        + 4;
+    assert!(raw_http[..hdr_end].starts_with(b"HTTP/1.1 200 OK"));
+
+    // Decode HTTP chunked body
+    let mut flv_bytes = Vec::new();
+    let mut pos = hdr_end;
+    while pos < raw_http.len() {
+        let Some(crlf) = raw_http[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_hex = std::str::from_utf8(&raw_http[pos..pos + crlf]).unwrap();
+        let chunk_len = usize::from_str_radix(len_hex.trim(), 16).unwrap();
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        flv_bytes.extend_from_slice(&raw_http[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+
+    assert_eq!(&flv_bytes[..9], b"FLV\x01\x05\x00\x00\x00\x09");
+    // Walk FLV tags to verify AVC seq header (0x17 0x00), AAC seq header (0xAF 0x00), H.264 IDR (0x17 0x01), AAC raw (0xAF 0x01)
+    let mut tag_off = 13usize;
+    let mut saw_avc_seq = false;
+    let mut saw_aac_seq = false;
+    let mut video_media_tags = 0usize;
+    let mut audio_media_tags = 0usize;
+
+    while tag_off + 11 <= flv_bytes.len() {
+        let tag_type = flv_bytes[tag_off];
+        let data_size = ((flv_bytes[tag_off + 1] as usize) << 16)
+            | ((flv_bytes[tag_off + 2] as usize) << 8)
+            | (flv_bytes[tag_off + 3] as usize);
+        let body_start = tag_off + 11;
+        if body_start + data_size + 4 > flv_bytes.len() {
+            break;
+        }
+        let body = &flv_bytes[body_start..body_start + data_size];
+        if tag_type == 9 && body.len() >= 2 {
+            if body[0] == 0x17 && body[1] == 0x00 {
+                saw_avc_seq = true;
+            } else if body[1] == 0x01 {
+                video_media_tags += 1;
+            }
+        } else if tag_type == 8 && body.len() >= 2 {
+            if body[0] == 0xAF && body[1] == 0x00 {
+                saw_aac_seq = true;
+            } else if body[0] == 0xAF && body[1] == 0x01 {
+                audio_media_tags += 1;
+            }
+        }
+        tag_off = body_start + data_size + 4;
+    }
+
+    assert!(saw_avc_seq, "missing FLV AVC sequence header");
+    assert!(saw_aac_seq, "missing FLV AAC sequence header");
+    assert_eq!(video_media_tags, 25);
+    assert_eq!(audio_media_tags, 25);
+
+    let _ = Stdio::null();
+    let _ = flv_stop_tx.send(true);
+    let _ = srt_stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn srt_probe_cli_multi_process_and_opus_bridge_e2e() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::sync::watch;
+    use xiu_core::hub::Hub;
+    use xsrt::srt::SrtServer;
+
+    let hub = Hub::new();
+
+    // 1. Start live SrtServer + HttpFlvServer sharing `hub`
+    let srt_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srt_addr = srt_sock.local_addr().unwrap();
+    let (srt_stop_tx, srt_stop_rx) = watch::channel(false);
+    let hub_srt = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = SrtServer::serve_socket(
+            srt_sock,
+            SrtConfig {
+                enabled: true,
+                latency_ms: 80,
+                passphrase: Some("cli-probe-secret-123".to_string()),
+                ..SrtConfig::default()
+            },
+            hub_srt,
+            None,
+            srt_stop_rx,
+        )
+        .await;
+    });
+
+    let flv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flv_addr = flv_listener.local_addr().unwrap();
+    let (flv_stop_tx, flv_stop_rx) = watch::channel(false);
+    let hub_flv = std::sync::Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = httpflv::server::serve_listener(flv_listener, hub_flv, None, flv_stop_rx).await;
+    });
+
+    // Locate `srt_probe` binary in workspace target directory
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let probe_bin = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/examples/srt_probe");
+    assert!(
+        probe_bin.exists(),
+        "srt_probe binary must be built before running CLI E2E test: {}",
+        probe_bin.display()
+    );
+
+    // 2. Spawn `srt_probe --mode publish` as an independent OS process!
+    let srt_addr_str = srt_addr.to_string();
+    let probe_pub_bin = probe_bin.clone();
+    let pub_addr_arg = srt_addr_str.clone();
+    let pub_handle = tokio::task::spawn_blocking(move || {
+        Command::new(probe_pub_bin)
+            .args([
+                "--mode",
+                "publish",
+                "--addr",
+                &pub_addr_arg,
+                "--streamid",
+                "#!::r=live/probe_e2e,m=publish",
+                "--passphrase",
+                "cli-probe-secret-123",
+                "--latency-ms",
+                "80",
+                "--frames",
+                "35",
+                "--pace-ms",
+                "12",
+            ])
+            .output()
+            .expect("spawn srt_probe publish")
+    });
+
+    // Wait until stream appears in `Hub`
+    let target_key = xiu_core::media::StreamKey::new("live", "probe_e2e").unwrap();
+    for _ in 0..50 {
+        if hub.get(&target_key).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        hub.get(&target_key).is_some(),
+        "srt_probe publish stream must register in Hub"
+    );
+
+    // 3. Concurrently spawn `srt_probe --mode play` child process AND HTTP-FLV client!
+    let probe_play_bin = probe_bin.clone();
+    let play_addr_arg = srt_addr_str.clone();
+    let play_handle = tokio::task::spawn_blocking(move || {
+        Command::new(probe_play_bin)
+            .args([
+                "--mode",
+                "play",
+                "--addr",
+                &play_addr_arg,
+                "--streamid",
+                "play:live/probe_e2e",
+                "--passphrase",
+                "cli-probe-secret-123",
+                "--latency-ms",
+                "80",
+                "--min-es-frames",
+                "20",
+                "--duration-ms",
+                "3000",
+            ])
+            .output()
+            .expect("spawn srt_probe play")
+    });
+
+    let mut flv_stream = TcpStream::connect(flv_addr).await.unwrap();
+    flv_stream
+        .write_all(b"GET /live/probe_e2e.flv HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    let play_out = play_handle.await.unwrap();
+    assert!(
+        play_out.status.success(),
+        "srt_probe play failed: {}",
+        String::from_utf8_lossy(&play_out.stderr)
+    );
+    let pub_out = pub_handle.await.unwrap();
+    assert!(
+        pub_out.status.success(),
+        "srt_probe publish failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+
+    let mut flv_resp = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        flv_stream.read_to_end(&mut flv_resp),
+    )
+    .await
+    .expect("HTTP-FLV finish")
+    .unwrap();
+    assert!(flv_resp.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(
+        flv_resp.windows(4).any(|w| w == b"FLV\x01"),
+        "HTTP-FLV stream must contain FLV header"
+    );
+
+    let _ = flv_stop_tx.send(true);
+    let _ = srt_stop_tx.send(true);
+}
