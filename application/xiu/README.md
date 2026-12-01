@@ -10,6 +10,8 @@
 [![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
 ![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
 [![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
+![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
+[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
 ![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
 [![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
 ![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
@@ -25,28 +27,42 @@
 
 [中文文档](https://github.com/harlanc/xiu/blob/master/README_CN.md)
 
-Xiu is a simple,high performance and secure live media server written in pure Rust, it now supports popular live protocols like RTMP[cluster]/RTSP/WebRTC[Whip/Whep]/HLS/HTTP-FLV.
+Xiu is a simple, high-performance, and secure live media server written in pure Rust powered by a zero-copy microkernel. It supports popular live protocols including RTMP, RTSP, WebRTC (WHIP/WHEP), SRT, HLS, and HTTP-FLV, with seamless cross-protocol remuxing.
+
+## Protocol Conversion Matrix
+
+Rows are **input (ingest)** protocols and columns are **output (egress)** protocols. Powered by the zero-copy `xiu-core` microkernel, all ingest protocols can be remuxed to any egress protocol (with automatic on-demand Opus ↔ AAC audio transcoding when `audio-transcode` is enabled):
+
+| Input \ Output | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## Features
-- [x] Support multiple platforms(Linux/MacOS/Windows).
+- [x] Support multiple platforms (Linux/macOS/Windows).
 - [x] Support RTMP.
-   - [x] Support publishing or subscribing H.264/AAC streams.
-   - [x] Support GOP cache which can be configured in the configuration file.
-   - [x] Support protocol conversion from RTMP to HTTP-FLV/HLS.
-   - [x] Support cluster.
+  - [x] Support publishing or subscribing H.264/H.265/AAC streams.
+  - [x] Support GOP cache (zero-copy `GopRingBuffer`) for instant playback.
+  - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/HTTP-FLV/HLS.
+  - [x] Support cluster relay (static push & pull).
 - [x] Support RTSP.
-  - [x] Support publishing or subscribing H.265/H.264/AAC stream over both TCP(Interleaved) and UDP.
-  - [x] Support protocol conversion from RTSP to RTMP/HLS/HTTP-FLV.
-- [x] Support WebRTC(Whip/Whep).
-  - [x] Support publishing rtc stream using Whip.
-  - [x] Support subscribing rtc stream using Whep.
-- [x] Support HTTP-FLV/HLS protocols(Transferred from RTMP/RTSP).
-- [x] Support configuring the service using command line or a configuration file.
-- [x] Support HTTP API/Notifications.
-  - [x] Support querying stream information.
-  - [x] Support notification of stream status.
-- [x] Support token authentications.
-- [x] Support recording live streams into HLS files(m3u8+ts).
+  - [x] Support publishing or subscribing H.265/H.264/AAC/Opus streams over both TCP (Interleaved) and UDP.
+  - [x] Support protocol conversion from RTSP to RTMP/WebRTC/SRT/HLS/HTTP-FLV.
+- [x] Support WebRTC (WHIP/WHEP).
+  - [x] Support publishing RTC streams using WHIP.
+  - [x] Support subscribing RTC streams using WHEP.
+  - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion.
+- [x] Support SRT (Pure Safe Rust Live SRT).
+  - [x] Support publishing and subscribing MPEG-TS over SRT (Caller/Listener with StreamID routing).
+  - [x] Support AES encryption via passphrase (`pbkeylen`: 16/24/32) and configurable latency.
+  - [x] Support cross-protocol conversion to/from RTMP/RTSP/WebRTC/HTTP-FLV/HLS.
+- [x] Support HTTP-FLV/HLS protocols (on-demand and eager recording modes).
+- [x] Support configuring the service using command line or a v2 TOML configuration file.
+- [x] Support HTTP API and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
+- [x] Support token authentication.
+- [x] Support recording live streams into HLS files (m3u8 + ts).
 
 
 ## Preparation
@@ -70,20 +86,22 @@ Issue the following command to install xiu:
 Start the service with the following command to get help:
 
     xiu -h
-    A secure and easy to use live media server, hope you love it!!!
+    A lightweight, zero-copy live media server in pure Rust.
 
-    Usage: xiu [OPTIONS] 
+    Usage: xiu [OPTIONS]
 
     Options:
-      -c, --config <path>   Specify the xiu server configuration file path.
-      -r, --rtmp <port>     Specify the RTMP listening port(e.g.:1935).
-      -t, --rtsp <port>     Specify the rtsp listening port.(e.g.:5544).
-      -w, --webrtc <port>   Specify the whip/whep listening port.(e.g.:8900).
-      -f, --httpflv <port>  Specify the HTTP-FLV listening port(e.g.:8080).
-      -s, --hls <port>      Specify the HLS listening port(e.g.:8081).
-      -l, --log <level>     Specify the log level. [possible values: trace, debug, info, warn, error, debug]
-      -h, --help            Print help.
-      -V, --version         Print version.
+      -c, --config <path>   Specify the xiu v2 TOML configuration file path.
+      -r, --rtmp <port>     Specify the RTMP listening port (e.g. 1935).
+      -t, --rtsp <port>     Specify the RTSP listening port (e.g. 554).
+      -w, --webrtc <port>   Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).
+      -u, --srt <port>      Specify the SRT UDP listening port (e.g. 9000).
+      -f, --httpflv <port>  Specify the HTTP-FLV listening port (e.g. 8080).
+      -s, --hls <port>      Specify the HLS listening port (e.g. 8081).
+      -a, --api <port>      Specify the loopback management HTTP API port (e.g. 8000).
+      -l, --log <level>     Specify the log level. [possible values: trace, debug, info, warn, error]
+      -h, --help            Print help
+      -V, --version         Print version
     
 ### Build from souce
 
@@ -118,90 +136,79 @@ You can use command line to configure the xiu server easily. You can specify to 
 
 ##### Configure using command line
 
-    xiu -r 1935 -t 5544 -f 8080 -s 8081 -l info
+    xiu -r 1935 -t 5544 -w 8900 -u 9000 -f 8080 -s 8081 -a 8000 -l info
 
 
-#### How to Configure the configuration file
+#### How to configure the v2 TOML configuration file
 
-##### RTMP
-    [rtmp]
-    enabled = true
-    port = 1935
+See the full example in `application/xiu/src/config/examples/config.toml`:
 
-    # pull streams from other server node.
-    [rtmp.pull]
-    enabled = false
-    address = "192.168.0.1"
-    port = 1935
+```toml
+# xiu v2 configuration (StreamKey = "<app>/<stream>")
 
-    # push streams to other server node.
-    [[rtmp.push]]
-    enabled = true
-    address = "localhost"
-    port = 1936
-    [[rtmp.push]]
-    enabled = true
-    address = "192.168.0.3"
-    port = 1935
-    
+[rtmp]
+enabled = true
+bind = "0.0.0.0"
+port = 1935
+initial_gops = 1
+ring_capacity = 2048
 
-##### RTSP
-    [rtsp]
-    enabled = false
-    port = 5544
+[rtsp]
+enabled = true
+bind = "0.0.0.0"
+port = 5544
 
-##### WebRTC(Whip/Whep)
-    [webrtc]
-    enabled = false
-    port = 8900
-    
-##### HTTPFLV
+[webrtc]
+enabled = true
+bind = "0.0.0.0"
+port = 8900
 
-    [httpflv]
-    # true or false to enable or disable the feature
-    enabled = true
-    # listening port
-    port = 8080
+[srt]
+enabled = true
+bind = "0.0.0.0"
+port = 9000
+latency_ms = 120
+# passphrase = "optional-10-to-79-char-secret"
+# pbkeylen = 16
+initial_gops = 1
+ring_capacity = 2048
 
-##### HLS
-    [hls]
-    # true or false to enable or disable the feature
-    enabled = true
-    # listening port
-    port = 8081
-    # need record the live stream or not
-    need_record = true
-    # target fragment size in seconds. Optional (default 2)
-    fragment = 2
-    # path to save playlist and segments. Optional (default "./")
-    path = "./"
-    # audio overflow ratio. Optional (default 1)
-    aof_ratio = 1
+[httpflv]
+enabled = true
+bind = "0.0.0.0"
+port = 8080
 
-##### Log
+[hls]
+enabled = true
+bind = "0.0.0.0"
+port = 8081
+mode = "on_demand" # "on_demand" | "eager_record"
+idle_timeout_secs = 15
+record = false
+fragment = 2
 
-    [log]
-    level = "info"
-    [log.file]
-    # write log to file or not（Writing logs to file or console cannot be satisfied at the same time）.
-    enabled = true
-    # set the rotate
-    rotate = "hour" #[day,hour,minute]
-    # set the path where the logs are saved
-    path = "./logs"
-    
-### Configuration examples
+[api]
+enabled = true
+bind = "127.0.0.1"
+port = 8000
+# token = "replace-with-strong-bearer-token"
 
-I edit some configuration files under the following path which can be used directly:
+[webhooks]
+enabled = false
+timeout_ms = 3000
+# on_publish = "http://127.0.0.1:3001/on_publish"
+# on_unpublish = "http://127.0.0.1:3001/on_unpublish"
+# on_play = "http://127.0.0.1:3001/on_play"
+# on_stop = "http://127.0.0.1:3001/on_stop"
+# on_hls = "http://127.0.0.1:3001/on_hls"
 
-    xiu/application/xiu/src/config
+[auth]
+key = ""
+password = ""
 
-It contains the following 4 files:
-
-    config_rtmp.toml //enable rtmp only
-    config_rtmp_hls.toml //enable rtmp and hls
-    config_rtmp_httpflv.toml //enable rtmp and httpflv
-    config_rtmp_httpflv_hls.toml //enable all the 3 protocols
+[log]
+level = "info"
+```
 
     
 
@@ -236,13 +243,18 @@ Now OBS (version 3.0 or above) can support whip output. The configurations are a
     
 ![](https://github-production-user-asset-6210df.s3.amazonaws.com/10411078/271836332-39238b1a-d6e0-4059-bbf3-02ee298df8e7.png)
 
+###### Push SRT
+
+    ffmpeg -re -stream_loop -1 -i test.mp4 -c:v copy -c:a copy -f mpegts "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=publish"
+
 ##### Play
 
-Use ffplay to play the rtmp/rtsp/httpflv/hls live stream:
+Use ffplay to play the rtmp/rtsp/srt/httpflv/hls live stream:
 
     ffplay -i rtmp://localhost:1935/live/test
     ffplay -i rtsp://127.0.0.1:5544/live/test
     ffplay -rtsp_transport tcp -i rtsp://127.0.0.1:5544/live/test
+    ffplay -i "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=request"
     ffplay -i http://localhost:8080/live/test.flv
     ffplay -i http://localhost:8081/live/test/test.m3u8
 

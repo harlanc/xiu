@@ -69,6 +69,12 @@ release = "confs/release/webrtc.Cargo.toml"
 manifest = "protocol/webrtc/Cargo.toml"
 
 [[package]]
+name = "xsrt"
+source = "protocol/srt"
+release = "confs/release/srt.Cargo.toml"
+manifest = "protocol/srt/Cargo.toml"
+
+[[package]]
 name = "pprtmp"
 source = "application/pprtmp"
 release = "confs/release/pprtmp.Cargo.toml"

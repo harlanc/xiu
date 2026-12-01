@@ -1,3 +1,22 @@
-A webrtc library.
+# xwebrtc
 
+Zero-copy WHIP/WHEP WebRTC server library backed by `xiu-core`'s `GopRingBuffer` for the [xiu](https://github.com/harlanc/xiu) live media server.
 
+## Overview
+
+`xwebrtc` provides WebRTC live ingest (WHIP) and egress (WHEP) over HTTP signaling:
+
+- **WHIP & WHEP**: Standard HTTP SDP offer/answer endpoints for browser and OBS 30+ integration.
+- **Zero-copy fan-out**: Shares media frames via `xiu-core` across RTMP, RTSP, SRT, HTTP-FLV, and HLS.
+- **On-demand audio transcoding** (`audio-transcode` feature, enabled by default): Bridges Opus and AAC automatically when needed.
+
+## Usage
+
+```toml
+[dependencies]
+xwebrtc = "0.3"
+```
+
+## License
+
+MIT — see the [xiu repository](https://github.com/harlanc/xiu) for details.

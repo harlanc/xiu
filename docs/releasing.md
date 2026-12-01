@@ -6,7 +6,7 @@ pull requests never publish a crate, a GitHub Release, or a Docker image.
 ## Start a release
 
 Before creating a request tag, run **Actions → Release preflight → Run
-workflow** and enter the target version, for example `0.14.0`. It performs the
+workflow** and enter the target version, for example `0.15.0`. It performs the
 same version planning, test, manifest materialization, and a `cargo publish
 --dry-run` against the first dependency-safe crate as a real release. It also
 verifies the crates.io, Docker Hub, GitHub Release, and release-bot
@@ -20,8 +20,8 @@ Push a request tag that points to the current `master` tip:
 ```bash
 git switch master
 git pull --ff-only
-git tag release-request/v0.14.0
-git push origin release-request/v0.14.0
+git tag release-request/v0.15.0
+git push origin release-request/v0.15.0
 ```
 
 The version in the request tag is the desired xiu version. The tag must be
@@ -73,7 +73,11 @@ commit; it stops rather than tagging a release built from stale code.
 
 ## Adding a publishable crate
 
-Add one entry to `confs/release-packages.toml` with its crate name, source
-directory, release manifest, and in-tree manifest. The release planner derives
-the dependency order from the `[dependencies]` sections of the release
-manifests; do not hand-maintain an order in a workflow.
+1. Add one entry to `confs/release-packages.toml` with its crate name, source
+   directory, release manifest (`confs/release/<name>.Cargo.toml`), and in-tree
+   manifest. The release planner derives the dependency order from the
+   `[dependencies]` sections of the release manifests; do not hand-maintain an
+   order in a workflow.
+2. Create `<source>/CHANGELOG.md` containing a `## [Unreleased]` heading (required
+   by `scripts/release_prepare.py`) and `<source>/README.md`, and declare
+   `readme = "README.md"` in both the in-tree and release `Cargo.toml` files.

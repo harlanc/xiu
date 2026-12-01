@@ -5,6 +5,7 @@ authors = ["HarlanC <wawacry@qq.com>"]
 edition = "2021"
 description = "In-memory byte and bit buffer readers/writers for xiu."
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/harlanc/xiu"
 
 [dependencies]

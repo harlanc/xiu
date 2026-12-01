@@ -11,7 +11,7 @@ use xiu::{
 async fn main() -> Result<()> {
     let mut cmd = Command::new("XIU")
         .bin_name("xiu")
-        .version("0.13.0")
+        .version(env!("CARGO_PKG_VERSION"))
         .author("HarlanC <harlanc@foxmail.com>")
         .about("A lightweight, zero-copy live media server in pure Rust.")
         .arg(

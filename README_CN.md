@@ -11,6 +11,8 @@
 [![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
 ![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
 [![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
+![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
+[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
 ![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
 [![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
 ![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
@@ -24,30 +26,42 @@
 ![wechat](https://img.shields.io/:微信-harlancc-blue.svg)
 
 
-XIU是用纯Rust开发的一款简单和安全的流媒体服务器，目前支持的流媒体协议包括RTMP[cluster]/RTSP/WebRTC[Whip/Whep]/HLS/HTTPFLV。
+XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体服务器，目前支持的流媒体协议包括 RTMP[cluster]/RTSP/WebRTC[WHIP/WHEP]/SRT/HLS/HTTP-FLV，并支持多协议无缝互通。
+
+## 协议转换矩阵
+
+每一行为**输入（推流/拉流）协议**，每一列为**输出（播放）协议**。基于零拷贝 `xiu-core` 微内核，所有输入协议均可无缝转换为任意输出协议（开启默认 `audio-transcode` 特性时自动支持 Opus ↔ AAC 按需音频转码）：
+
+| 输入 \ 输出 | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## 功能
 
-- [x] 支持多平台（Linux/Mac/Windows）
-- [x] 支持RTMP
-  - [x] 支持发布和订阅H264/AAC 直播流；
-  - [x] 支持秒开（Gop cache）；
-  - [x] 支持转换到HLS/HTTP-FLV协议； 
-  - [x] 支持部署集群；
-- [x] 支持RTSP
-   - [x] 支持通过TCP（Interleaved）和UDP发布或订阅H.265/H.264/AAC流；
-   - [x] 支持转换到RTMP/HLS/HTTP-FLV协议；
-- [x] 支持WebRTC（Whip/Whep）
-   - [x] 支持使用Whip发布rtc流；
-   - [x] 支持使用Whep订阅rtc流；
-   - [x] 支持转换到RTMP/HLS/HTTP-FLV协议；
-- [x] 支持订阅HLS/HTTPFLV直播流
-- [x] 支持命令行或者配置文件配置服务
-- [x] 支持HTTP API/notify
-    - [x] 支持查询流信息；
-    - [x] 支持流事件通知；
-- [x] 支持token鉴权
-- [x] 支持把直播流录制成HLS协议(m3u8+ts)文件
+- [x] 支持多平台（Linux/macOS/Windows）
+- [x] 支持 RTMP
+  - [x] 支持发布和订阅 H.264/H.265/AAC 直播流；
+  - [x] 支持秒开（零拷贝 `GopRingBuffer` GOP 缓存）；
+  - [x] 支持转换到 RTSP/WebRTC/SRT/HLS/HTTP-FLV 协议；
+  - [x] 支持部署集群（静态转推 / 回源）；
+- [x] 支持 RTSP
+  - [x] 支持通过 TCP（Interleaved）和 UDP 发布或订阅 H.265/H.264/AAC/Opus 流；
+  - [x] 支持转换到 RTMP/WebRTC/SRT/HLS/HTTP-FLV 协议；
+- [x] 支持 WebRTC（WHIP/WHEP）
+  - [x] 支持使用 WHIP 发布 RTC 流、使用 WHEP 订阅 RTC 流；
+  - [x] 支持按需音频转码（Opus ↔ AAC）及与 RTMP/RTSP/SRT/HLS/HTTP-FLV 互通；
+- [x] 支持 SRT（纯安全 Rust Live SRT）
+  - [x] 支持通过 SRT 推流和拉流（基于 MPEG-TS 与 StreamID 路由）；
+  - [x] 支持 Passphrase AES 加密（`pbkeylen`：16/24/32）与可配置延迟；
+  - [x] 支持与 RTMP/RTSP/WebRTC/HTTP-FLV/HLS 跨协议互通；
+- [x] 支持订阅 HLS（按需/自动录制模式）与 HTTP-FLV 直播流
+- [x] 支持命令行或者 v2 TOML 配置文件配置服务
+- [x] 支持 HTTP 管理 API 与 Webhook 事件通知（`on_publish`/`on_unpublish`/`on_play`/`on_stop`/`on_hls`）
+- [x] 支持 Token 鉴权
+- [x] 支持把直播流录制成 HLS（m3u8 + ts）文件
 
 ## 准备工作
 #### 安装 Rust and Cargo
@@ -72,19 +86,21 @@ XIU是用纯Rust开发的一款简单和安全的流媒体服务器，目前支�
 执行下面的命令来查看帮助信息:
 
     xiu -h
- 
-    A secure and easy to use live media server, hope you love it!!!
 
-    Usage: xiu [OPTIONS] 
+    A lightweight, zero-copy live media server in pure Rust.
+
+    Usage: xiu [OPTIONS]
 
     Options:
-      -c, --config <path>   Specify the xiu server configuration file path.
-      -r, --rtmp <port>     Specify the RTMP listening port(e.g.:1935).
-      -t, --rtsp <port>     Specify the rtsp listening port.(e.g.:554).
-      -w, --webrtc <port>   Specify the whip/whep listening port.(e.g.:8900).
-      -f, --httpflv <port>  Specify the HTTP-FLV listening port(e.g.:8080).
-      -s, --hls <port>      Specify the HLS listening port(e.g.:8081).
-      -l, --log <level>     Specify the log level. [possible values: trace, debug, info, warn, error, debug]
+      -c, --config <path>   Specify the xiu v2 TOML configuration file path.
+      -r, --rtmp <port>     Specify the RTMP listening port (e.g. 1935).
+      -t, --rtsp <port>     Specify the RTSP listening port (e.g. 554).
+      -w, --webrtc <port>   Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).
+      -u, --srt <port>      Specify the SRT UDP listening port (e.g. 9000).
+      -f, --httpflv <port>  Specify the HTTP-FLV listening port (e.g. 8080).
+      -s, --hls <port>      Specify the HLS listening port (e.g. 8081).
+      -a, --api <port>      Specify the loopback management HTTP API port (e.g. 8000).
+      -l, --log <level>     Specify the log level. [possible values: trace, debug, info, warn, error]
       -h, --help            Print help
       -V, --version         Print version
     
@@ -122,78 +138,79 @@ XIU是用纯Rust开发的一款简单和安全的流媒体服务器，目前支�
 
 ##### 通过命令行
 
-    xiu -r 1935 -t 5544 -f 8080 -s 8081 -l info
+    xiu -r 1935 -t 5544 -w 8900 -u 9000 -f 8080 -s 8081 -a 8000 -l info
 
 
-#### 配置文件说明
+#### 配置文件说明（v2 TOML）
 
-##### RTMP
-    [rtmp]
-    enabled = true
-    port = 1935
+完整示例见 `application/xiu/src/config/examples/config.toml`：
 
-    # pull streams from other server node.
-    [rtmp.pull]
-    enabled = false
-    address = "192.168.0.1"
-    port = 1935
+```toml
+# xiu v2 configuration (StreamKey = "<app>/<stream>")
 
-    # push streams to other server node.
-    [[rtmp.push]]
-    enabled = true
-    address = "localhost"
-    port = 1936
-    [[rtmp.push]]
-    enabled = true
-    address = "192.168.0.3"
-    port = 1935
+[rtmp]
+enabled = true
+bind = "0.0.0.0"
+port = 1935
+initial_gops = 1
+ring_capacity = 2048
 
-##### RTSP
-    [rtsp]
-    enabled = false
-    port = 5544
-    
-##### HTTPFLV
+[rtsp]
+enabled = true
+bind = "0.0.0.0"
+port = 5544
 
-    [httpflv]
-    # true or false to enable or disable the feature
-    enabled = true
-    # listening port
-    port = 8081
+[webrtc]
+enabled = true
+bind = "0.0.0.0"
+port = 8900
 
-##### HLS
-    [hls]
-    # true or false to enable or disable the feature
-    enabled = true
-    # listening port
-    port = 8080
-    # need record the live stream or not
-    need_record = true
+[srt]
+enabled = true
+bind = "0.0.0.0"
+port = 9000
+latency_ms = 120
+# passphrase = "optional-10-to-79-char-secret"
+# pbkeylen = 16
+initial_gops = 1
+ring_capacity = 2048
 
-##### Log
+[httpflv]
+enabled = true
+bind = "0.0.0.0"
+port = 8080
 
-    [log]
-    level = "info"
-    [log.file]
-    # 打开或者关闭输出日志到文件（注意：输出日志到控制台和文件只能2选1）.
-    enabled = true
-    # set the rotate
-    rotate = "hour" #[day,hour,minute]
-    # set the path where the logs are saved
-    path = "./logs"
+[hls]
+enabled = true
+bind = "0.0.0.0"
+port = 8081
+mode = "on_demand" # "on_demand" | "eager_record"
+idle_timeout_secs = 15
+record = false
+fragment = 2
 
-### 一些配置的例子
+[api]
+enabled = true
+bind = "127.0.0.1"
+port = 8000
+# token = "replace-with-strong-bearer-token"
 
-有一些现成的配置文件放在下面的目录：
+[webhooks]
+enabled = false
+timeout_ms = 3000
+# on_publish = "http://127.0.0.1:3001/on_publish"
+# on_unpublish = "http://127.0.0.1:3001/on_unpublish"
+# on_play = "http://127.0.0.1:3001/on_play"
+# on_stop = "http://127.0.0.1:3001/on_stop"
+# on_hls = "http://127.0.0.1:3001/on_hls"
 
-    xiu/application/xiu/src/config
+[auth]
+key = ""
+password = ""
 
-包括4个配置文件：
-
-    config_rtmp.toml //只打开rtmp
-    config_rtmp_hls.toml //打开 rtmp 和 hls
-    config_rtmp_httpflv.toml //打开 rtmp 和 httpflv
-    config_rtmp_httpflv_hls.toml //打开所有的 3 个协议
+[log]
+level = "info"
+```
     
 
     
@@ -223,15 +240,20 @@ OBS（3.0或者更高版本）支持whip协议，按照如下配置推流：
 
 ![](https://github-production-user-asset-6210df.s3.amazonaws.com/10411078/271836332-39238b1a-d6e0-4059-bbf3-02ee298df8e7.png)
 
+###### SRT推流
+
+    ffmpeg -re -stream_loop -1 -i test.mp4 -c:v copy -c:a copy -f mpegts "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=publish"
+
 ##### 播放
 
-使用ffplay来播放 rtmp/rtsp/httpflv/hls协议的直播流:
+使用 ffplay 播放 rtmp/rtsp/srt/httpflv/hls 协议的直播流：
 
     ffplay -i rtmp://localhost:1935/live/test
     ffplay -i rtsp://127.0.0.1:5544/live/test
     ffplay -rtsp_transport tcp -i rtsp://127.0.0.1:5544/live/test
-    ffplay -i http://localhost:8081/live/test.flv
-    ffplay -i http://localhost:8080/live/test/test.m3u8
+    ffplay -i "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=request"
+    ffplay -i http://localhost:8080/live/test.flv
+    ffplay -i http://localhost:8081/live/test/test.m3u8
 
 - 如何播放RTC流（使用Whep协议）
 

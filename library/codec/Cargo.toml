@@ -3,6 +3,7 @@ name = "xiu-codec"
 description = "Stateless codec bitstream parsers, sequence header builders, and on-demand audio transcoders for xiu"
 version = "0.1.0"
 license = "MIT"
+readme = "README.md"
 edition = "2021"
 
 [features]
