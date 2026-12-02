@@ -36,10 +36,16 @@ port = 8080
 enabled = true
 bind = "0.0.0.0"
 port = 8081
-mode = "on_demand" # "on_demand" | "eager_record"
+variant = "mpegts"       # "mpegts" (default) | "fmp4" | "low_latency"
+mode = "on_demand"       # "on_demand" | "eager_record"
 idle_timeout_secs = 15
 record = false
-fragment = 2
+fragment = 2             # target parent segment duration in seconds (1..=2 recommended for low_latency)
+part_duration_ms = 200   # partial segment min target duration in ms (default 200, valid range 100..=1000)
+live_ts_count = 6        # sliding window parent segment count
+# Optional native HTTPS + HTTP/2 (set both to enable ALPN h2 + http/1.1 for direct Safari / iOS playback):
+# tls_cert = "/path/to/fullchain.pem"
+# tls_key  = "/path/to/privkey.pem"
 
 [api]
 enabled = true

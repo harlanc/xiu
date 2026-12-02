@@ -441,11 +441,40 @@ impl HlsManager {
         } else {
             self.hub.subscribe(key, policy)?
         };
-        if !allow_pull
-            && stream.source_protocol == "webrtc"
-            && stream.ring.tracks.load().audio.is_none()
-        {
-            let _ = tokio::time::timeout(Duration::from_millis(50), reader.next_batch(1)).await;
+        const INITIAL_FIRST_TRACK_MS: u64 = 800;
+        const INITIAL_SECOND_TRACK_MS: u64 = 550;
+        if matches!(stream.source_protocol, "webrtc" | "srt") {
+            let mut probed = false;
+            let first_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(INITIAL_FIRST_TRACK_MS);
+            loop {
+                let tracks = stream.ring.tracks.load();
+                if tracks.video.is_some() || tracks.audio.is_some() || stream.ring.is_closed() {
+                    break;
+                }
+                match tokio::time::timeout_at(first_deadline, reader.next_batch(8)).await {
+                    Ok(ReadBatch::Closed) | Err(_) => break,
+                    Ok(_) => probed = true,
+                }
+            }
+            if stream.ring.in_frames.load(Ordering::Relaxed) < 30 {
+                let second_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(INITIAL_SECOND_TRACK_MS);
+                loop {
+                    let tracks = stream.ring.tracks.load();
+                    if (tracks.video.is_some() && tracks.audio.is_some()) || stream.ring.is_closed()
+                    {
+                        break;
+                    }
+                    match tokio::time::timeout_at(second_deadline, reader.next_batch(8)).await {
+                        Ok(ReadBatch::Closed) | Err(_) => break,
+                        Ok(_) => probed = true,
+                    }
+                }
+            }
+            if probed {
+                reader = stream.ring.subscribe(policy);
+            }
         }
         let reader =
             stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);

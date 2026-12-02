@@ -2,7 +2,7 @@ pub mod errors;
 
 use commonlib::auth::AuthAlgorithm;
 use errors::ConfigError;
-use hls::config::{HlsRemuxerConfig, HlsTriggerMode, S3UploadConfig};
+use hls::config::{HlsRemuxerConfig, HlsTlsConfig, HlsTriggerMode, HlsVariant, S3UploadConfig};
 use serde::Deserialize;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -162,15 +162,19 @@ impl Config {
                 enabled: true,
                 bind: default_bind_any(),
                 port,
+                variant: HlsVariantConfig::default(),
                 mode: HlsMode::OnDemand,
                 idle_timeout_secs: default_idle_timeout_secs(),
                 record: false,
                 auth: None,
                 path: None,
                 fragment: None,
+                part_duration_ms: None,
                 aof_ratio: None,
                 live_ts_count: None,
                 prefix: None,
+                tls_cert: None,
+                tls_key: None,
                 s3: None,
             }),
             api: api_port.filter(|&p| p > 0).map(|port| ApiConfig {
@@ -230,6 +234,7 @@ impl Config {
             check("httpflv", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.hls {
+            c.validate()?;
             check("hls", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.api {
@@ -384,6 +389,27 @@ impl HttpFlvConfig {
 }
 
 #[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum HlsVariantConfig {
+    #[default]
+    #[serde(rename = "mpegts")]
+    MpegTs,
+    #[serde(rename = "fmp4")]
+    Fmp4,
+    #[serde(rename = "low_latency")]
+    LowLatency,
+}
+
+impl From<HlsVariantConfig> for HlsVariant {
+    fn from(value: HlsVariantConfig) -> Self {
+        match value {
+            HlsVariantConfig::MpegTs => Self::MpegTs,
+            HlsVariantConfig::Fmp4 => Self::Fmp4,
+            HlsVariantConfig::LowLatency => Self::LowLatency,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HlsMode {
     #[default]
@@ -401,6 +427,8 @@ pub struct HlsConfig {
     #[serde(default = "default_hls_port")]
     pub port: u16,
     #[serde(default)]
+    pub variant: HlsVariantConfig,
+    #[serde(default)]
     pub mode: HlsMode,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
@@ -409,15 +437,60 @@ pub struct HlsConfig {
     pub auth: Option<AuthConfig>,
     pub path: Option<String>,
     pub fragment: Option<i64>,
+    pub part_duration_ms: Option<u64>,
     pub aof_ratio: Option<i64>,
     pub live_ts_count: Option<usize>,
     pub prefix: Option<String>,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
     pub s3: Option<S3Config>,
 }
 
 impl HlsConfig {
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(frag) = self.fragment {
+            if frag <= 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "hls.fragment must be >= 1, got {frag}"
+                )));
+            }
+        }
+        let fragment_ms = (self.fragment.unwrap_or(2) as u64).saturating_mul(1_000);
+        if let Some(part_ms) = self.part_duration_ms {
+            if !(100..=1_000).contains(&part_ms) {
+                return Err(ConfigError::Invalid(format!(
+                    "hls.part_duration_ms must be in 100..=1000, got {part_ms}"
+                )));
+            }
+            if part_ms >= fragment_ms {
+                return Err(ConfigError::Invalid(format!(
+                    "hls.part_duration_ms ({part_ms}ms) must be < hls.fragment * 1000 ({fragment_ms}ms)"
+                )));
+            }
+        }
+        match (
+            self.tls_cert.as_deref().map(str::trim),
+            self.tls_key.as_deref().map(str::trim),
+        ) {
+            (None, None) => {}
+            (Some(cert), Some(key)) => {
+                if cert.is_empty() || key.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "hls.tls_cert and hls.tls_key must not be empty when set".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "hls.tls_cert and hls.tls_key must both be set or both omitted".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn remuxer_config(&self) -> HlsRemuxerConfig {
@@ -429,11 +502,23 @@ impl HlsConfig {
                 idle_timeout_secs: self.idle_timeout_secs,
             },
         };
+        let tls = match (
+            self.tls_cert.as_deref().map(str::trim),
+            self.tls_key.as_deref().map(str::trim),
+        ) {
+            (Some(cert), Some(key)) if !cert.is_empty() && !key.is_empty() => Some(HlsTlsConfig {
+                cert_path: cert.to_owned(),
+                key_path: key.to_owned(),
+            }),
+            _ => None,
+        };
         HlsRemuxerConfig {
+            variant: self.variant.into(),
             mode: trigger_mode,
             need_record: self.record,
             path: self.path.clone(),
             fragment: self.fragment,
+            part_duration_ms: self.part_duration_ms,
             aof_ratio: self.aof_ratio,
             live_ts_count: self.live_ts_count,
             prefix: self.prefix.clone(),
@@ -445,6 +530,7 @@ impl HlsConfig {
                     bucket: c.bucket.clone(),
                     prefix: c.prefix.clone(),
                 }),
+            tls,
         }
     }
 }
