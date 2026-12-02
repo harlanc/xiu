@@ -1,11 +1,21 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, Version},
+};
 use bytes::{Bytes, BytesMut};
+use http_body_util::BodyExt;
+use hyper::client::conn::http2;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+use hls::config::HlsVariant;
 use xiu::api::redact_endpoint;
-use xiu::config::{self, Config};
+use xiu::config::{self, Config, HlsVariantConfig};
 use xiu::service::Service;
 use xiu_codec::aac::{aac_lc_audio_specific_config, adts_frame};
 use xiu_core::media::{
@@ -555,5 +565,430 @@ async fn srt_service_udp_prebind_fail_fast_and_encrypted_publish_play_kick() {
     assert_eq!(st_after, 404);
 
     play_conn.close().await;
+    svc.shutdown().await;
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("xiu-app-test-{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn hls_variant_part_duration_and_tls_config_validation() {
+    // 1. Default [hls] preserves 100% backward-compatible mpegts behavior
+    let default_cfg: Config = toml::from_str("[hls]\nport = 18081\n").unwrap();
+    default_cfg.validate().unwrap();
+    let hls_default = default_cfg.hls.as_ref().unwrap();
+    assert_eq!(hls_default.variant, HlsVariantConfig::MpegTs);
+    let remux_default = hls_default.remuxer_config();
+    assert_eq!(remux_default.variant, HlsVariant::MpegTs);
+    assert!(remux_default.part_duration_ms.is_none());
+    assert!(remux_default.tls.is_none());
+
+    // 2. Example config.toml parses and exposes expected [hls] defaults
+    let example_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/config/examples/config.toml"
+    );
+    let example_cfg = config::load(example_path).expect("example config.toml must be valid");
+    let hls_ex = example_cfg.hls.as_ref().expect("[hls] present in example");
+    assert_eq!(hls_ex.variant, HlsVariantConfig::MpegTs);
+    assert_eq!(hls_ex.fragment, Some(2));
+    assert_eq!(hls_ex.part_duration_ms, Some(200));
+    assert_eq!(hls_ex.live_ts_count, Some(6));
+    assert!(hls_ex.tls_cert.is_none() && hls_ex.tls_key.is_none());
+
+    // 3. Variant enum serialization names: "mpegts" | "fmp4" | "low_latency"
+    for (raw, expected) in [
+        ("mpegts", HlsVariant::MpegTs),
+        ("fmp4", HlsVariant::Fmp4),
+        ("low_latency", HlsVariant::LowLatency),
+    ] {
+        let cfg: Config =
+            toml::from_str(&format!("[hls]\nport = 18081\nvariant = \"{raw}\"\n")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.hls.unwrap().remuxer_config().variant, expected);
+    }
+    assert!(toml::from_str::<Config>("[hls]\nport = 18081\nvariant = \"mpeg_ts\"\n").is_err());
+    assert!(toml::from_str::<Config>("[hls]\nport = 18081\nvariant = \"dash\"\n").is_err());
+
+    // 4. part_duration_ms bounds (100..=1000) and strict `< fragment * 1000`
+    for valid_toml in [
+        "[hls]\nport = 18081\nfragment = 1\npart_duration_ms = 100\n",
+        "[hls]\nport = 18081\nfragment = 1\npart_duration_ms = 999\n",
+        "[hls]\nport = 18081\nfragment = 2\npart_duration_ms = 1000\n",
+    ] {
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        cfg.validate().expect("valid part_duration_ms must pass");
+    }
+    for invalid_toml in [
+        "[hls]\nport = 18081\npart_duration_ms = 99\n",
+        "[hls]\nport = 18081\npart_duration_ms = 1001\n",
+        "[hls]\nport = 18081\nfragment = 1\npart_duration_ms = 1000\n",
+        "[hls]\nport = 18081\nfragment = 1\npart_duration_ms = 500\ntls_cert = \"/only/cert.pem\"\n",
+        "[hls]\nport = 18081\ntls_key = \"/only/key.pem\"\n",
+        "[hls]\nport = 18081\ntls_cert = \"   \"\ntls_key = \"/a/key.pem\"\n",
+        "[hls]\nport = 18081\nfragment = 0\n",
+        "[hls]\nport = 18081\nfragment = -1\n",
+    ] {
+        let cfg: Config = toml::from_str(invalid_toml).unwrap();
+        assert!(
+            cfg.validate().is_err(),
+            "expected config validation error for:\n{invalid_toml}"
+        );
+    }
+
+    // 5. Paired tls_cert + tls_key passes validation and maps to HlsTlsConfig
+    let paired: Config = toml::from_str(
+        "[hls]\nport = 18081\nvariant = \"low_latency\"\ntls_cert = \" /tmp/c.pem \"\ntls_key = \" /tmp/k.pem \"\n",
+    )
+    .unwrap();
+    paired.validate().unwrap();
+    let tls_cfg = paired.hls.unwrap().remuxer_config().tls.unwrap();
+    assert_eq!(tls_cfg.cert_path, "/tmp/c.pem");
+    assert_eq!(tls_cfg.key_path, "/tmp/k.pem");
+}
+
+#[tokio::test]
+async fn service_hls_tls_fail_fast_rejects_missing_corrupt_or_mismatched_pem() {
+    let dir = TempDir::new("bad-tls");
+    let probe_hls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hls_port = probe_hls.local_addr().unwrap().port();
+    drop(probe_hls);
+
+    // 1. Non-existent certificate / key files -> synchronous Phase 1 error
+    let missing_cert = dir.path().join("missing_cert.pem");
+    let missing_key = dir.path().join("missing_key.pem");
+    let cfg_missing: Config = toml::from_str(&format!(
+        "[hls]\nbind = \"127.0.0.1\"\nport = {hls_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        missing_cert.display(),
+        missing_key.display()
+    ))
+    .unwrap();
+    let mut svc_missing = Service::new(cfg_missing);
+    assert!(
+        svc_missing.run().await.is_err(),
+        "Service::run must fail fast when TLS PEM files are missing"
+    );
+
+    // 2. Corrupt PEM contents -> synchronous Phase 1 error
+    let corrupt_cert = dir.path().join("corrupt_cert.pem");
+    let corrupt_key = dir.path().join("corrupt_key.pem");
+    std::fs::write(&corrupt_cert, b"not a valid certificate pem").unwrap();
+    std::fs::write(&corrupt_key, b"not a valid private key pem").unwrap();
+    let cfg_corrupt: Config = toml::from_str(&format!(
+        "[hls]\nbind = \"127.0.0.1\"\nport = {hls_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        corrupt_cert.display(),
+        corrupt_key.display()
+    ))
+    .unwrap();
+    let mut svc_corrupt = Service::new(cfg_corrupt);
+    assert!(
+        svc_corrupt.run().await.is_err(),
+        "Service::run must fail fast when TLS PEM files are corrupt"
+    );
+
+    // 3. Mismatched valid certificate and private key -> synchronous Phase 1 error
+    let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let mismatch_cert = dir.path().join("cert_a.pem");
+    let mismatch_key = dir.path().join("key_b.pem");
+    std::fs::write(&mismatch_cert, cert_a.cert.pem()).unwrap();
+    std::fs::write(&mismatch_key, cert_b.key_pair.serialize_pem()).unwrap();
+    let cfg_mismatch: Config = toml::from_str(&format!(
+        "[hls]\nbind = \"127.0.0.1\"\nport = {hls_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        mismatch_cert.display(),
+        mismatch_key.display()
+    ))
+    .unwrap();
+    let mut svc_mismatch = Service::new(cfg_mismatch);
+    assert!(
+        svc_mismatch.run().await.is_err(),
+        "Service::run must fail fast when TLS cert and key do not match"
+    );
+
+    // Ensure Phase 1 fail-fast did not leak the bound port
+    let rebind = TcpListener::bind(("127.0.0.1", hls_port)).await;
+    assert!(
+        rebind.is_ok(),
+        "HLS port must remain unbound after fail-fast"
+    );
+}
+
+#[tokio::test]
+async fn service_https_http2_llhls_end_to_end_srt_ingest_and_multiplexed_blocking_pull() {
+    let dir = TempDir::new("svc-h2-llhls");
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_path = dir.path().join("fullchain.pem");
+    let key_path = dir.path().join("privkey.pem");
+    std::fs::write(&cert_path, cert_key.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_key.key_pair.serialize_pem()).unwrap();
+
+    // Reserve distinct loopback ports for SRT (UDP) and HLS (TCP)
+    let probe_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srt_port = probe_udp.local_addr().unwrap().port();
+    let probe_hls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut hls_port = probe_hls.local_addr().unwrap().port();
+    let _extra_tcp = if hls_port == srt_port {
+        let extra = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        hls_port = extra.local_addr().unwrap().port();
+        Some(extra)
+    } else {
+        None
+    };
+    drop(probe_udp);
+    drop(probe_hls);
+    drop(_extra_tcp);
+
+    let cfg: Config = toml::from_str(&format!(
+        r#"
+        [srt]
+        bind = "127.0.0.1"
+        port = {srt_port}
+        latency_ms = 40
+
+        [hls]
+        bind = "127.0.0.1"
+        port = {hls_port}
+        variant = "low_latency"
+        mode = "on_demand"
+        fragment = 1
+        part_duration_ms = 200
+        path = "{}"
+        tls_cert = "{}"
+        tls_key = "{}"
+        "#,
+        dir.path().display(),
+        cert_path.display(),
+        key_path.display(),
+    ))
+    .unwrap();
+
+    let mut svc = Service::new(cfg);
+    svc.run()
+        .await
+        .expect("Service with SRT + HTTPS/H2 LL-HLS must start");
+
+    // Connect SRT publisher and push initial frames (0..=250ms at 20fps = 50ms/frame)
+    let srt_addr = format!("127.0.0.1:{srt_port}").parse().unwrap();
+    let pub_conn = SrtConnection::connect(
+        srt_addr,
+        40,
+        Some("#!::r=live/h2_cam,m=publish".to_owned()),
+        None,
+    )
+    .await
+    .expect("SRT publisher handshake");
+
+    let sps: &[u8] = &[
+        0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD9, 0x44, 0x26, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00,
+        0x00, 0x03, 0x00, 0xF0, 0x3C, 0x48, 0x96, 0x58,
+    ];
+    let pps: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+    let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
+
+    let mut muxer = TsMuxer::new();
+    let v_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_H264, BytesMut::new())
+        .unwrap();
+    let a_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())
+        .unwrap();
+
+    let send_frame = |muxer: &mut TsMuxer, idx: i64| -> BytesMut {
+        let pts_90k = 90_000 + idx * 4_500; // 50ms/frame (20fps)
+        let is_idr = idx % 20 == 0;
+        let mut v_buf = BytesMut::new();
+        if is_idr {
+            v_buf.extend_from_slice(&[0, 0, 0, 1]);
+            v_buf.extend_from_slice(sps);
+            v_buf.extend_from_slice(&[0, 0, 0, 1]);
+            v_buf.extend_from_slice(pps);
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0x21]);
+        } else {
+            v_buf.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, idx as u8, 0x11]);
+        }
+        v_buf.extend_from_slice(&[0x55; 256]);
+        let flags = if is_idr { MPEG_FLAG_IDR_FRAME } else { 0 };
+        muxer.write(v_pid, pts_90k, pts_90k, flags, v_buf).unwrap();
+        let adts = adts_frame(&asc, &[0x21, 0x10, 0x04, 0x60, idx as u8, 0x1C]).unwrap();
+        muxer.write(a_pid, pts_90k, pts_90k, 0, adts).unwrap();
+        muxer.get_data()
+    };
+
+    // Push frames 0..=6 so GopRingBuffer holds >200ms of demuxed frames ready for on-demand LL-HLS
+    for i in 0..=6 {
+        let ts_bytes = send_frame(&mut muxer, i);
+        let mut off = 0usize;
+        while off < ts_bytes.len() {
+            let end = (off + pub_conn.max_ts_payload_size).min(ts_bytes.len());
+            pub_conn
+                .send_data(
+                    pub_conn.elapsed_us(),
+                    Bytes::copy_from_slice(&ts_bytes[off..end]),
+                )
+                .await
+                .unwrap();
+            off = end;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Connect a single TLS + ALPN "h2" HTTP/2 client connection
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_key.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = TcpStream::connect(("127.0.0.1", hls_port)).await.unwrap();
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let tls_stream = connector.connect(server_name, tcp).await.unwrap();
+    assert_eq!(
+        tls_stream.get_ref().1.alpn_protocol(),
+        Some(b"h2".as_slice()),
+        "Service HLS listener must negotiate ALPN h2"
+    );
+
+    let (mut h2_sender, h2_conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    // 1. Request Multivariant Playlist (index.m3u8) -> triggers on-demand LL-HLS session & seals part_3_0
+    let master_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "https://localhost:{hls_port}/live/h2_cam/index.m3u8"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let master_resp = h2_sender.send_request(master_req).await.unwrap();
+    assert_eq!(master_resp.version(), Version::HTTP_2);
+    assert_eq!(master_resp.status(), StatusCode::OK);
+    let master_txt = String::from_utf8(
+        master_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(master_txt.contains("CODECS=\"avc1.64000a,mp4a.40.2\""));
+    assert!(master_txt.contains("RESOLUTION=64x64"));
+    assert!(master_txt.contains("h2_cam.m3u8"));
+
+    // 2. Multiplex init_v1.mp4 + blocking reload (msn=3, part=1) + preload hint (part_3_1.m4s) on ONE H2 conn
+    let mut s_init = h2_sender.clone();
+    let fut_init = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{hls_port}/live/h2_cam/init_v1.mp4"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let resp = s_init.send_request(req).await.unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    let mut s_m3u8 = h2_sender.clone();
+    let fut_block_m3u8 = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{hls_port}/live/h2_cam/h2_cam.m3u8?_HLS_msn=3&_HLS_part=1"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let resp = s_m3u8.send_request(req).await.unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    let mut s_part = h2_sender.clone();
+    let fut_preload_part = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{hls_port}/live/h2_cam/part_3_1.m4s"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let resp = s_part.send_request(req).await.unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    // Init segment returns immediately while blocking H2 streams wait on the same TCP/TLS connection
+    let init_bytes = tokio::time::timeout(Duration::from_secs(2), fut_init)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&init_bytes[4..8], b"ftyp");
+    assert!(!fut_block_m3u8.is_finished());
+    assert!(!fut_preload_part.is_finished());
+
+    // Push frames 7..=12 over SRT to seal part_3_1.m4s and wake both H2 streams
+    for i in 7..=12 {
+        let ts_bytes = send_frame(&mut muxer, i);
+        let mut off = 0usize;
+        while off < ts_bytes.len() {
+            let end = (off + pub_conn.max_ts_payload_size).min(ts_bytes.len());
+            pub_conn
+                .send_data(
+                    pub_conn.elapsed_us(),
+                    Bytes::copy_from_slice(&ts_bytes[off..end]),
+                )
+                .await
+                .unwrap();
+            off = end;
+        }
+    }
+
+    let (m3u8_res, part_res) = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::future::join(fut_block_m3u8, fut_preload_part),
+    )
+    .await
+    .expect("blocking H2 LL-HLS streams should wake once part_3_1 seals");
+    let m3u8_txt = String::from_utf8(m3u8_res.unwrap().to_vec()).unwrap();
+    let part_bytes = part_res.unwrap();
+    assert!(m3u8_txt.contains("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES"));
+    assert!(m3u8_txt.contains("part_3_1.m4s"));
+    assert_eq!(&part_bytes[4..8], b"moof");
+
+    pub_conn.close().await;
     svc.shutdown().await;
 }

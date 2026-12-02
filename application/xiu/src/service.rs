@@ -102,11 +102,22 @@ impl Service {
             }
             _ => None,
         };
-        let hls_listener = match &self.cfg.hls {
+        let hls_bound = match &self.cfg.hls {
             Some(c) if c.enabled => {
-                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                let tls_acceptor = match (
+                    c.tls_cert.as_deref().map(str::trim),
+                    c.tls_key.as_deref().map(str::trim),
+                ) {
+                    (Some(cert), Some(key)) => Some(
+                        hls_server::build_tls_acceptor(cert, key)
+                            .map_err(|e| anyhow::anyhow!("failed to initialize HLS TLS: {e}"))?,
+                    ),
+                    _ => None,
+                };
+                let listener = TcpListener::bind(c.socket_addr()).await.with_context(|| {
                     format!("failed to bind HLS listener on {}", c.socket_addr())
-                })?)
+                })?;
+                Some((listener, tls_acceptor))
             }
             _ => None,
         };
@@ -145,13 +156,16 @@ impl Service {
             }));
         }
 
-        if let (Some(listener), Some(c)) = (hls_listener, &self.cfg.hls) {
+        if let (Some((listener, tls_acceptor)), Some(c)) = (hls_bound, &self.cfg.hls) {
             let s3_client = Self::build_s3_client(c).await;
             let manager = HlsManager::new(Arc::clone(&hub), c.remuxer_config(), s3_client);
             let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
             let rx = shutdown_rx.clone();
             self.tasks.push(tokio::spawn(async move {
-                if let Err(err) = hls_server::serve_listener(listener, manager, auth, rx).await {
+                if let Err(err) =
+                    hls_server::serve_listener_with_tls(listener, manager, auth, tls_acceptor, rx)
+                        .await
+                {
                     log::error!("hls server error: {err}");
                 }
             }));
