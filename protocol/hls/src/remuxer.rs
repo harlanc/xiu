@@ -1,11 +1,13 @@
 use aws_sdk_s3::Client as S3Client;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
+use smallvec::SmallVec;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use xiu_core::hub::Hub;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, StreamKey, VideoCodec,
@@ -15,42 +17,200 @@ use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
 use xmpegts::ts::TsMuxer;
 
-use crate::config::{HlsRemuxerConfig, HlsTriggerMode};
+use crate::config::{HlsRemuxerConfig, HlsTriggerMode, HlsVariant};
 use crate::errors::MediaError;
+use crate::fmp4_segmenter::{Fmp4SessionControl, Fmp4Snapshot, Fmp4StreamSegmenter, PartLookup};
 use crate::m3u8::M3u8;
 use xiu_codec::aac::adts_frame;
 
-fn monotonic_ms() -> u64 {
+pub(crate) fn monotonic_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitOutcome<T> {
+    Ready(T),
+    Closed,
+    Timeout,
+}
+
 struct HlsSessionState {
     id: u64,
-    last_access_ms: AtomicU64,
-    first_ready: AtomicBool,
-    closing: AtomicBool,
-    ready_notify: Notify,
+    control: Arc<Fmp4SessionControl>,
+    fmp4_rx: Option<watch::Receiver<Arc<Fmp4Snapshot>>>,
 }
 
 impl HlsSessionState {
-    fn new(id: u64) -> Arc<Self> {
+    fn new(id: u64, fmp4_rx: Option<watch::Receiver<Arc<Fmp4Snapshot>>>) -> Arc<Self> {
         Arc::new(Self {
             id,
-            last_access_ms: AtomicU64::new(monotonic_ms()),
-            first_ready: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-            ready_notify: Notify::new(),
+            control: Arc::new(Fmp4SessionControl {
+                last_access_ms: AtomicU64::new(monotonic_ms()),
+                active_waiters: AtomicUsize::new(0),
+                first_ready: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
+                ready_notify: Notify::new(),
+            }),
+            fmp4_rx,
         })
     }
 
     #[inline]
     fn touch(&self) {
-        self.last_access_ms.store(monotonic_ms(), Ordering::Relaxed);
+        self.control
+            .last_access_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
     }
 }
 
-/// Manages HLS segmenters across `OnDemand` (lazy start + idle hibernate) and `EagerRecord` modes.
+pub struct Fmp4WaiterGuard {
+    control: Arc<Fmp4SessionControl>,
+}
+
+impl Fmp4WaiterGuard {
+    fn enter(control: Arc<Fmp4SessionControl>) -> Self {
+        control.active_waiters.fetch_add(1, Ordering::AcqRel);
+        control
+            .last_access_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        Self { control }
+    }
+}
+
+impl Drop for Fmp4WaiterGuard {
+    fn drop(&mut self) {
+        self.control
+            .last_access_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        self.control.active_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+pub struct Fmp4SessionHandle {
+    control: Arc<Fmp4SessionControl>,
+    rx: watch::Receiver<Arc<Fmp4Snapshot>>,
+    first_ready_timeout: Duration,
+    block_timeout: Duration,
+}
+
+impl Fmp4SessionHandle {
+    #[inline]
+    pub fn touch(&self) {
+        self.control
+            .last_access_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> Arc<Fmp4Snapshot> {
+        self.rx.borrow().clone()
+    }
+
+    pub async fn wait_first_ready(&mut self) -> Arc<Fmp4Snapshot> {
+        if self.control.first_ready.load(Ordering::Acquire) {
+            return self.rx.borrow().clone();
+        }
+        let _guard = Fmp4WaiterGuard::enter(Arc::clone(&self.control));
+        let _ = tokio::time::timeout(self.first_ready_timeout, async {
+            loop {
+                {
+                    let snap = self.rx.borrow_and_update();
+                    if snap.has_content
+                        || snap.closed
+                        || self.control.closing.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                }
+                if self.rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.rx.borrow().clone()
+    }
+
+    pub async fn wait_playlist(
+        &mut self,
+        req_msn: u64,
+        req_part: u64,
+    ) -> WaitOutcome<Arc<Fmp4Snapshot>> {
+        {
+            let snap = self.rx.borrow();
+            if snap.satisfies_playlist(req_msn, req_part) {
+                self.touch();
+                return WaitOutcome::Ready(Arc::clone(&snap));
+            }
+            if snap.closed {
+                return WaitOutcome::Closed;
+            }
+        }
+
+        let _guard = Fmp4WaiterGuard::enter(Arc::clone(&self.control));
+        let res = tokio::time::timeout(self.block_timeout, async {
+            loop {
+                {
+                    let snap = self.rx.borrow_and_update().clone();
+                    if snap.satisfies_playlist(req_msn, req_part) {
+                        return WaitOutcome::Ready(snap);
+                    }
+                    if snap.closed {
+                        return WaitOutcome::Closed;
+                    }
+                }
+                if self.rx.changed().await.is_err() {
+                    let snap = self.rx.borrow().clone();
+                    return if snap.satisfies_playlist(req_msn, req_part) {
+                        WaitOutcome::Ready(snap)
+                    } else {
+                        WaitOutcome::Closed
+                    };
+                }
+            }
+        })
+        .await;
+
+        res.unwrap_or(WaitOutcome::Timeout)
+    }
+
+    pub async fn wait_part(&mut self, msn: u64, part_idx: usize) -> WaitOutcome<Bytes> {
+        match self.rx.borrow().resolve_part(msn, part_idx) {
+            PartLookup::Ready(bytes) => {
+                self.touch();
+                return WaitOutcome::Ready(bytes);
+            }
+            PartLookup::NotFound => return WaitOutcome::Closed,
+            PartLookup::Wait => {}
+        }
+
+        let _guard = Fmp4WaiterGuard::enter(Arc::clone(&self.control));
+        let res = tokio::time::timeout(self.block_timeout, async {
+            loop {
+                let lookup = self.rx.borrow_and_update().resolve_part(msn, part_idx);
+                match lookup {
+                    PartLookup::Ready(bytes) => return WaitOutcome::Ready(bytes),
+                    PartLookup::NotFound => return WaitOutcome::Closed,
+                    PartLookup::Wait => {}
+                }
+                if self.rx.changed().await.is_err() {
+                    return match self.rx.borrow().resolve_part(msn, part_idx) {
+                        PartLookup::Ready(bytes) => WaitOutcome::Ready(bytes),
+                        _ => WaitOutcome::Closed,
+                    };
+                }
+            }
+        })
+        .await;
+
+        res.unwrap_or(WaitOutcome::Timeout)
+    }
+}
+
+/// Manages HLS segmenters across `OnDemand` (lazy start + idle hibernate) and `EagerRecord` modes
+/// for `mpegts`, `fmp4`, and `low_latency` variants.
 pub struct HlsManager {
     hub: Arc<Hub>,
     config: HlsRemuxerConfig,
@@ -79,6 +239,14 @@ impl HlsManager {
         &self.config
     }
 
+    pub fn variant(&self) -> HlsVariant {
+        self.config.variant
+    }
+
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
     fn spawn_eager_watcher(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         let mut publish_rx = self.hub.watch_publish();
@@ -102,6 +270,115 @@ impl HlsManager {
         });
     }
 
+    /// Acquires an active `Fmp4` / `LowLatency` session handle, lazily starting one when
+    /// `create_on_demand == true`.
+    pub async fn acquire_fmp4_session(
+        self: &Arc<Self>,
+        key: &StreamKey,
+        create_on_demand: bool,
+    ) -> Option<Fmp4SessionHandle> {
+        if self.config.variant == HlsVariant::MpegTs {
+            return None;
+        }
+        let existing = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key)
+                .cloned()
+                .filter(|s| !s.control.closing.load(Ordering::Acquire))
+        };
+
+        let state = match existing {
+            Some(s) => {
+                s.touch();
+                s
+            }
+            None if create_on_demand => self.ensure_session(key, true).await?,
+            None => return None,
+        };
+
+        let rx = state.fmp4_rx.as_ref()?.clone();
+        let frag_secs = self.config.fragment.unwrap_or(2).max(1) as u64;
+        Some(Fmp4SessionHandle {
+            control: Arc::clone(&state.control),
+            rx,
+            first_ready_timeout: Duration::from_secs((frag_secs * 2).max(3)),
+            block_timeout: Duration::from_secs((frag_secs * 3).max(6)),
+        })
+    }
+
+    /// Renders a Multivariant (`index.m3u8` / `master.m3u8`) playlist for `MpegTs` streams
+    /// using live `TrackCatalog` metadata.
+    pub fn render_mpegts_master_playlist(
+        &self,
+        key: &StreamKey,
+        passthrough_query: &str,
+    ) -> Option<Bytes> {
+        let stream = self.hub.get(key)?;
+        let tracks = stream.ring.tracks.load();
+        let mut codecs = SmallVec::<[String; 2]>::new();
+        let mut resolution = None;
+
+        if let Some(v) = tracks.video.as_deref() {
+            match v {
+                VideoCodecConfig::H264 {
+                    sps, width, height, ..
+                } => {
+                    codecs.push(xiu_codec::h264::rfc6381_codec(sps));
+                    if *width > 0 && *height > 0 {
+                        resolution = Some((*width, *height));
+                    }
+                }
+                VideoCodecConfig::H265 {
+                    sps, width, height, ..
+                } => {
+                    codecs.push(xiu_codec::h265::rfc6381_codec(sps));
+                    if *width > 0 && *height > 0 {
+                        resolution = Some((*width, *height));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(AudioCodecConfig::Aac { asc, .. }) = tracks.audio.as_deref() {
+            codecs.push(xiu_codec::aac::rfc6381_codec(asc));
+        }
+        if codecs.is_empty() {
+            codecs.push("avc1.64001f,mp4a.40.2".to_owned());
+        }
+
+        let mut out = String::with_capacity(256);
+        let _ = writeln!(out, "#EXTM3U");
+        let _ = writeln!(out, "#EXT-X-VERSION:3");
+        let _ = write!(
+            out,
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"{}\"",
+            codecs.join(",")
+        );
+        if let Some((w, h)) = resolution {
+            let _ = write!(out, ",RESOLUTION={w}x{h}");
+        }
+        out.push('\n');
+
+        let prefix = self.config.prefix.as_deref().map(|p| {
+            format!(
+                "{}/{}/{}/",
+                p.trim_end_matches('/'),
+                key.app(),
+                key.stream()
+            )
+        });
+        let base = match prefix {
+            Some(p) => format!("{p}{}.m3u8", key.stream()),
+            None => format!("{}.m3u8", key.stream()),
+        };
+        if passthrough_query.is_empty() {
+            let _ = writeln!(out, "{base}");
+        } else {
+            let _ = writeln!(out, "{base}?{passthrough_query}");
+        }
+        Some(Bytes::from(out))
+    }
+
     /// Called by the HTTP server on `.m3u8` / `.ts` requests.
     /// Touches idle timer, lazily starts `OnDemand` slicing on playlist request, and waits briefly for first segment.
     pub async fn on_http_request(self: &Arc<Self>, key: &StreamKey, is_playlist: bool) {
@@ -109,7 +386,7 @@ impl HlsManager {
             let map = self.sessions.lock().unwrap();
             map.get(key)
                 .cloned()
-                .filter(|s| !s.closing.load(Ordering::Acquire))
+                .filter(|s| !s.control.closing.load(Ordering::Acquire))
         };
 
         let state = match existing {
@@ -123,12 +400,12 @@ impl HlsManager {
 
         if is_playlist {
             if let Some(s) = state {
-                if !s.first_ready.load(Ordering::Acquire) {
+                if !s.control.first_ready.load(Ordering::Acquire) {
                     let _ = tokio::time::timeout(Duration::from_millis(650), async {
                         loop {
-                            let notified = s.ready_notify.notified();
-                            if s.first_ready.load(Ordering::Acquire)
-                                || s.closing.load(Ordering::Acquire)
+                            let notified = s.control.ready_notify.notified();
+                            if s.control.first_ready.load(Ordering::Acquire)
+                                || s.control.closing.load(Ordering::Acquire)
                             {
                                 break;
                             }
@@ -149,7 +426,7 @@ impl HlsManager {
         {
             let map = self.sessions.lock().unwrap();
             if let Some(existing) = map.get(key) {
-                if !existing.closing.load(Ordering::Acquire) {
+                if !existing.control.closing.load(Ordering::Acquire) {
                     existing.touch();
                     return Some(Arc::clone(existing));
                 }
@@ -173,25 +450,49 @@ impl HlsManager {
         let reader =
             stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
 
-        let state = {
+        let fmp4_pair = if self.config.variant != HlsVariant::MpegTs {
+            let prefix = self.config.prefix.as_deref().map(|p| {
+                format!(
+                    "{}/{}/{}/",
+                    p.trim_end_matches('/'),
+                    key.app(),
+                    key.stream()
+                )
+            });
+            let init_snap = Arc::new(Fmp4Snapshot::empty(
+                self.config.variant,
+                key.stream().to_owned(),
+                prefix,
+            ));
+            let (tx, rx) = watch::channel(init_snap);
+            Some((tx, rx))
+        } else {
+            None
+        };
+
+        let (watch_tx, state) = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(existing) = map.get(key) {
-                if !existing.closing.load(Ordering::Acquire) {
+                if !existing.control.closing.load(Ordering::Acquire) {
                     existing.touch();
                     return Some(Arc::clone(existing));
                 }
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let s = HlsSessionState::new(id);
+            let (tx_opt, rx_opt) = match fmp4_pair {
+                Some((tx, rx)) => (Some(tx), Some(rx)),
+                None => (None, None),
+            };
+            let s = HlsSessionState::new(id, rx_opt);
             map.insert(key.clone(), Arc::clone(&s));
-            s
+            (tx_opt, s)
         };
 
         let mgr = Arc::clone(self);
         let key_cloned = key.clone();
         let state_bg = Arc::clone(&state);
         tokio::spawn(async move {
-            mgr.run_segmenter_session(key_cloned, reader, state_bg)
+            mgr.run_segmenter_session(key_cloned, reader, state_bg, watch_tx)
                 .await;
         });
 
@@ -203,34 +504,51 @@ impl HlsManager {
         key: StreamKey,
         reader: RingReader,
         state: Arc<HlsSessionState>,
+        watch_tx: Option<watch::Sender<Arc<Fmp4Snapshot>>>,
     ) {
-        let seg_res = StreamSegmenter::new(
-            key.clone(),
-            Arc::clone(&self.hub),
-            &self.config,
-            self.s3_client.clone(),
-            Arc::clone(&state),
-        );
-        match seg_res {
-            Ok(mut segmenter) => {
-                if let Err(err) = segmenter.run(reader, self.config.mode).await {
-                    log::warn!("hls segmenter error for {key}: {err}");
-                }
-                let _ = segmenter.finish().await;
+        if let Some(tx) = watch_tx {
+            let mut segmenter = Fmp4StreamSegmenter::new(
+                key.clone(),
+                Arc::clone(&self.hub),
+                &self.config,
+                self.s3_client.clone(),
+                tx,
+                Arc::clone(&state.control),
+                monotonic_ms,
+            );
+            if let Err(err) = segmenter.run(reader, self.config.mode).await {
+                log::warn!("hls fmp4 segmenter error for {key}: {err}");
             }
-            Err(err) => {
-                log::error!("failed to init hls segmenter for {key}: {err}");
+            segmenter.finish().await;
+        } else {
+            let seg_res = StreamSegmenter::new(
+                key.clone(),
+                Arc::clone(&self.hub),
+                &self.config,
+                self.s3_client.clone(),
+                Arc::clone(&state),
+            );
+            match seg_res {
+                Ok(mut segmenter) => {
+                    if let Err(err) = segmenter.run(reader, self.config.mode).await {
+                        log::warn!("hls segmenter error for {key}: {err}");
+                    }
+                    let _ = segmenter.finish().await;
+                }
+                Err(err) => {
+                    log::error!("failed to init hls segmenter for {key}: {err}");
+                }
             }
         }
 
-        state.closing.store(true, Ordering::Release);
+        state.control.closing.store(true, Ordering::Release);
         {
             let mut map = self.sessions.lock().unwrap();
             if map.get(&key).is_some_and(|cur| cur.id == state.id) {
                 map.remove(&key);
             }
         }
-        state.ready_notify.notify_waiters();
+        state.control.ready_notify.notify_waiters();
     }
 }
 
@@ -323,7 +641,7 @@ impl StreamSegmenter {
                 _ = idle_tick.tick(), if matches!(mode, HlsTriggerMode::OnDemand { .. }) => {
                     if let HlsTriggerMode::OnDemand { idle_timeout_secs } = mode {
                         let idle_ms = monotonic_ms().saturating_sub(
-                            self.state.last_access_ms.load(Ordering::Relaxed)
+                            self.state.control.last_access_ms.load(Ordering::Relaxed)
                         );
                         if idle_ms >= idle_timeout_secs.max(1) * 1_000 {
                             log::info!("hls on-demand session idle ({idle_ms}ms) for {}, hibernating", self.key);
@@ -381,7 +699,7 @@ impl StreamSegmenter {
                 if *is_keyframe && self.has_packets_in_seg {
                     let seg_start = self.seg_start_dts_us.unwrap_or(frame.dts_us);
                     let elapsed = frame.dts_us - seg_start;
-                    let threshold = if self.state.first_ready.load(Ordering::Relaxed) {
+                    let threshold = if self.state.control.first_ready.load(Ordering::Relaxed) {
                         self.fragment_us
                     } else {
                         (self.fragment_us / 2).max(500_000)
@@ -516,8 +834,11 @@ impl StreamSegmenter {
                 .await?;
             self.m3u8.refresh_playlist()?;
             self.hub.notify_hls(&self.key, &seg_path);
-            self.state.first_ready.store(true, Ordering::Release);
-            self.state.ready_notify.notify_waiters();
+            self.state
+                .control
+                .first_ready
+                .store(true, Ordering::Release);
+            self.state.control.ready_notify.notify_waiters();
         }
 
         self.ts_muxer.reset();
@@ -530,7 +851,7 @@ impl StreamSegmenter {
         if self.stream_closed && self.need_record && self.has_packets_in_seg {
             let _ = self.cut_segment(self.last_dts_us, false, true).await;
         }
-        self.state.closing.store(true, Ordering::Release);
+        self.state.control.closing.store(true, Ordering::Release);
         self.m3u8.clear().await
     }
 }
