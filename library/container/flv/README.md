@@ -4,7 +4,7 @@ Pure Rust FLV (Flash Video) container muxer and demuxer for the [xiu](https://gi
 
 ## Overview
 
-`xflv` implements FLV header/tag parsing and serialization, AMF0 metadata handling, and AVC/HEVC/AAC tag encapsulation for RTMP and HTTP-FLV streaming.
+`xflv` implements FLV header/tag parsing and serialization, AMF0 (`Object`, `EcmaArray`, `StrictArray`, `LongUTF8String`, `Undefined`) handling, and stateless Classic FLV + **Enhanced RTMP (v1/v2)** (`eflv`) tag demuxing/muxing (`avc1`, `hvc1` with `CodedFramesX` optimization, `av01`, `mp4a`, `Opus`, `ModEx` nanosecond offsets, `Multitrack`, and HDR `colorInfo` metadata) for RTMP and HTTP-FLV streaming.
 
 ## Usage
 

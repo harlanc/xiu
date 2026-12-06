@@ -31,6 +31,7 @@ ring_capacity = 2048
 enabled = true
 bind = "0.0.0.0"
 port = 8080
+legacy_hevc = false      # false (default): standard E-FLV 'hvc1'; true: legacy CodecID=12 (0x1C)
 
 [hls]
 enabled = true

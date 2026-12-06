@@ -238,3 +238,299 @@ async fn rtmp_push_and_pull_relay_end_to_end_over_tcp() {
     drop(guard);
     let _ = TcpStream::connect(("127.0.0.1", origin_port)).await;
 }
+
+#[tokio::test]
+async fn enhanced_rtmp_av1_coded_frames_packet_type_1_roundtrip() {
+    let seq_payload: &[u8] = &[
+        0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x06, 0x80, 0x40,
+    ];
+    let mut seq_obu = vec![(1u8 << 3) | 0x02, seq_payload.len() as u8];
+    seq_obu.extend_from_slice(seq_payload);
+    let (raw_av1c, norm_seq, w, h) = xiu_codec::av1::build_av1c_from_seq_header(&seq_obu).unwrap();
+    assert_eq!((w, h), (1920, 1080));
+
+    let vcfg = VideoCodecConfig::Av1 {
+        seq_header_obu: norm_seq.clone(),
+        raw_av1c,
+        width: w,
+        height: h,
+    };
+    let kf_obu = Bytes::from_static(&[(6u8 << 3) | 0x02, 0x03, 0x10, 0xAA, 0xBB]);
+    let kf_frame = MediaFrame {
+        dts_us: 40_000,
+        pts_us: 40_000,
+        payload: FramePayload::Video {
+            codec: VideoCodec::Av1,
+            is_keyframe: true,
+            total_bytes: kf_obu.len(),
+            units: Arc::from([kf_obu.clone()]),
+        },
+    };
+
+    let mut queue = VectoredPacketQueue::new();
+    let mut parts: SmallVec<[Bytes; 16]> = SmallVec::new();
+    encode_video_seq_msg(&vcfg, 1, CHUNK_SIZE as usize, &mut parts, &mut queue);
+    encode_media_frame_msg(&kf_frame, 1, CHUNK_SIZE as usize, &mut parts, &mut queue).unwrap();
+
+    let (mut writer, mut reader) = tokio::io::duplex(16 * 1024);
+    let _ = queue
+        .flush_vectored(&mut writer, Duration::from_secs(2))
+        .await
+        .unwrap();
+    drop(writer);
+    let mut wire = Vec::new();
+    reader.read_to_end(&mut wire).await.unwrap();
+
+    let mut unpkt = ChunkUnpacketizer::new();
+    unpkt.update_max_chunk_size(CHUNK_SIZE as usize);
+    unpkt.extend_data(&wire);
+    let UnpackResult::Chunks(chunks) = unpkt.read_chunks().unwrap() else {
+        panic!("expected chunks");
+    };
+    assert_eq!(chunks.len(), 2);
+    // SequenceStart = 0x90 + "av01"; CodedFrames = 0x91 (NOT 0x93 CodedFramesX!) + "av01"
+    assert_eq!(&chunks[0].payload[..5], &[0x90, b'a', b'v', b'0', b'1']);
+    assert_eq!(&chunks[1].payload[..5], &[0x91, b'a', b'v', b'0', b'1']);
+
+    let hub = Hub::new();
+    let mut pub_ctx = RtmpPublisher::start(&hub, "live", "av1_unit", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    for c in chunks {
+        let ts = c.message_header.timestamp;
+        if let Some(RtmpMessageData::VideoData { data }) = MessageParser::new(c).parse().unwrap() {
+            pub_ctx.on_video_data(data.freeze(), ts);
+        }
+    }
+
+    let key = StreamKey::new("live", "av1_unit").unwrap();
+    let (_s, mut rr) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+    match rr.next_batch(8).await {
+        ReadBatch::TracksUpdated(cat) => match cat.video.as_deref() {
+            Some(VideoCodecConfig::Av1 { width, height, .. }) => {
+                assert_eq!((*width, *height), (1920, 1080));
+            }
+            other => panic!("expected Av1 config, got {other:?}"),
+        },
+        other => panic!("expected TracksUpdated, got {other:?}"),
+    }
+    match rr.next_batch(8).await {
+        ReadBatch::Frames { items, .. } => {
+            assert_eq!(items.len(), 1);
+            assert!(items[0].is_video_keyframe());
+        }
+        other => panic!("expected Frames, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn enhanced_rtmp_negotiation_mixed_hevc_opus_subscribers_and_reconnect_request() {
+    use indexmap::IndexMap;
+    use rtmp::handshake::{define::ClientHandshakeState, handshake_client::SimpleHandshakeClient};
+    use rtmp::netconnection::writer::{ConnectProperties, NetConnection};
+    use rtmp::netstream::writer::NetStreamWriter;
+    use rtmp::rtmp::RtmpServer;
+    use xflv::amf0::Amf0ValueType;
+
+    let hub = Hub::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let hub_srv = Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = RtmpServer::serve_listener(listener, hub_srv, 1, None, None, shutdown_rx).await;
+    });
+
+    // Publish H.265 + Opus stream into Hub
+    let key = StreamKey::new("live", "ertmp_mix").unwrap();
+    let guard = hub
+        .publish(key, "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    let vps = Bytes::from_static(&[0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]);
+    let sps = Bytes::from_static(&[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5, 0x96, 0x56, 0x69, 0x24,
+    ]);
+    let pps = Bytes::from_static(&[0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89]);
+    guard.stream.ring.set_video_config(VideoCodecConfig::H265 {
+        vps,
+        sps,
+        pps,
+        width: 1920,
+        height: 1080,
+    });
+    guard.stream.ring.set_audio_config(AudioCodecConfig::Opus {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    guard.stream.ring.push(Arc::new(MediaFrame {
+        dts_us: 0,
+        pts_us: 0,
+        payload: FramePayload::Video {
+            codec: VideoCodec::H265,
+            is_keyframe: true,
+            total_bytes: 4,
+            units: Arc::from([Bytes::from_static(&[0x26, 0x01, 0xAA, 0xBB])]),
+        },
+    }));
+    guard.stream.ring.push(Arc::new(MediaFrame {
+        dts_us: 20_000,
+        pts_us: 20_000,
+        payload: FramePayload::Audio {
+            codec: AudioCodec::Opus,
+            data: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+        },
+    }));
+
+    async fn connect_and_play(port: u16, announce_enhanced: bool) -> (tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf, ChunkUnpacketizer, Vec<RtmpMessageData>) {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut r, mut w) = stream.into_split();
+        let mut hs = SimpleHandshakeClient::new();
+        hs.handshake(&mut w).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < 1 + 1536 * 2 {
+            let n = r.read(&mut buf).await.unwrap();
+            total += n;
+            hs.extend_data(&buf[..n]);
+        }
+        hs.handshake(&mut w).await.unwrap();
+        assert!(hs.state == ClientHandshakeState::Finish);
+
+        let mut unpkt = ChunkUnpacketizer::new();
+        let rem = hs.get_remaining_bytes();
+        if !rem.is_empty() {
+            unpkt.extend_data(&rem);
+        }
+
+        use rtmp::protocol_control_messages::writer::ProtocolControlMessagesWriter;
+        let mut props = ConnectProperties::new("live".to_owned());
+        props.announce_enhanced = announce_enhanced;
+        ProtocolControlMessagesWriter::new(&mut w)
+            .write_set_chunk_size(CHUNK_SIZE)
+            .await
+            .unwrap();
+        NetConnection::new(&mut w)
+            .write_connect(&1.0, &props)
+            .await
+            .unwrap();
+        NetConnection::new(&mut w)
+            .write_create_stream(&2.0)
+            .await
+            .unwrap();
+        NetStreamWriter::new(&mut w)
+            .write_play(&0.0, "ertmp_mix", &0.0, &0.0, &false)
+            .await
+            .unwrap();
+
+        let mut msgs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(UnpackResult::Chunks(chunks)) = unpkt.read_chunks() {
+                for c in chunks {
+                    if let Ok(Some(m)) = MessageParser::new(c).parse() {
+                        if let RtmpMessageData::SetChunkSize { chunk_size } = &m {
+                            unpkt.update_max_chunk_size(*chunk_size as usize);
+                        }
+                        msgs.push(m);
+                    }
+                }
+            }
+            let has_video_frame = msgs.iter().filter(|m| matches!(m, RtmpMessageData::VideoData { .. })).count() >= 2;
+            if has_video_frame {
+                break;
+            }
+            let n = tokio::time::timeout(Duration::from_millis(200), r.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            unpkt.extend_data(&buf[..n]);
+        }
+        (r, w, unpkt, msgs)
+    }
+
+    // 1. Enhanced RTMP client receives echoed fourCcList/capsEx + `hvc1` (0x90/0x93) + zero-transcode `Opus` (0x90/0x91)
+    let (mut enh_r, _enh_w, mut enh_unpkt, enh_msgs) = connect_and_play(port, true).await;
+    let echoed_enhanced = enh_msgs.iter().any(|m| match m {
+        RtmpMessageData::Amf0Command {
+            command_name: Amf0ValueType::UTF8String(cmd),
+            command_object: Amf0ValueType::Object(obj),
+            ..
+        } if cmd == "_result" => obj.contains_key("fourCcList") && obj.contains_key("capsEx"),
+        _ => false,
+    });
+    assert!(echoed_enhanced, "server _result must echo E-RTMP capabilities");
+
+    let enh_videos: Vec<&[u8]> = enh_msgs
+        .iter()
+        .filter_map(|m| match m {
+            RtmpMessageData::VideoData { data } => Some(data.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(&enh_videos[0][..5], &[0x90, b'h', b'v', b'c', b'1']);
+    assert_eq!(&enh_videos[1][..5], &[0x93, b'h', b'v', b'c', b'1']);
+
+    let enh_audios: Vec<&[u8]> = enh_msgs
+        .iter()
+        .filter_map(|m| match m {
+            RtmpMessageData::AudioData { data } => Some(data.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(enh_audios.len() >= 2);
+    assert_eq!(&enh_audios[0][..5], &[0x90, b'O', b'p', b'u', b's']);
+    assert_eq!(&enh_audios[1][..5], &[0x91, b'O', b'p', b'u', b's']);
+
+    // 2. Legacy RTMP client on the SAME stream receives fallback CodecID=12 (`0x1C` / `0x1C`)
+    let (_leg_r, _leg_w, _leg_unpkt, leg_msgs) = connect_and_play(port, false).await;
+    let leg_videos: Vec<&[u8]> = leg_msgs
+        .iter()
+        .filter_map(|m| match m {
+            RtmpMessageData::VideoData { data } => Some(data.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(&leg_videos[0][..2], &[0x1C, 0x00]);
+    assert_eq!(&leg_videos[1][..2], &[0x1C, 0x01]);
+
+    // 3. Trigger graceful shutdown -> Enhanced client receives `NetConnection.Connect.ReconnectRequest`!
+    let _ = shutdown_tx.send(true);
+    let mut tail = Vec::new();
+    enh_r.read_to_end(&mut tail).await.unwrap();
+    if !tail.is_empty() {
+        enh_unpkt.extend_data(&tail);
+    }
+    let mut saw_reconnect = false;
+    if let Ok(UnpackResult::Chunks(chunks)) = enh_unpkt.read_chunks() {
+        for c in chunks {
+            if let Ok(Some(RtmpMessageData::Amf0Command {
+                command_name: Amf0ValueType::UTF8String(cmd),
+                others,
+                ..
+            })) = MessageParser::new(c).parse()
+            {
+                if cmd == "onStatus" {
+                    if let Some(Amf0ValueType::Object( info )) = others.first() {
+                        let expected: IndexMap<_, _> = info.clone();
+                        if matches!(
+                            expected.get("code"),
+                            Some(Amf0ValueType::UTF8String(code))
+                                if code == "NetConnection.Connect.ReconnectRequest"
+                        ) {
+                            saw_reconnect = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_reconnect, "Enhanced client with CapsEx::Reconnect must receive ReconnectRequest on shutdown");
+    drop(guard);
+}

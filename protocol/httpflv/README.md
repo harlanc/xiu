@@ -7,7 +7,8 @@ Zero-copy HTTP-FLV server with vectored writes for the [xiu](https://github.com/
 `httpflv` serves live FLV streams over HTTP directly from `xiu-core`'s `GopRingBuffer`, supporting:
 
 - **Zero-copy vectored writes** for high-concurrency fan-out.
-- **Cross-protocol ingest**: Play streams ingested via RTMP, RTSP, WebRTC (WHIP), or SRT.
+- **Enhanced FLV (v1/v2) & Legacy compatibility**: Emits standard Enhanced FLV (`hvc1` with `CodedFramesX`, `av01`, and HDR `colorInfo` metadata) by default, with `legacy_hevc` server option and per-request `?hevc=legacy|enhanced` & `?audio=opus` (zero-transcode `OpusHead` passthrough) query overrides.
+- **Cross-protocol ingest**: Play streams ingested via RTMP / Enhanced RTMP, RTSP, WebRTC (WHIP), or SRT.
 - **Optional audio transcoding** (`audio-transcode` feature, enabled by default).
 
 ## Usage

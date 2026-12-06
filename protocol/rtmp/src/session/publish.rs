@@ -2,26 +2,31 @@ use bytes::{Bytes, BytesMut};
 use bytesio::bytes_reader::BytesReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use xflv::amf0::{amf0_reader::Amf0Reader, amf0_to_json, Amf0ValueType};
-use xiu_codec::{
-    aac::parse_asc_with_fallback, h264::parse_avcc, h265::parse_hvcc,
-    nalu::split_length_prefixed_nalus,
+use xflv::{
+    amf0::{amf0_reader::Amf0Reader, amf0_to_json, Amf0ValueType},
+    eflv::{
+        demux_audio_tag, demux_video_tag, DemuxedFlvAudio, DemuxedFlvVideo,
+        INTERNAL_ERTMP_COLOR_INFO_KEY,
+    },
 };
 use xiu_core::hub::{Hub, PublisherGuard};
 use xiu_core::io::TimelineNormalizer;
-use xiu_core::media::{
-    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey, VideoCodec, VideoCodecConfig,
-};
+use xiu_core::media::{AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey};
 
 use super::errors::{SessionError, SessionErrorValue};
 
-/// Zero-copy RTMP Push demuxer feeding `xiu_core::hub::Hub` directly.
+/// Zero-copy RTMP / Enhanced RTMP (v1/v2) Push demuxer feeding `xiu_core::hub::Hub` directly.
 pub struct RtmpPublisher {
     guard: PublisherGuard,
     normalizer: TimelineNormalizer,
+    last_emitted_dts_us: i64,
     avc_nalu_len_size: usize,
     hevc_nalu_len_size: usize,
+    opus_channels: u8,
     g711_configured: bool,
+    legacy_opus_configured: bool,
+    user_metadata: serde_json::Map<String, serde_json::Value>,
+    color_info_entry: Option<serde_json::Value>,
 }
 
 impl RtmpPublisher {
@@ -46,15 +51,44 @@ impl RtmpPublisher {
         Ok(Self {
             guard,
             normalizer: TimelineNormalizer::new(),
+            last_emitted_dts_us: 0,
             avc_nalu_len_size: 4,
             hevc_nalu_len_size: 4,
+            opus_channels: 2,
             g711_configured: false,
+            legacy_opus_configured: false,
+            user_metadata: serde_json::Map::new(),
+            color_info_entry: None,
         })
     }
 
     #[inline]
     pub fn stream(&self) -> &Arc<xiu_core::hub::Stream> {
         &self.guard.stream
+    }
+
+    #[inline]
+    fn compute_dts_us(&mut self, timestamp_ms: u32, nano_offset_ns: u32) -> i64 {
+        let base_us = self.normalizer.normalize_monotonic(timestamp_ms, 1_000);
+        let sub_ms_us = i64::from((nano_offset_ns.min(999_999) + 500) / 1_000);
+        let dts_us = (base_us + sub_ms_us).max(self.last_emitted_dts_us);
+        self.last_emitted_dts_us = dts_us;
+        dts_us
+    }
+
+    fn publish_combined_metadata(&self, dts_us: i64) {
+        let mut combined = self.user_metadata.clone();
+        if let Some(ci) = &self.color_info_entry {
+            combined.insert(INTERNAL_ERTMP_COLOR_INFO_KEY.to_owned(), ci.clone());
+        }
+        let frame = Arc::new(MediaFrame {
+            dts_us,
+            pts_us: dts_us,
+            payload: FramePayload::MetaData {
+                properties: Arc::new(combined),
+            },
+        });
+        self.guard.stream.ring.set_metadata(frame);
     }
 
     pub fn on_meta_data(&mut self, raw: Bytes, timestamp: u32) {
@@ -69,67 +103,57 @@ impl RtmpPublisher {
             return;
         };
 
-        let mut json_map = serde_json::Map::with_capacity(props.len());
+        self.user_metadata.clear();
         for (k, v) in props {
+            if k == INTERNAL_ERTMP_COLOR_INFO_KEY {
+                continue;
+            }
             if let Some(jv) = amf0_to_json(v) {
-                json_map.insert(k, jv);
+                self.user_metadata.insert(k, jv);
             }
         }
-        let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-        let frame = Arc::new(MediaFrame {
-            dts_us,
-            pts_us: dts_us,
-            payload: FramePayload::MetaData {
-                properties: Arc::new(json_map),
-            },
-        });
-        self.guard.stream.ring.set_metadata(frame);
+        let dts_us = self.compute_dts_us(timestamp, 0);
+        self.publish_combined_metadata(dts_us);
     }
 
     pub fn on_audio_data(&mut self, raw: Bytes, timestamp: u32) {
-        if raw.is_empty() {
+        let Some(evt) = demux_audio_tag(raw, &mut self.opus_channels) else {
             return;
-        }
-        let flags = raw[0];
-        let sound_format = flags >> 4;
-        let sound_type = flags & 0x01;
-
-        match sound_format {
-            10 => {
-                if raw.len() < 2 {
-                    return;
+        };
+        match evt {
+            DemuxedFlvAudio::Config(cfg) => {
+                if matches!(cfg, AudioCodecConfig::Opus { .. }) {
+                    self.legacy_opus_configured = true;
                 }
-                let pkt_type = raw[1];
-                let body = raw.slice(2..);
-                if pkt_type == 0 {
-                    let fallback_ch = if sound_type == 1 { 2 } else { 1 };
-                    if let Some((sample_rate, channels)) =
-                        parse_asc_with_fallback(&body, fallback_ch)
-                    {
-                        self.guard
-                            .stream
-                            .ring
-                            .set_audio_config(AudioCodecConfig::Aac {
-                                asc: body,
-                                sample_rate,
-                                channels,
-                            });
-                    }
-                } else if pkt_type == 1 && !body.is_empty() {
-                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-                    self.guard.stream.ring.push(Arc::new(MediaFrame {
-                        dts_us,
-                        pts_us: dts_us,
-                        payload: FramePayload::Audio {
-                            codec: AudioCodec::Aac,
-                            data: body,
-                        },
-                    }));
-                }
+                self.guard.stream.ring.set_audio_config(cfg);
             }
-            7 | 8 => {
-                let is_alaw = sound_format == 7;
-                let channels = if sound_type == 1 { 2 } else { 1 };
+            DemuxedFlvAudio::Frame {
+                codec,
+                data,
+                nano_offset_ns,
+            } => {
+                if codec == AudioCodec::Opus && !self.legacy_opus_configured {
+                    self.guard
+                        .stream
+                        .ring
+                        .set_audio_config(AudioCodecConfig::Opus {
+                            sample_rate: 48_000,
+                            channels: self.opus_channels,
+                        });
+                    self.legacy_opus_configured = true;
+                }
+                let dts_us = self.compute_dts_us(timestamp, nano_offset_ns);
+                self.guard.stream.ring.push(Arc::new(MediaFrame {
+                    dts_us,
+                    pts_us: dts_us,
+                    payload: FramePayload::Audio { codec, data },
+                }));
+            }
+            DemuxedFlvAudio::LegacyG711 {
+                is_alaw,
+                channels,
+                data,
+            } => {
                 if !self.g711_configured {
                     self.guard
                         .stream
@@ -141,136 +165,67 @@ impl RtmpPublisher {
                         });
                     self.g711_configured = true;
                 }
-                let body = raw.slice(1..);
-                if !body.is_empty() {
-                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-                    let codec = if is_alaw {
-                        AudioCodec::Pcma
-                    } else {
-                        AudioCodec::Pcmu
-                    };
-                    self.guard.stream.ring.push(Arc::new(MediaFrame {
-                        dts_us,
-                        pts_us: dts_us,
-                        payload: FramePayload::Audio { codec, data: body },
-                    }));
-                }
+                let dts_us = self.compute_dts_us(timestamp, 0);
+                let codec = if is_alaw {
+                    AudioCodec::Pcma
+                } else {
+                    AudioCodec::Pcmu
+                };
+                self.guard.stream.ring.push(Arc::new(MediaFrame {
+                    dts_us,
+                    pts_us: dts_us,
+                    payload: FramePayload::Audio { codec, data },
+                }));
             }
-            13 => {
-                let body = raw.slice(1..);
-                if !body.is_empty() {
-                    let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-                    self.guard.stream.ring.push(Arc::new(MediaFrame {
-                        dts_us,
-                        pts_us: dts_us,
-                        payload: FramePayload::Audio {
-                            codec: AudioCodec::Opus,
-                            data: body,
-                        },
-                    }));
-                }
-            }
-            _ => {}
+            DemuxedFlvAudio::MultichannelConfig { .. } | DemuxedFlvAudio::SequenceEnd => {}
         }
     }
 
     pub fn on_video_data(&mut self, raw: Bytes, timestamp: u32) {
-        if raw.len() < 5 || (raw[0] & 0x80) != 0 {
-            return;
-        }
-        let frame_type = (raw[0] >> 4) & 0x07;
-        let codec_id = raw[0] & 0x0f;
-        let is_keyframe = frame_type == 1;
-        let pkt_type = raw[1];
-        let cts_raw = ((raw[2] as i32) << 16) | ((raw[3] as i32) << 8) | (raw[4] as i32);
-        let cts_ms = if (cts_raw & 0x0080_0000) != 0 {
-            cts_raw | !0x00FF_FFFF
-        } else {
-            cts_raw
-        };
-        let body = raw.slice(5..);
-
-        match codec_id {
-            7 => {
-                if pkt_type == 0 {
-                    if let Some((len_size, sps, pps, width, height)) = parse_avcc(&body) {
-                        self.avc_nalu_len_size = len_size;
-                        self.guard
-                            .stream
-                            .ring
-                            .set_video_config(VideoCodecConfig::H264 {
-                                sps,
-                                pps,
-                                width,
-                                height,
-                            });
-                    }
-                } else if pkt_type == 1 {
-                    self.push_length_prefixed_video(
-                        VideoCodec::H264,
-                        is_keyframe,
-                        &body,
-                        self.avc_nalu_len_size,
-                        timestamp,
-                        cts_ms,
-                    );
+        let events = demux_video_tag(
+            raw,
+            &mut self.avc_nalu_len_size,
+            &mut self.hevc_nalu_len_size,
+        );
+        for evt in events {
+            match evt {
+                DemuxedFlvVideo::Config(cfg) => {
+                    self.guard.stream.ring.set_video_config(cfg);
                 }
-            }
-            12 => {
-                if pkt_type == 0 {
-                    if let Some((len_size, vps, sps, pps)) = parse_hvcc(&body) {
-                        self.hevc_nalu_len_size = len_size;
-                        self.guard
-                            .stream
-                            .ring
-                            .set_video_config(VideoCodecConfig::H265 {
-                                vps,
-                                sps,
-                                pps,
-                                width: 0,
-                                height: 0,
-                            });
-                    }
-                } else if pkt_type == 1 {
-                    self.push_length_prefixed_video(
-                        VideoCodec::H265,
-                        is_keyframe,
-                        &body,
-                        self.hevc_nalu_len_size,
-                        timestamp,
-                        cts_ms,
-                    );
+                DemuxedFlvVideo::Frame {
+                    codec,
+                    is_keyframe,
+                    units,
+                    total_bytes,
+                    cts_ms,
+                    nano_offset_ns,
+                } => {
+                    let dts_us = self.compute_dts_us(timestamp, nano_offset_ns);
+                    let pts_us = (dts_us + i64::from(cts_ms) * 1_000).max(0);
+                    self.guard.stream.ring.push(Arc::new(MediaFrame {
+                        dts_us,
+                        pts_us,
+                        payload: FramePayload::Video {
+                            codec,
+                            is_keyframe,
+                            units,
+                            total_bytes,
+                        },
+                    }));
                 }
+                DemuxedFlvVideo::ColorInfo { fourcc, color_info } => {
+                    let dts_us = self.compute_dts_us(timestamp, 0);
+                    self.color_info_entry = color_info.and_then(|ci| {
+                        let fcc_str = std::str::from_utf8(&fourcc).ok()?;
+                        Some(serde_json::json!({
+                            "fourcc": fcc_str,
+                            "colorInfo": ci,
+                        }))
+                    });
+                    self.publish_combined_metadata(dts_us);
+                }
+                DemuxedFlvVideo::SequenceEnd => {}
             }
-            _ => {}
         }
-    }
-
-    fn push_length_prefixed_video(
-        &mut self,
-        codec: VideoCodec,
-        is_keyframe: bool,
-        body: &Bytes,
-        len_size: usize,
-        timestamp: u32,
-        cts_ms: i32,
-    ) {
-        let units = split_length_prefixed_nalus(body, len_size);
-        if units.is_empty() {
-            return;
-        }
-        let total_bytes = units.iter().map(Bytes::len).sum();
-        let dts_us = self.normalizer.normalize_monotonic(timestamp, 1_000);
-        let pts_us = dts_us + i64::from(cts_ms) * 1_000;
-        self.guard.stream.ring.push(Arc::new(MediaFrame {
-            dts_us,
-            pts_us,
-            payload: FramePayload::Video {
-                codec,
-                is_keyframe,
-                units: units.into_vec().into(),
-                total_bytes,
-            },
-        }));
     }
 }

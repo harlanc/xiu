@@ -24,6 +24,12 @@ pub enum Fmp4TrackCodec {
         height: u32,
         hvcc: Bytes,
     },
+    /// AV1 Sample Entry (`av01` + `av1C`, AOM AV1-ISOBMFF §2.3 compliant).
+    Av1 {
+        width: u32,
+        height: u32,
+        av1c: Bytes,
+    },
     /// MPEG-4 AAC Sample Entry (`mp4a` + `esds`).
     Aac {
         sample_rate: u32,
@@ -239,9 +245,9 @@ fn write_mvhd(buf: &mut Vec<u8>, next_track_id: u32) {
 
 fn write_trak(buf: &mut Vec<u8>, track: &Fmp4TrackConfig) {
     let (is_audio, width, height) = match &track.codec {
-        Fmp4TrackCodec::H264 { width, height, .. } | Fmp4TrackCodec::H265 { width, height, .. } => {
-            (false, *width, *height)
-        }
+        Fmp4TrackCodec::H264 { width, height, .. }
+        | Fmp4TrackCodec::H265 { width, height, .. }
+        | Fmp4TrackCodec::Av1 { width, height, .. } => (false, *width, *height),
         Fmp4TrackCodec::Aac { .. } => (true, 0, 0),
     };
 
@@ -327,6 +333,13 @@ fn write_trak(buf: &mut Vec<u8>, track: &Fmp4TrackConfig) {
                                 hvcc,
                             } => write_visual_sample_entry(
                                 b, b"hvc1", *width, *height, b"hvcC", hvcc,
+                            ),
+                            Fmp4TrackCodec::Av1 {
+                                width,
+                                height,
+                                av1c,
+                            } => write_visual_sample_entry(
+                                b, b"av01", *width, *height, b"av1C", av1c,
                             ),
                             Fmp4TrackCodec::Aac {
                                 sample_rate,

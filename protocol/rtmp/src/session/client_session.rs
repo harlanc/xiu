@@ -20,7 +20,7 @@ use xiu_core::{
 use super::{
     define,
     errors::{SessionError, SessionErrorValue},
-    play::stream_rtmp_session,
+    play::stream_rtmp_session_with_pref,
     publish::RtmpPublisher,
 };
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
     handshake,
     handshake::{define::ClientHandshakeState, handshake_client::SimpleHandshakeClient},
     messages::{define::RtmpMessageData, parser::MessageParser},
-    netconnection::writer::{ConnectProperties, NetConnection},
+    netconnection::writer::{ConnectProperties, EnhancedCapabilities, NetConnection},
     netstream::writer::NetStreamWriter,
     protocol_control_messages::writer::ProtocolControlMessagesWriter,
     user_control_messages::writer::EventMessagesWriter,
@@ -74,6 +74,7 @@ pub struct ClientSession {
     publisher: Option<RtmpPublisher>,
     push_reader: Option<RingReader>,
     remote_addr: Option<SocketAddr>,
+    remote_caps: EnhancedCapabilities,
     stream_id: u32,
     gop_num: usize,
 }
@@ -113,6 +114,7 @@ impl ClientSession {
             publisher: None,
             push_reader: None,
             remote_addr,
+            remote_caps: EnhancedCapabilities::default(),
             stream_id: 1,
             gop_num,
         }
@@ -197,7 +199,7 @@ impl ClientSession {
                     self.state = ClientSessionState::WaitStateChange;
                 }
                 ClientSessionState::PublishingContent => {
-                    self.send_publish(&3.0, &self.raw_stream_name.clone(), &"live".to_string())
+                    self.send_publish(&3.0, &self.raw_stream_name.clone(), "live")
                         .await?;
                     self.state = ClientSessionState::WaitStateChange;
                 }
@@ -207,13 +209,17 @@ impl ClientSession {
                             value: SessionErrorValue::NoMediaDataReceived,
                         });
                     };
-                    return stream_rtmp_session(
+                    let pref = self.remote_caps.to_mux_preference();
+                    return stream_rtmp_session_with_pref(
                         &mut self.reader,
                         &mut self.writer,
                         &mut self.unpacketizer,
                         ring_reader,
                         self.stream_id.max(1),
                         CHUNK_SIZE as usize,
+                        pref,
+                        false,
+                        None,
                     )
                     .await;
                 }
@@ -301,7 +307,7 @@ impl ClientSession {
         &mut self,
         command_name: &Amf0ValueType,
         transaction_id: &Amf0ValueType,
-        _command_object: &Amf0ValueType,
+        command_object: &Amf0ValueType,
         others: &[Amf0ValueType],
     ) -> Result<(), SessionError> {
         let cmd_name = match command_name {
@@ -317,6 +323,16 @@ impl ClientSession {
         match cmd_name {
             "_result" => match transaction_id {
                 define::TRANSACTION_ID_CONNECT => {
+                    if let Amf0ValueType::Object(obj) | Amf0ValueType::EcmaArray(obj) =
+                        command_object
+                    {
+                        self.remote_caps.merge_amf_map(obj);
+                    }
+                    for extra in others {
+                        if let Amf0ValueType::Object(obj) | Amf0ValueType::EcmaArray(obj) = extra {
+                            self.remote_caps.merge_amf_map(obj);
+                        }
+                    }
                     self.on_result_connect().await?;
                 }
                 define::TRANSACTION_ID_CREATE_STREAM => {
@@ -328,7 +344,9 @@ impl ClientSession {
                 _ => {}
             },
             "onStatus" => {
-                if let Some(Amf0ValueType::Object(obj)) = others.first() {
+                if let Some(Amf0ValueType::Object(obj) | Amf0ValueType::EcmaArray(obj)) =
+                    others.first()
+                {
                     let obj_cloned = obj.clone();
                     self.on_status(&obj_cloned).await?;
                 } else {
@@ -350,6 +368,7 @@ impl ClientSession {
         let mut properties = ConnectProperties::new_none();
         let url = format!("rtmp://{}/{}", self.raw_domain_name, self.app_name);
         properties.app = Some(self.app_name.clone());
+        properties.announce_enhanced = true;
 
         match self.client_type {
             ClientSessionType::Pull => {
@@ -359,13 +378,14 @@ impl ClientSession {
                 properties.capabilities = Some(15_f64);
                 properties.audio_codecs = Some(4071_f64);
                 properties.video_codecs = Some(252_f64);
-                properties.video_function = Some(1_f64);
+                properties.video_function = Some(7_f64);
             }
             ClientSessionType::Push => {
                 properties.pub_type = Some("nonprivate".to_string());
                 properties.flash_ver = Some("FMLE/3.0 (compatible; xiu)".to_string());
                 properties.fpad = Some(false);
                 properties.tc_url = Some(url);
+                properties.video_function = Some(7_f64);
             }
         }
 
@@ -385,8 +405,8 @@ impl ClientSession {
     pub async fn send_publish(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
-        stream_type: &String,
+        stream_name: &str,
+        stream_type: &str,
     ) -> Result<(), SessionError> {
         let mut netstream = NetStreamWriter::new(&mut self.writer);
         netstream
@@ -398,7 +418,7 @@ impl ClientSession {
     pub async fn send_play(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
+        stream_name: &str,
         start: &f64,
         duration: &f64,
         reset: &bool,
@@ -498,11 +518,15 @@ impl ClientSession {
                         self.hub.subscribe(&key, policy).ok_or(SessionError {
                             value: SessionErrorValue::NoMediaDataReceived,
                         })?;
-                    let reader = stream.upgrade_aac_reader(
-                        reader,
-                        policy,
-                        xiu_codec::transcode::opus_to_aac_bridge,
-                    );
+                    let reader = if self.remote_caps.to_mux_preference().enhanced_opus {
+                        reader
+                    } else {
+                        stream.upgrade_aac_reader(
+                            reader,
+                            policy,
+                            xiu_codec::transcode::opus_to_aac_bridge,
+                        )
+                    };
                     self.push_reader = Some(reader);
                     self.state = ClientSessionState::StartPublish;
                 }
@@ -517,6 +541,12 @@ impl ClientSession {
                     )
                     .await?;
                     self.publisher = Some(publisher);
+                }
+                "NetConnection.Connect.ReconnectRequest" => {
+                    self.publisher = None;
+                    return Err(SessionError {
+                        value: SessionErrorValue::Finish,
+                    });
                 }
                 _ => {}
             }

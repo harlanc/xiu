@@ -823,3 +823,342 @@ async fn whip_chrome_offer_with_av1_vp8_vp9_negotiates_h264_and_opus() {
 
     assert_eq!(http_delete(addr, &location).await, 200);
 }
+
+#[tokio::test]
+async fn whip_av1_preferred_negotiation_and_srtp_whep_loopback() {
+    use smallvec::SmallVec;
+    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecParameters;
+    use xiu_codec::av1::{write_uleb128, OBU_FRAME, OBU_SEQUENCE_HEADER};
+    use xiu_core::ring::GopRingBuffer;
+    use xwebrtc::rtp::{Av1RtpDepacketizer, WebRtcRtpPacketizer};
+    use xwebrtc::MIME_TYPE_AV1;
+
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+    // 1. Verify OBS / setCodecPreferences([AV1, H264]) WHIP offer with AV1 #1 negotiates AV1/90000!
+    let av1_pref_offer = concat!(
+        "v=0\r\n",
+        "o=- 8234567890123456789 2 IN IP4 127.0.0.1\r\n",
+        "s=-\r\n",
+        "t=0 0\r\n",
+        "a=group:BUNDLE 0\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 45 46 102\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:0\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:av1p\r\n",
+        "a=ice-pwd:av1preferredpassword123456\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:45 AV1/90000\r\n",
+        "a=fmtp:45 level-idx=5;profile=0;tier=0\r\n",
+        "a=rtpmap:46 rtx/90000\r\n",
+        "a=fmtp:46 apt=45\r\n",
+        "a=rtpmap:102 H264/90000\r\n",
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n",
+    );
+    let (st_pref, loc_pref, ans_pref) =
+        http_post_sdp(addr, "/whip?app=live&stream=av1_pref_sdp", av1_pref_offer).await;
+    assert_eq!(st_pref, 201, "AV1-preferred WHIP failed:\n{ans_pref}");
+    assert!(
+        ans_pref.to_ascii_lowercase().contains("av1/90000"),
+        "AV1-preferred WHIP must negotiate AV1/90000:\n{ans_pref}"
+    );
+    assert_eq!(http_delete(addr, &loc_pref).await, 200);
+
+    // 2. Full SRTP loopback: WHIP (AV1 1920x1080 + Opus) -> GopRingBuffer -> WHEP (AV1 + Opus).
+    let build_av1_client_api = || {
+        install_default_crypto_provider();
+        let mut m = MediaEngine::default();
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.to_owned(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                    rtcp_feedback: Vec::new(),
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )
+        .unwrap();
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_AV1.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: "level-idx=8;profile=0;tier=0".to_owned(),
+                    rtcp_feedback: Vec::new(),
+                },
+                payload_type: 45,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        )
+        .unwrap();
+        let reg = register_default_interceptors(Registry::new(), &mut m).unwrap();
+        APIBuilder::new()
+            .with_media_engine(m)
+            .with_interceptor_registry(reg)
+            .build()
+    };
+
+    let pub_api = build_av1_client_api();
+    let pub_pc = Arc::new(
+        pub_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    let v_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_AV1.to_owned(),
+            ..Default::default()
+        },
+        "video".to_owned(),
+        "av1-pub".to_owned(),
+    ));
+    let a_track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            ..Default::default()
+        },
+        "audio".to_owned(),
+        "av1-pub".to_owned(),
+    ));
+    let vs = pub_pc
+        .add_track(Arc::clone(&v_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .unwrap();
+    let asnd = pub_pc
+        .add_track(Arc::clone(&a_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 1500];
+        while vs.read(&mut b).await.is_ok() {}
+    });
+    tokio::spawn(async move {
+        let mut b = [0u8; 1500];
+        while asnd.read(&mut b).await.is_ok() {}
+    });
+
+    let (pub_conn_tx, pub_conn_rx) = tokio::sync::oneshot::channel();
+    let pub_conn_slot = Arc::new(parking_lot::Mutex::new(Some(pub_conn_tx)));
+    pub_pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+        if s == RTCPeerConnectionState::Connected {
+            if let Some(tx) = pub_conn_slot.lock().take() {
+                let _ = tx.send(());
+            }
+        }
+        Box::pin(async {})
+    }));
+
+    let pub_offer = pub_pc.create_offer(None).await.unwrap();
+    let mut pub_gather = pub_pc.gathering_complete_promise().await;
+    pub_pc.set_local_description(pub_offer).await.unwrap();
+    let _ = pub_gather.recv().await;
+    let (whip_st, whip_loc, whip_ans) = http_post_sdp(
+        addr,
+        "/whip?app=live&stream=av1_loop",
+        &pub_pc.local_description().await.unwrap().sdp,
+    )
+    .await;
+    assert_eq!(whip_st, 201);
+    pub_pc
+        .set_remote_description(RTCSessionDescription::answer(whip_ans).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pub_conn_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Build 1080p OBU_SEQUENCE_HEADER + fragmented keyframe OBU_FRAME + inter OBU_FRAME
+    let seq_payload: &[u8] = &[
+        0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x06, 0x80, 0x40,
+    ];
+    let mut seq_vec = vec![(OBU_SEQUENCE_HEADER << 3) | 0x02, seq_payload.len() as u8];
+    seq_vec.extend_from_slice(seq_payload);
+    let seq_obu = Bytes::from(seq_vec);
+
+    let mut kf_payload = vec![0x66u8; 2800];
+    kf_payload[0] = 0x10; // KEY_FRAME
+    let mut kf_vec = vec![(OBU_FRAME << 3) | 0x02];
+    write_uleb128(kf_payload.len(), &mut kf_vec);
+    kf_vec.extend_from_slice(&kf_payload);
+    let kf_obu = Bytes::from(kf_vec);
+
+    let inter_obu = Bytes::from_static(&[(OBU_FRAME << 3) | 0x02, 0x04, 0x30, 0x01, 0x02, 0x03]);
+
+    // Spawn continuous AV1 + Opus publisher task
+    let pub_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pub_stop_bg = Arc::clone(&pub_stop);
+    let vt_bg = Arc::clone(&v_track);
+    let at_bg = Arc::clone(&a_track);
+    tokio::spawn(async move {
+        let opus_enc =
+            OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio).unwrap();
+        let mut pcm = vec![2000i16; 960 * 2];
+        let mut opus_buf = vec![0u8; 512];
+        let mut pktzr = WebRtcRtpPacketizer::new(100, 200);
+        let mut batch: SmallVec<[RtpPacket; 16]> = SmallVec::new();
+        let mut step = 0u32;
+        while !pub_stop_bg.load(Ordering::Relaxed) {
+            pcm[0] = (step as i16).wrapping_mul(31);
+            let n = opus_enc.encode(&pcm, &mut opus_buf).unwrap();
+            if let Some(ap) = pktzr.pack_opus(&Bytes::copy_from_slice(&opus_buf[..n]), step * 960) {
+                let _ = at_bg.write_rtp(&ap).await;
+            }
+            batch.clear();
+            if step.is_multiple_of(10) {
+                pktzr.pack_av1(
+                    &[seq_obu.clone(), kf_obu.clone()],
+                    true,
+                    None,
+                    step * 1800,
+                    &mut batch,
+                );
+            } else {
+                pktzr.pack_av1(
+                    std::slice::from_ref(&inter_obu),
+                    false,
+                    None,
+                    step * 1800,
+                    &mut batch,
+                );
+            }
+            for vp in &batch {
+                let _ = vt_bg.write_rtp(vp).await;
+            }
+            step += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // Wait for Hub stream to register VideoCodecConfig::Av1 (1920x1080)
+    let key = StreamKey::new("live", "av1_loop").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((s, _)) = hub
+                .subscribe_or_pull(
+                    &key,
+                    LagPolicy::LiveSmooth { initial_gops: 1 },
+                    Duration::from_millis(100),
+                )
+                .await
+            {
+                if matches!(
+                    s.ring.tracks.load().video.as_deref(),
+                    Some(VideoCodecConfig::Av1 {
+                        width: 1920,
+                        height: 1080,
+                        ..
+                    })
+                ) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Hub never populated 1920x1080 VideoCodecConfig::Av1 from WHIP");
+
+    // Subscribe via WHEP with AV1 client PeerConnection
+    let sub_api = build_av1_client_api();
+    let sub_pc = Arc::new(
+        sub_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    for kind in [RTPCodecType::Video, RTPCodecType::Audio] {
+        sub_pc
+            .add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let rx_ring = GopRingBuffer::new(32);
+    let rx_ring_cb = Arc::clone(&rx_ring);
+    let rx_opus = Arc::new(AtomicUsize::new(0));
+    let rx_opus_cb = Arc::clone(&rx_opus);
+
+    sub_pc.on_track(Box::new(move |track, _, _| {
+        let mime = track.codec().capability.mime_type.to_ascii_lowercase();
+        let rr = Arc::clone(&rx_ring_cb);
+        let ro = Arc::clone(&rx_opus_cb);
+        tokio::spawn(async move {
+            if mime == "video/av1" {
+                let mut depkt = Av1RtpDepacketizer::new(90_000);
+                while let Ok((pkt, _)) = track.read_rtp().await {
+                    depkt.push_rtp(&pkt, &rr);
+                }
+            } else if mime == "audio/opus" {
+                while track.read_rtp().await.is_ok() {
+                    ro.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        Box::pin(async {})
+    }));
+
+    let sub_offer = sub_pc.create_offer(None).await.unwrap();
+    let mut sub_gather = sub_pc.gathering_complete_promise().await;
+    sub_pc.set_local_description(sub_offer).await.unwrap();
+    let _ = sub_gather.recv().await;
+    let (whep_st, whep_loc, whep_ans) = http_post_sdp(
+        addr,
+        "/whep?app=live&stream=av1_loop",
+        &sub_pc.local_description().await.unwrap().sdp,
+    )
+    .await;
+    assert_eq!(whep_st, 201, "WHEP AV1 failed:\n{whep_ans}");
+    assert!(
+        whep_ans.to_ascii_lowercase().contains("av1/90000"),
+        "WHEP answer must negotiate AV1/90000:\n{whep_ans}"
+    );
+    sub_pc
+        .set_remote_description(RTCSessionDescription::answer(whep_ans).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while rx_ring.in_frames.load(Ordering::Relaxed) < 4
+            || rx_opus.load(Ordering::Relaxed) < 4
+            || rx_ring.tracks.load().video.is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("WHEP subscriber did not receive AV1 video + Opus frames");
+
+    assert!(matches!(
+        rx_ring.tracks.load().video.as_deref(),
+        Some(VideoCodecConfig::Av1 {
+            width: 1920,
+            height: 1080,
+            ..
+        })
+    ));
+
+    pub_stop.store(true, Ordering::Relaxed);
+    assert_eq!(http_delete(addr, &whep_loc).await, 200);
+    assert_eq!(http_delete(addr, &whip_loc).await, 200);
+    let _ = sub_pc.close().await;
+    let _ = pub_pc.close().await;
+}

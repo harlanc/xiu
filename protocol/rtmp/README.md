@@ -1,6 +1,6 @@
 # Introduction
 
-This is a simple RTMP library built on top of `xiu-core` (`Hub` + zero-copy `GopRingBuffer`). You can build a standalone RTMP server or a relay cluster.
+This is a pure-Rust RTMP and **Enhanced RTMP (v1/v2)** library built on top of `xiu-core` (`Hub` + zero-copy `GopRingBuffer`). It supports H.264 (`avc1`), H.265 (`hvc1` + automatic `CodecID=12` fallback for legacy peers), AV1 (`av01`), AAC (`mp4a`), and zero-transcode Opus (`Opus`), along with per-connection `fourCcList` / `FourCcInfoMap` / `capsEx` negotiation, `ModEx` nanosecond timestamps, Multitrack default track ingest, HDR `colorInfo` metadata, graceful `ReconnectRequest`, and pull/push cluster relays.
 
 # Examples
 

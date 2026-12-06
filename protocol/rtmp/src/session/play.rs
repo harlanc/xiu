@@ -1,15 +1,20 @@
 use bytes::Bytes;
-use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use xflv::amf0::{amf0_writer::Amf0Writer, json_to_amf0, Amf0ValueType};
-use xiu_codec::{h264::build_avcc, h265::build_hvcc};
+use tokio::sync::watch;
+use xflv::{
+    amf0::Amf0ValueType,
+    eflv::{
+        encode_audio_frame_body, encode_audio_seq_body, encode_color_info_body,
+        encode_on_metadata_body, encode_video_frame_body, encode_video_seq_body, FlvMuxPreference,
+    },
+};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
-    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodec, VideoCodecConfig,
+    AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodecConfig,
 };
 use xiu_core::ring::{ReadBatch, RingReader, TrackCatalog};
 
@@ -22,17 +27,45 @@ use crate::messages::{
     define::{msg_type_id, RtmpMessageData},
     parser::MessageParser,
 };
+use crate::netconnection::writer::NetConnection;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Streams a `RingReader` over split TCP halves as RTMP chunks using `VectoredPacketQueue` (`writev`).
+/// Streams a `RingReader` over split TCP halves using default Enhanced RTMP preferences.
 pub async fn stream_rtmp_session(
+    read_half: &mut OwnedReadHalf,
+    write_half: &mut OwnedWriteHalf,
+    unpacketizer: &mut ChunkUnpacketizer,
+    reader: RingReader,
+    msg_stream_id: u32,
+    out_chunk_size: usize,
+) -> Result<(), SessionError> {
+    stream_rtmp_session_with_pref(
+        read_half,
+        write_half,
+        unpacketizer,
+        reader,
+        msg_stream_id,
+        out_chunk_size,
+        FlvMuxPreference::default(),
+        false,
+        None,
+    )
+    .await
+}
+
+/// Streams a `RingReader` over split TCP halves with negotiated `FlvMuxPreference` and graceful `ReconnectRequest` support.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_rtmp_session_with_pref(
     read_half: &mut OwnedReadHalf,
     write_half: &mut OwnedWriteHalf,
     unpacketizer: &mut ChunkUnpacketizer,
     mut reader: RingReader,
     msg_stream_id: u32,
     out_chunk_size: usize,
+    pref: FlvMuxPreference,
+    supports_reconnect: bool,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), SessionError> {
     let mut queue = VectoredPacketQueue::new();
     let mut parts: SmallVec<[Bytes; 16]> = SmallVec::new();
@@ -42,6 +75,14 @@ pub async fn stream_rtmp_session(
     loop {
         tokio::select! {
             biased;
+            _ = wait_optional_shutdown(&mut shutdown) => {
+                if supports_reconnect {
+                    let _ = NetConnection::new(write_half)
+                        .write_reconnect_request(None, "Server is shutting down.")
+                        .await;
+                }
+                break;
+            }
             read_res = read_half.read(&mut inbound_buf) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
@@ -60,19 +101,32 @@ pub async fn stream_rtmp_session(
                             (Some(_), None) => true,
                             _ => false,
                         };
-                        if meta_changed {
-                            if let Some(meta) = &new_cat.metadata {
-                                encode_metadata_msg(meta, 0, msg_stream_id, out_chunk_size, &mut parts, &mut queue)?;
-                            }
+                        let tracks_changed = new_cat.video != catalog.video || new_cat.audio != catalog.audio;
+                        if meta_changed || (tracks_changed && new_cat.metadata.is_some()) {
+                            encode_metadata_msg_with_pref(
+                                new_cat.metadata.as_deref(),
+                                Some(&new_cat),
+                                0,
+                                msg_stream_id,
+                                out_chunk_size,
+                                pref,
+                                &mut parts,
+                                &mut queue,
+                            );
                         }
                         if new_cat.video != catalog.video {
                             if let Some(v) = &new_cat.video {
-                                encode_video_seq_msg(v, msg_stream_id, out_chunk_size, &mut parts, &mut queue);
+                                encode_video_seq_msg_with_pref(v, msg_stream_id, out_chunk_size, pref, &mut parts, &mut queue);
                             }
                         }
                         if new_cat.audio != catalog.audio {
                             if let Some(a) = &new_cat.audio {
-                                encode_audio_seq_msg(a, msg_stream_id, out_chunk_size, &mut parts, &mut queue);
+                                encode_audio_seq_msg_with_pref(a, msg_stream_id, out_chunk_size, pref, &mut parts, &mut queue);
+                            }
+                        }
+                        if meta_changed || (new_cat.video != catalog.video && new_cat.metadata.is_some()) {
+                            if let Some(meta) = &new_cat.metadata {
+                                encode_color_info_msg(meta, msg_stream_id, out_chunk_size, pref, &mut parts, &mut queue);
                             }
                         }
                         catalog = new_cat;
@@ -80,7 +134,15 @@ pub async fn stream_rtmp_session(
                     }
                     ReadBatch::Frames { items, .. } => {
                         for frame in &items {
-                            encode_media_frame_msg(frame, msg_stream_id, out_chunk_size, &mut parts, &mut queue)?;
+                            encode_media_frame_msg_with_pref(
+                                frame,
+                                Some(&catalog),
+                                msg_stream_id,
+                                out_chunk_size,
+                                pref,
+                                &mut parts,
+                                &mut queue,
+                            )?;
                         }
                         flush_rtmp_queue(&mut queue, write_half).await?;
                     }
@@ -91,6 +153,19 @@ pub async fn stream_rtmp_session(
     }
 
     Ok(())
+}
+
+async fn wait_optional_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => {
+            while !*r.borrow_and_update() {
+                if r.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 fn handle_inbound_play_control(
@@ -107,9 +182,25 @@ fn handle_inbound_play_control(
                     }
                     RtmpMessageData::Amf0Command {
                         command_name: Amf0ValueType::UTF8String(cmd),
+                        others,
                         ..
-                    } if cmd == "deleteStream" || cmd == "closeStream" => {
-                        return Ok(true);
+                    } => {
+                        if cmd == "deleteStream" || cmd == "closeStream" {
+                            return Ok(true);
+                        }
+                        if cmd == "onStatus" {
+                            if let Some(Amf0ValueType::Object(obj) | Amf0ValueType::EcmaArray(obj)) =
+                                others.first()
+                            {
+                                if matches!(
+                                    obj.get("code"),
+                                    Some(Amf0ValueType::UTF8String(c))
+                                        if c == "NetConnection.Connect.ReconnectRequest"
+                                ) {
+                                    return Ok(true);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -195,28 +286,22 @@ pub fn encode_rtmp_message(
     }
 }
 
-fn encode_metadata_msg(
-    frame: &MediaFrame,
+#[allow(clippy::too_many_arguments)]
+fn encode_metadata_msg_with_pref(
+    frame: Option<&MediaFrame>,
+    catalog: Option<&TrackCatalog>,
     timestamp_ms: u32,
     msg_stream_id: u32,
     max_chunk_size: usize,
+    pref: FlvMuxPreference,
     parts: &mut SmallVec<[Bytes; 16]>,
     queue: &mut VectoredPacketQueue,
-) -> Result<(), SessionError> {
-    let FramePayload::MetaData { properties } = &frame.payload else {
-        return Ok(());
+) {
+    let Some(body) = encode_on_metadata_body(frame, catalog, pref) else {
+        return;
     };
-    let mut amf_map = IndexMap::with_capacity(properties.len());
-    for (k, v) in properties.iter() {
-        if let Some(av) = json_to_amf0(v) {
-            amf_map.insert(k.clone(), av);
-        }
-    }
-    let mut writer = Amf0Writer::new();
-    writer.write_string(&String::from("onMetaData"))?;
-    writer.write_eacm_array(&amf_map)?;
     parts.clear();
-    parts.push(writer.extract_current_bytes().freeze());
+    parts.push(body);
     encode_rtmp_message(
         csid_type::DATA_AMF0_AMF3 as u8,
         timestamp_ms,
@@ -226,7 +311,28 @@ fn encode_metadata_msg(
         max_chunk_size,
         queue,
     );
-    Ok(())
+}
+
+fn encode_color_info_msg(
+    meta: &MediaFrame,
+    msg_stream_id: u32,
+    max_chunk_size: usize,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    queue: &mut VectoredPacketQueue,
+) {
+    encode_color_info_body(meta, pref, parts);
+    if !parts.is_empty() {
+        encode_rtmp_message(
+            csid_type::VIDEO as u8,
+            0,
+            msg_type_id::VIDEO,
+            msg_stream_id,
+            parts,
+            max_chunk_size,
+            queue,
+        );
+    }
 }
 
 pub fn encode_video_seq_msg(
@@ -236,30 +342,36 @@ pub fn encode_video_seq_msg(
     parts: &mut SmallVec<[Bytes; 16]>,
     queue: &mut VectoredPacketQueue,
 ) {
-    parts.clear();
-    match cfg {
-        VideoCodecConfig::H264 { sps, pps, .. } => {
-            parts.push(Bytes::from_static(&[0x17, 0x00, 0x00, 0x00, 0x00]));
-            parts.push(build_avcc(sps, pps));
-        }
-        VideoCodecConfig::H265 { vps, sps, pps, .. } => {
-            parts.push(Bytes::from_static(&[0x1C, 0x00, 0x00, 0x00, 0x00]));
-            parts.push(build_hvcc(vps, sps, pps));
-        }
-        VideoCodecConfig::Av1 { raw_av1c, .. } => {
-            parts.push(Bytes::from_static(&[0x90, b'a', b'v', b'0', b'1']));
-            parts.push(raw_av1c.clone());
-        }
-    }
-    encode_rtmp_message(
-        csid_type::VIDEO as u8,
-        0,
-        msg_type_id::VIDEO,
+    encode_video_seq_msg_with_pref(
+        cfg,
         msg_stream_id,
-        parts,
         max_chunk_size,
+        FlvMuxPreference::default(),
+        parts,
         queue,
     );
+}
+
+pub fn encode_video_seq_msg_with_pref(
+    cfg: &VideoCodecConfig,
+    msg_stream_id: u32,
+    max_chunk_size: usize,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    queue: &mut VectoredPacketQueue,
+) {
+    encode_video_seq_body(cfg, pref, parts);
+    if !parts.is_empty() {
+        encode_rtmp_message(
+            csid_type::VIDEO as u8,
+            0,
+            msg_type_id::VIDEO,
+            msg_stream_id,
+            parts,
+            max_chunk_size,
+            queue,
+        );
+    }
 }
 
 pub fn encode_audio_seq_msg(
@@ -269,10 +381,26 @@ pub fn encode_audio_seq_msg(
     parts: &mut SmallVec<[Bytes; 16]>,
     queue: &mut VectoredPacketQueue,
 ) {
-    if let AudioCodecConfig::Aac { asc, .. } = cfg {
-        parts.clear();
-        parts.push(Bytes::from_static(&[0xAF, 0x00]));
-        parts.push(asc.clone());
+    encode_audio_seq_msg_with_pref(
+        cfg,
+        msg_stream_id,
+        max_chunk_size,
+        FlvMuxPreference::default(),
+        parts,
+        queue,
+    );
+}
+
+pub fn encode_audio_seq_msg_with_pref(
+    cfg: &AudioCodecConfig,
+    msg_stream_id: u32,
+    max_chunk_size: usize,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    queue: &mut VectoredPacketQueue,
+) {
+    encode_audio_seq_body(cfg, pref, parts);
+    if !parts.is_empty() {
         encode_rtmp_message(
             csid_type::AUDIO as u8,
             0,
@@ -292,6 +420,26 @@ pub fn encode_media_frame_msg(
     parts: &mut SmallVec<[Bytes; 16]>,
     queue: &mut VectoredPacketQueue,
 ) -> Result<(), SessionError> {
+    encode_media_frame_msg_with_pref(
+        frame,
+        None,
+        msg_stream_id,
+        max_chunk_size,
+        FlvMuxPreference::default(),
+        parts,
+        queue,
+    )
+}
+
+pub fn encode_media_frame_msg_with_pref(
+    frame: &MediaFrame,
+    catalog: Option<&TrackCatalog>,
+    msg_stream_id: u32,
+    max_chunk_size: usize,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    queue: &mut VectoredPacketQueue,
+) -> Result<(), SessionError> {
     let dts_ms_i64 = Rational::rescale(frame.dts_us, Rational::US, Rational::MS).max(0);
     let dts_ms = dts_ms_i64 as u32;
 
@@ -302,83 +450,47 @@ pub fn encode_media_frame_msg(
             units,
             ..
         } => {
-            if units.is_empty() {
-                return Ok(());
-            }
-            parts.clear();
             let pts_ms_i64 = Rational::rescale(frame.pts_us, Rational::US, Rational::MS);
             let cts_ms = (pts_ms_i64 - dts_ms_i64).clamp(-0x80_0000, 0x7F_FFFF) as i32;
-            match codec {
-                VideoCodec::H264 | VideoCodec::H265 => {
-                    let codec_id = if *codec == VideoCodec::H264 { 7 } else { 12 };
-                    let frame_type = if *is_keyframe { 1 } else { 2 };
-                    let tag_hdr = [
-                        (frame_type << 4) | codec_id,
-                        0x01,
-                        (cts_ms >> 16) as u8,
-                        (cts_ms >> 8) as u8,
-                        cts_ms as u8,
-                    ];
-                    parts.push(Bytes::copy_from_slice(&tag_hdr));
-                    for u in units.iter() {
-                        parts.push(Bytes::copy_from_slice(&(u.len() as u32).to_be_bytes()));
-                        parts.push(u.clone());
-                    }
-                }
-                VideoCodec::Av1 => {
-                    let frame_type = if *is_keyframe { 1 } else { 2 };
-                    parts.push(Bytes::copy_from_slice(&[
-                        0x80 | (frame_type << 4) | 0x03,
-                        b'a',
-                        b'v',
-                        b'0',
-                        b'1',
-                    ]));
-                    for u in units.iter() {
-                        parts.push(u.clone());
-                    }
-                }
+            encode_video_frame_body(*codec, *is_keyframe, units, cts_ms, pref, parts);
+            if !parts.is_empty() {
+                encode_rtmp_message(
+                    csid_type::VIDEO as u8,
+                    dts_ms,
+                    msg_type_id::VIDEO,
+                    msg_stream_id,
+                    parts,
+                    max_chunk_size,
+                    queue,
+                );
             }
-            encode_rtmp_message(
-                csid_type::VIDEO as u8,
-                dts_ms,
-                msg_type_id::VIDEO,
-                msg_stream_id,
-                parts,
-                max_chunk_size,
-                queue,
-            );
         }
         FramePayload::Audio { codec, data } => {
-            parts.clear();
-            match codec {
-                AudioCodec::Aac => {
-                    parts.push(Bytes::from_static(&[0xAF, 0x01]));
-                    parts.push(data.clone());
-                }
-                AudioCodec::Pcma | AudioCodec::Pcmu | AudioCodec::Opus => {
-                    let flags = match codec {
-                        AudioCodec::Pcma => 0x72,
-                        AudioCodec::Pcmu => 0x82,
-                        AudioCodec::Opus => 0xDF,
-                        AudioCodec::Aac => unreachable!(),
-                    };
-                    parts.push(Bytes::copy_from_slice(&[flags]));
-                    parts.push(data.clone());
-                }
+            encode_audio_frame_body(*codec, data, pref, parts);
+            if !parts.is_empty() {
+                encode_rtmp_message(
+                    csid_type::AUDIO as u8,
+                    dts_ms,
+                    msg_type_id::AUDIO,
+                    msg_stream_id,
+                    parts,
+                    max_chunk_size,
+                    queue,
+                );
             }
-            encode_rtmp_message(
-                csid_type::AUDIO as u8,
-                dts_ms,
-                msg_type_id::AUDIO,
-                msg_stream_id,
-                parts,
-                max_chunk_size,
-                queue,
-            );
         }
         FramePayload::MetaData { .. } => {
-            encode_metadata_msg(frame, dts_ms, msg_stream_id, max_chunk_size, parts, queue)?;
+            encode_metadata_msg_with_pref(
+                Some(frame),
+                catalog,
+                dts_ms,
+                msg_stream_id,
+                max_chunk_size,
+                pref,
+                parts,
+                queue,
+            );
+            encode_color_info_msg(frame, msg_stream_id, max_chunk_size, pref, parts, queue);
         }
     }
     Ok(())

@@ -1135,3 +1135,83 @@ async fn fmp4_standard_variant_and_vod_recording() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn llhls_av1_av01_master_codecs_init_and_part_streaming() {
+    let dir = TestDir::new("ll-av1");
+    let hub = Hub::new();
+    let cfg = HlsRemuxerConfig {
+        variant: HlsVariant::LowLatency,
+        mode: HlsTriggerMode::EagerRecord,
+        need_record: false,
+        path: Some(dir.path().to_string_lossy().into_owned()),
+        fragment: Some(1),
+        part_duration_ms: Some(200),
+        ..Default::default()
+    };
+    let mgr = HlsManager::new(Arc::clone(&hub), cfg, None);
+    let (addr, shutdown_tx) = spawn_test_hls_server(mgr, None, None).await;
+
+    let key = StreamKey::new("live", "av1stream").unwrap();
+    let guard = hub
+        .publish(key, "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+
+    let seq_payload: &[u8] = &[
+        0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x06, 0x80, 0x40,
+    ];
+    let mut seq_obu = vec![(1u8 << 3) | 0x02, seq_payload.len() as u8];
+    seq_obu.extend_from_slice(seq_payload);
+    let (raw_av1c, norm_seq, w, h) = xiu_codec::av1::build_av1c_from_seq_header(&seq_obu).unwrap();
+
+    guard.stream.ring.set_video_config(VideoCodecConfig::Av1 {
+        seq_header_obu: norm_seq.clone(),
+        raw_av1c,
+        width: w,
+        height: h,
+    });
+    guard.stream.ring.set_audio_config(AudioCodecConfig::Aac {
+        asc: Bytes::from_static(&[0x11, 0x90]),
+        sample_rate: 48_000,
+        channels: 2,
+    });
+
+    for i in 0..=25_i64 {
+        let ts = i * 40_000;
+        let is_kf = i == 0 || i == 25;
+        let frame_obu = if is_kf {
+            Bytes::from_static(&[(6u8 << 3) | 0x02, 0x03, 0x10, 0xAA, 0xBB])
+        } else {
+            Bytes::from_static(&[(6u8 << 3) | 0x02, 0x02, 0x30, 0xCC])
+        };
+        guard.stream.ring.push(Arc::new(MediaFrame {
+            dts_us: ts,
+            pts_us: ts,
+            payload: FramePayload::Video {
+                codec: VideoCodec::Av1,
+                is_keyframe: is_kf,
+                total_bytes: frame_obu.len(),
+                units: Arc::from([frame_obu]),
+            },
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (st_m, _, master_bytes) = http1_get(addr, "/live/av1stream/index.m3u8").await;
+    assert_eq!(st_m, StatusCode::OK);
+    let master = std::str::from_utf8(&master_bytes).unwrap();
+    assert!(master.contains("av01.0.08M.08,mp4a.40.2"));
+    assert!(master.contains("RESOLUTION=1920x1080"));
+
+    let (st_i, _, init_bytes) = http1_get(addr, "/live/av1stream/init_v1.mp4").await;
+    assert_eq!(st_i, StatusCode::OK);
+    assert!(init_bytes.windows(4).any(|w| w == b"av01"));
+    assert!(init_bytes.windows(4).any(|w| w == b"av1C"));
+
+    let (st_p, _, part_bytes) = http1_get(addr, "/live/av1stream/part_3_0.m4s").await;
+    assert_eq!(st_p, StatusCode::OK);
+    assert_eq!(&part_bytes[4..8], b"moof");
+
+    let _ = shutdown_tx.send(true);
+}

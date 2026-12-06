@@ -46,6 +46,7 @@ impl Amf0Reader {
             amf0_markers::STRING => self.read_string(),
             amf0_markers::OBJECT => self.read_object(),
             amf0_markers::NULL => self.read_null(),
+            amf0_markers::UNDEFINED => Ok(Amf0ValueType::Undefined),
             amf0_markers::ECMA_ARRAY => self.read_ecma_array(),
             amf0_markers::LONG_STRING => self.read_long_string(),
             amf0_markers::STRICT_ARRAY => self.read_strict_array(),

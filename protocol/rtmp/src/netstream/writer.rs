@@ -40,7 +40,7 @@ impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
     pub async fn write_play(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
+        stream_name: &str,
         start: &f64,
         duration: &f64,
         reset: &bool,
@@ -86,7 +86,7 @@ impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
     pub async fn write_release_stream(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
+        stream_name: &str,
     ) -> Result<(), NetStreamError> {
         self.amf0_writer
             .write_string(&String::from("releaseStream"))?;
@@ -100,7 +100,7 @@ impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
     pub async fn write_fcpublish(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
+        stream_name: &str,
     ) -> Result<(), NetStreamError> {
         self.amf0_writer.write_string(&String::from("FCPublish"))?;
         self.amf0_writer.write_number(transaction_id)?;
@@ -141,8 +141,8 @@ impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
     pub async fn write_publish(
         &mut self,
         transaction_id: &f64,
-        stream_name: &String,
-        stream_type: &String,
+        stream_name: &str,
+        stream_type: &str,
     ) -> Result<(), NetStreamError> {
         self.amf0_writer.write_string(&String::from("publish"))?;
         self.amf0_writer.write_number(transaction_id)?;
