@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.0](https://github.com/harlanc/xiu/compare/xiu-core-v0.1.1...xiu-core-v0.2.0) - 2026-12-06
+
+### Added
+
+- *(xiu,core,rtmp,rtsp)* implement legacy cleanup, v2 config, and non-blocking management API
+- *(webrtc,codec,core)* implement WHIP/WHEP hub integration and on-demand audio bridges
+- *(rtmp,hls,core)* implement RTMP play/relay writev and dual-mode HLS
+- *(core,rtmp,httpflv)* implement microkernel and RTMP-to-HTTP-FLV slice
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+- *(release)* prepare v0.15.0
+- *(release)* prepare manifests, scripts, and docs for v0.15.0
+- *(core,codec)* unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+
 ## [0.1.1] - 2026-12-01
 - chore(release): prepare manifests, scripts, and docs for v0.15.0
 - feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API

@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.0](https://github.com/harlanc/xiu/compare/pprtmp-v0.1.6...pprtmp-v0.2.0) - 2026-12-06
+
+### Added
+
+- *(rtmp,hls,core)* implement RTMP play/relay writev and dual-mode HLS
+
+### Fixed
+
+- fix build error
+- fix client session pull and push RTMP streams error
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+- *(release)* prepare v0.15.0
+- *(release)* prepare manifests, scripts, and docs for v0.15.0
+- *(release)* prepare v0.14.0
+- Pr/versions ([#184](https://github.com/harlanc/xiu/pull/184))
+- kick_stream ([#180](https://github.com/harlanc/xiu/pull/180))
+- update crate version for new release v0.13.0
+- update changelogs and project files for new release
+- CHANGELOG update
+- support building docker images and uploading to docker hub
+- [feat] support HLS record
+- Split the channel module into a library to support multiple input protocols; support RTSP
+
 ## [0.1.6] - 2026-12-01
 - chore(release): prepare manifests, scripts, and docs for v0.15.0
 - feat(rtmp,hls,core): implement RTMP play/relay writev and dual-mode HLS
