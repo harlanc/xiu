@@ -1,4 +1,6 @@
 [workspace]
+# Treat `feat:` commits as minor bumps even for 0.x crates (e.g. 0.15.0 -> 0.16.0).
+features_always_increment_minor = true
 # Keep Cargo.lock stable; only update workspace crate versions and internal deps.
 dependencies_update = false
 # `.github/workflows/release.yml` owns GitHub Release creation and binary/Docker publishing.
