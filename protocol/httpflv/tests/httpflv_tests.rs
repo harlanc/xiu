@@ -96,3 +96,90 @@ async fn httpflv_streams_flv_header_seq_headers_and_media_via_writev() {
     assert!(raw[header_end..].windows(4).any(|w| w == b"FLV\x01"));
     assert!(raw.ends_with(b"0\r\n\r\n"));
 }
+
+#[tokio::test]
+async fn httpflv_defaults_to_enhanced_hevc_and_supports_legacy_query_and_opus_passthrough() {
+    let hub = Hub::new();
+    let key = StreamKey::new("live", "hevc_flv").unwrap();
+    let guard = hub
+        .publish(key, "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+
+    let vps = Bytes::from_static(&[0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]);
+    let sps = Bytes::from_static(&[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5, 0x96, 0x56, 0x69, 0x24,
+    ]);
+    let pps = Bytes::from_static(&[0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89]);
+    guard.stream.ring.set_video_config(VideoCodecConfig::H265 {
+        vps,
+        sps,
+        pps,
+        width: 1920,
+        height: 1080,
+    });
+    guard.stream.ring.set_audio_config(AudioCodecConfig::Opus {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    guard.stream.ring.push(Arc::new(MediaFrame {
+        dts_us: 0,
+        pts_us: 0,
+        payload: FramePayload::Video {
+            codec: VideoCodec::H265,
+            is_keyframe: true,
+            total_bytes: 4,
+            units: Arc::from([Bytes::from_static(&[0x26, 0x01, 0xAA, 0xBB])]),
+        },
+    }));
+    guard.stream.ring.push(Arc::new(MediaFrame {
+        dts_us: 20_000,
+        pts_us: 20_000,
+        payload: FramePayload::Audio {
+            codec: AudioCodec::Opus,
+            data: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+        },
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let hub_srv = Arc::clone(&hub);
+    let srv = tokio::spawn(async move {
+        let _ = httpflv::server::serve_listener(listener, hub_srv, None, rx).await;
+    });
+
+    // 1. Default GET -> Enhanced FLV `hvc1` (`0x90hvc1` & `0x93hvc1`)
+    let mut c_enh = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c_enh
+        .write_all(b"GET /live/hevc_flv.flv HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+
+    // 2. Query override `?hevc=legacy&audio=opus` -> Legacy `0x1C` HEVC + Enhanced `OpusHead` passthrough
+    let mut c_leg = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c_leg
+        .write_all(
+            b"GET /live/hevc_flv.flv?hevc=legacy&audio=opus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(guard);
+    });
+
+    let mut raw_enh = Vec::new();
+    c_enh.read_to_end(&mut raw_enh).await.unwrap();
+    assert!(raw_enh.windows(5).any(|w| w == b"\x90hvc1"));
+    assert!(raw_enh.windows(5).any(|w| w == b"\x93hvc1"));
+
+    let mut raw_leg = Vec::new();
+    c_leg.read_to_end(&mut raw_leg).await.unwrap();
+    assert!(raw_leg.windows(5).any(|w| w == [0x1C, 0x00, 0x00, 0x00, 0x00]));
+    assert!(raw_leg.windows(5).any(|w| w == b"\x90Opus"));
+    assert!(raw_leg.windows(8).any(|w| w == b"OpusHead"));
+    srv.abort();
+}

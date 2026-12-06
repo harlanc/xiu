@@ -62,23 +62,25 @@ Rows are **input (ingest)** protocols and columns are **output (egress)** protoc
 
 ## Features
 - [x] Support multiple platforms (Linux/macOS/Windows).
-- [x] Support RTMP.
-  - [x] Support publishing or subscribing H.264/H.265/AAC streams.
+- [x] Support RTMP & Enhanced RTMP (v1/v2).
+  - [x] Support publishing and subscribing H.264 (`avc1`), H.265 (`hvc1` & legacy `CodecID=12`), AV1 (`av01`), AAC (`mp4a`), and zero-transcode Opus (`Opus`) streams.
+  - [x] Support per-connection FourCC / `FourCcInfoMap` / `capsEx` capability negotiation (automatic `0x1C` fallback for legacy RTMP clients), `ModEx` nanosecond timestamps, Multitrack default track ingest, HDR `colorInfo` metadata, and graceful `ReconnectRequest`.
   - [x] Support GOP cache (zero-copy `GopRingBuffer`) for instant playback.
-  - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/HTTP-FLV/HLS.
-  - [x] Support cluster relay (static push & pull).
+  - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/HTTP-FLV/HLS (including CMAF `fMP4` & `LL-HLS`).
+  - [x] Support cluster relay (static push & pull with Enhanced RTMP capability negotiation).
 - [x] Support RTSP.
   - [x] Support publishing or subscribing H.265/H.264/AAC/Opus streams over both TCP (Interleaved) and UDP.
   - [x] Support protocol conversion from RTSP to RTMP/WebRTC/SRT/HLS/HTTP-FLV.
 - [x] Support WebRTC (WHIP/WHEP).
-  - [x] Support publishing RTC streams using WHIP.
-  - [x] Support subscribing RTC streams using WHEP.
-  - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion to/from RTMP/RTSP/SRT/HLS/HTTP-FLV.
+  - [x] Support publishing and subscribing H.264, H.265, and AV1 (AOM AV1 RTP v1.0) video + Opus/G.711 audio via WHIP & WHEP.
+  - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion to/from Enhanced RTMP/RTSP/SRT/HLS/HTTP-FLV.
 - [x] Support SRT (Pure Safe Rust Live SRT).
   - [x] Support publishing and subscribing MPEG-TS over SRT (Caller/Listener with StreamID routing).
   - [x] Support AES encryption via passphrase (`pbkeylen`: 16/24/32) and configurable latency.
   - [x] Support cross-protocol conversion to/from RTMP/RTSP/WebRTC/HTTP-FLV/HLS.
-- [x] Support HTTP-FLV/HLS protocols (on-demand and eager recording modes).
+- [x] Support HTTP-FLV & HLS / LL-HLS protocols.
+  - [x] HTTP-FLV: Standard Enhanced FLV (`hvc1`, `av01`, `?audio=opus`) by default, with `legacy_hevc` config and per-request `?hevc=legacy|enhanced` overrides.
+  - [x] HLS: Classic `mpegts`, CMAF `fMP4`, and Low-Latency HLS (`low_latency` with H.264 / H.265 `hvc1` / AV1 `av01`, blocking playlist reload, `#EXT-X-PRELOAD-HINT`, delta updates, and optional native HTTPS + HTTP/2).
 - [x] Support configuring the service using command line or a v2 TOML configuration file.
 - [x] Support HTTP API and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
 - [x] Support token authentication.

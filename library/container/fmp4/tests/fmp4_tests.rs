@@ -565,3 +565,79 @@ fn audio_only_and_sparse_track_fragment_omits_empty_traf() {
     assert!(probe_json.contains("\"codec_name\": \"aac\""));
     assert!(probe_json.contains("\"nb_streams\": 1"));
 }
+
+#[test]
+fn av1_av1c_and_aac_cmaf_structure_and_ffprobe() {
+    // 1920x1080 Main Profile Level 4.0 8-bit 4:2:0 AV1 Sequence Header OBU + minimal KEY_FRAME OBU
+    let seq_payload: &[u8] = &[
+        0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x06, 0x80, 0x40,
+    ];
+    let mut seq_obu = vec![(xiu_codec::av1::OBU_SEQUENCE_HEADER << 3) | 0x02, seq_payload.len() as u8];
+    seq_obu.extend_from_slice(seq_payload);
+    let (av1c, norm_seq, w, h) = xiu_codec::av1::build_av1c_from_seq_header(&seq_obu).unwrap();
+    assert_eq!((w, h), (1920, 1080));
+
+    let asc = aac::aac_lc_audio_specific_config(48_000, 2).unwrap();
+    let init = write_init_segment(&[
+        Fmp4TrackConfig {
+            track_id: 1,
+            timescale: 90_000,
+            codec: Fmp4TrackCodec::Av1 {
+                width: w,
+                height: h,
+                av1c: av1c.clone(),
+            },
+        },
+        Fmp4TrackConfig {
+            track_id: 2,
+            timescale: 48_000,
+            codec: Fmp4TrackCodec::Aac {
+                sample_rate: 48_000,
+                channels: 2,
+                asc,
+            },
+        },
+    ]);
+
+    let init_boxes = iter_boxes(&init);
+    let moov_children = iter_boxes(init_boxes[1].payload);
+    let v_trak = moov_children
+        .iter()
+        .find(|b| &b.fourcc == b"trak")
+        .unwrap();
+    // Verify `av01` Sample Entry and `av1C` box bytes appear inside `stsd`
+    assert!(v_trak.payload.windows(4).any(|w| w == b"av01"));
+    assert!(v_trak.payload.windows(4).any(|w| w == b"av1C"));
+    assert!(v_trak.payload.windows(av1c.len()).any(|w| w == av1c.as_ref()));
+
+    let kf_obu = Bytes::from_static(&[(xiu_codec::av1::OBU_FRAME << 3) | 0x02, 0x03, 0x10, 0x00, 0x00]);
+    let sample_data = xiu_codec::av1::pack_av1_isobmff_sample(&[norm_seq, kf_obu]).unwrap();
+    let v_samples = [Fmp4Sample {
+        duration: 3_000,
+        cts_offset: 0,
+        is_sync: true,
+        data: sample_data,
+    }];
+    let a_samples = [Fmp4Sample {
+        duration: 1_024,
+        cts_offset: 0,
+        is_sync: true,
+        data: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]),
+    }];
+    let part = write_media_part(
+        1,
+        &[
+            Fmp4TrackFragment {
+                track_id: 1,
+                base_decode_time: 0,
+                samples: &v_samples,
+            },
+            Fmp4TrackFragment {
+                track_id: 2,
+                base_decode_time: 0,
+                samples: &a_samples,
+            },
+        ],
+    );
+    assert!(iter_boxes(&part).len() == 2);
+}

@@ -8,7 +8,7 @@ Pure Rust HLS and Low-Latency HLS (LL-HLS / CMAF fMP4) server and segmenter for 
 
 - **Three `variant` modes**:
   - `"mpegts"` *(default)* — Classic HLS (`.ts` segments + `<stream>.m3u8`), 100% backward compatible with existing workflows and legacy players.
-  - `"fmp4"` — Standard CMAF fMP4 (`init_v{ver}.mp4` + `seg_{msn}.m4s`, `#EXT-X-VERSION:7`) with muxed H.264 (`avc1`) / H.265 (`hvc1`) + AAC (`mp4a`).
+  - `"fmp4"` — Standard CMAF fMP4 (`init_v{ver}.mp4` + `seg_{msn}.m4s`, `#EXT-X-VERSION:7`) with muxed H.264 (`avc1`) / H.265 (`hvc1`) / AV1 (`av01`) + AAC (`mp4a`).
   - `"low_latency"` — Production LL-HLS compliant with **IETF `draft-pantos-hls-rfc8216bis`** and **Apple HLS Authoring Specification** (`#EXT-X-VERSION:9`), featuring:
     - Pure in-memory zero-copy `Bytes` sliding window (`+3` retention grace period to eliminate `404` races).
     - `tokio::sync::watch`-driven **Blocking Playlist Reload** (`_HLS_msn` / `_HLS_part`, Safari omitted `_HLS_part -> 0`, and cross-segment Part Rollover).
@@ -25,7 +25,7 @@ Pure Rust HLS and Low-Latency HLS (LL-HLS / CMAF fMP4) server and segmenter for 
 
 | Endpoint | Description |
 | :--- | :--- |
-| `/<app>/<stream>/index.m3u8` (or `master.m3u8`) | **Multivariant Playlist** with RFC 6381 `CODECS` (`avc1.*` / `hvc1.*`, `mp4a.40.2`) and `RESOLUTION`, pointing to `<stream>.m3u8` (`fmp4` & `low_latency` variants). |
+| `/<app>/<stream>/index.m3u8` (or `master.m3u8`) | **Multivariant Playlist** with RFC 6381 `CODECS` (`avc1.*` / `hvc1.*` / `av01.*`, `mp4a.40.2`) and `RESOLUTION`, pointing to `<stream>.m3u8` (`fmp4` & `low_latency` variants). |
 | `/<app>/<stream>/<stream>.m3u8` | **Media Playlist** (supports `?_HLS_msn=<M>&_HLS_part=<P>&_HLS_skip=YES` in `low_latency` mode; non-`_HLS_*` auth query parameters are validated and forwarded). |
 | `/<app>/<stream>/init_v<ver>.mp4` | CMAF Initialization Segment (`ftyp` + `moov`). |
 | `/<app>/<stream>/seg_<msn>.m4s` | Full CMAF parent segment streamed zero-copy from its constituent parts. |

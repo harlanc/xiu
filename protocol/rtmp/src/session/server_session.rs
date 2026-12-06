@@ -8,6 +8,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
         TcpStream,
     },
+    sync::watch,
 };
 use xflv::amf0::Amf0ValueType;
 use xiu_core::{
@@ -19,7 +20,7 @@ use xiu_core::{
 use super::{
     define,
     errors::{SessionError, SessionErrorValue},
-    play::stream_rtmp_session,
+    play::stream_rtmp_session_with_pref,
     publish::RtmpPublisher,
 };
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
     config, handshake,
     handshake::{define::ServerHandshakeState, handshake_server::HandshakeServer},
     messages::{define::RtmpMessageData, parser::MessageParser},
-    netconnection::writer::{ConnectProperties, NetConnection},
+    netconnection::writer::{ConnectProperties, EnhancedCapabilities, NetConnection},
     netstream::writer::NetStreamWriter,
     protocol_control_messages::writer::ProtocolControlMessagesWriter,
     user_control_messages::writer::EventMessagesWriter,
@@ -57,6 +58,7 @@ pub struct ServerSession {
     bytesio_data: BytesMut,
     has_remaing_data: bool,
     connect_properties: ConnectProperties,
+    client_caps: EnhancedCapabilities,
     hub: Arc<Hub>,
     publisher: Option<RtmpPublisher>,
     play_target: Option<(StreamKey, RingReader, u32)>,
@@ -64,6 +66,7 @@ pub struct ServerSession {
     gop_num: usize,
     gop_max_frame_num: Option<usize>,
     auth: Option<Auth>,
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl ServerSession {
@@ -73,6 +76,17 @@ impl ServerSession {
         gop_num: usize,
         gop_max_frame_num: Option<usize>,
         auth: Option<Auth>,
+    ) -> Self {
+        Self::with_shutdown(stream, hub, gop_num, gop_max_frame_num, auth, None)
+    }
+
+    pub fn with_shutdown(
+        stream: TcpStream,
+        hub: Arc<Hub>,
+        gop_num: usize,
+        gop_max_frame_num: Option<usize>,
+        auth: Option<Auth>,
+        shutdown: Option<watch::Receiver<bool>>,
     ) -> Self {
         let remote_addr = stream.peer_addr().ok();
         let _ = stream.set_nodelay(true);
@@ -94,9 +108,24 @@ impl ServerSession {
             bytesio_data: BytesMut::with_capacity(8192),
             has_remaing_data: false,
             connect_properties: ConnectProperties::default(),
+            client_caps: EnhancedCapabilities::default(),
             gop_num,
             gop_max_frame_num,
             auth,
+            shutdown,
+        }
+    }
+
+    async fn wait_shutdown_signal(rx: &mut Option<watch::Receiver<bool>>) {
+        match rx {
+            Some(r) => {
+                while !*r.borrow_and_update() {
+                    if r.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+            None => std::future::pending::<()>().await,
         }
     }
 
@@ -104,13 +133,30 @@ impl ServerSession {
         self.bytesio_data.clear();
         let read_fut =
             tokio::time::timeout(timeout_dur, self.reader.read_buf(&mut self.bytesio_data));
+        let mut shutdown_rx = self.shutdown.clone();
         let res = match &self.publisher {
             Some(pub_ctx) => {
                 let pub_stream = Arc::clone(pub_ctx.stream());
                 tokio::select! {
                     biased;
+                    _ = Self::wait_shutdown_signal(&mut shutdown_rx) => {
+                        self.publisher = None;
+                        if self.client_caps.supports_reconnect() {
+                            let _ = NetConnection::new(&mut self.writer)
+                                .write_reconnect_request(None, "Server is shutting down.")
+                                .await;
+                        }
+                        return Err(SessionError {
+                            value: SessionErrorValue::Finish,
+                        });
+                    }
                     _ = pub_stream.cancelled() => {
                         self.publisher = None;
+                        if self.client_caps.supports_reconnect() {
+                            let _ = NetConnection::new(&mut self.writer)
+                                .write_reconnect_request(None, "Stream terminated by administrator.")
+                                .await;
+                        }
                         return Err(SessionError {
                             value: SessionErrorValue::Finish,
                         });
@@ -226,13 +272,19 @@ impl ServerSession {
         };
         let remote_str = self.remote_addr.map(|a| a.to_string());
         self.hub.notify_play(&key, "rtmp", remote_str.as_deref());
-        let res = stream_rtmp_session(
+        let pref = self.client_caps.to_mux_preference();
+        let supports_reconnect = self.client_caps.supports_reconnect();
+        let shutdown = self.shutdown.clone();
+        let res = stream_rtmp_session_with_pref(
             &mut self.reader,
             &mut self.writer,
             &mut self.unpacketizer,
             ring_reader,
             msg_stream_id,
             CHUNK_SIZE as usize,
+            pref,
+            supports_reconnect,
+            shutdown,
         )
         .await;
         self.hub.notify_stop(&key, "rtmp", remote_str.as_deref());
@@ -345,6 +397,7 @@ impl ServerSession {
     }
 
     fn parse_connect_properties(&mut self, command_obj: &IndexMap<String, Amf0ValueType>) {
+        self.client_caps.merge_amf_map(command_obj);
         for (property, value) in command_obj {
             match property.as_str() {
                 "app" => {
@@ -439,14 +492,15 @@ impl ServerSession {
 
         let mut netconnection = NetConnection::new(&mut self.writer);
         netconnection
-            .write_connect_response(
+            .write_connect_response_ext(
                 transaction_id,
                 define::FMSVER,
                 &define::CAPABILITIES,
-                &String::from("NetConnection.Connect.Success"),
+                "NetConnection.Connect.Success",
                 define::LEVEL,
-                &String::from("Connection Succeeded."),
+                "Connection Succeeded.",
                 encoding,
+                self.client_caps.is_enhanced,
             )
             .await?;
 
@@ -534,11 +588,15 @@ impl ServerSession {
                 value: SessionErrorValue::NoMediaDataReceived,
             });
         };
-        let ring_reader = stream.upgrade_aac_reader(
-            ring_reader,
-            policy,
-            xiu_codec::transcode::opus_to_aac_bridge,
-        );
+        let ring_reader = if self.client_caps.to_mux_preference().enhanced_opus {
+            ring_reader
+        } else {
+            stream.upgrade_aac_reader(
+                ring_reader,
+                policy,
+                xiu_codec::transcode::opus_to_aac_bridge,
+            )
+        };
 
         EventMessagesWriter::new(&mut self.writer)
             .write_stream_begin(*stream_id)

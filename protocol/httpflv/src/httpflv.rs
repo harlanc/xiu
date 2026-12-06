@@ -1,15 +1,16 @@
 use bytes::Bytes;
-use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use xflv::amf0::{amf0_writer::Amf0Writer, json_to_amf0};
-use xiu_codec::{h264::build_avcc, h265::build_hvcc};
+use xflv::eflv::{
+    encode_audio_frame_body, encode_audio_seq_body, encode_color_info_body,
+    encode_on_metadata_body, encode_video_frame_body, encode_video_seq_body, FlvMuxPreference,
+};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
-    AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodec, VideoCodecConfig,
+    AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodecConfig,
 };
 use xiu_core::ring::{ReadBatch, RingReader, TrackCatalog};
 
@@ -30,17 +31,28 @@ const HTTP_OK_CHUNKED_FLV: &[u8] = concat!(
 )
 .as_bytes();
 
-/// Streams a `RingReader` as chunked HTTP-FLV over split TCP halves using `writev` (`VectoredPacketQueue`).
+/// Streams a `RingReader` as chunked HTTP-FLV over split TCP halves using default Enhanced FLV preferences.
 pub async fn stream_flv_session(
+    read_half: OwnedReadHalf,
+    write_half: OwnedWriteHalf,
+    reader: RingReader,
+) -> Result<(), HttpFlvError> {
+    stream_flv_session_with_pref(read_half, write_half, reader, FlvMuxPreference::default()).await
+}
+
+/// Streams a `RingReader` as chunked HTTP-FLV over split TCP halves with explicit `FlvMuxPreference`.
+pub async fn stream_flv_session_with_pref(
     mut read_half: OwnedReadHalf,
     mut write_half: OwnedWriteHalf,
     mut reader: RingReader,
+    pref: FlvMuxPreference,
 ) -> Result<(), HttpFlvError> {
     let mut queue = VectoredPacketQueue::new();
     queue.push(Bytes::from_static(HTTP_OK_CHUNKED_FLV));
     queue.flush_vectored(&mut write_half, WRITE_TIMEOUT).await?;
 
     let mut staging: SmallVec<[Bytes; 64]> = SmallVec::new();
+    let mut tag_parts: SmallVec<[Bytes; 16]> = SmallVec::new();
     let mut catalog = Arc::new(TrackCatalog::default());
     let mut header_sent = false;
     let mut eof_probe = [0u8; 64];
@@ -60,19 +72,38 @@ pub async fn stream_flv_session(
                         if !header_sent {
                             catalog = new_cat;
                             if catalog.video.is_some() && catalog.audio.is_some() {
-                                encode_flv_preamble(&catalog, true, true, &mut staging)?;
+                                encode_flv_preamble_with_pref(&catalog, true, true, pref, &mut tag_parts, &mut staging)?;
                                 header_sent = true;
                                 flush_http_chunk(&mut queue, &mut staging, &mut write_half).await?;
                             }
                         } else {
+                            let meta_changed = match (&new_cat.metadata, &catalog.metadata) {
+                                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if meta_changed {
+                                encode_metadata_tag_with_pref(
+                                    new_cat.metadata.as_deref(),
+                                    Some(&new_cat),
+                                    0,
+                                    pref,
+                                    &mut staging,
+                                );
+                            }
                             if new_cat.video != catalog.video {
                                 if let Some(v) = &new_cat.video {
-                                    encode_video_seq_tag(v, &mut staging);
+                                    encode_video_seq_tag_with_pref(v, pref, &mut tag_parts, &mut staging);
                                 }
                             }
                             if new_cat.audio != catalog.audio {
                                 if let Some(a) = &new_cat.audio {
-                                    encode_audio_seq_tag(a, &mut staging);
+                                    encode_audio_seq_tag_with_pref(a, pref, &mut tag_parts, &mut staging);
+                                }
+                            }
+                            if meta_changed || (new_cat.video != catalog.video && new_cat.metadata.is_some()) {
+                                if let Some(meta) = &new_cat.metadata {
+                                    encode_color_info_tag(meta, pref, &mut tag_parts, &mut staging);
                                 }
                             }
                             catalog = new_cat;
@@ -89,11 +120,11 @@ pub async fn stream_flv_session(
                                 has_video = true;
                                 has_audio = true;
                             }
-                            encode_flv_preamble(&catalog, has_audio, has_video, &mut staging)?;
+                            encode_flv_preamble_with_pref(&catalog, has_audio, has_video, pref, &mut tag_parts, &mut staging)?;
                             header_sent = true;
                         }
                         for frame in &items {
-                            encode_media_frame(frame, &mut staging)?;
+                            encode_media_frame_with_pref(frame, Some(&catalog), pref, &mut tag_parts, &mut staging)?;
                         }
                         flush_http_chunk(&mut queue, &mut staging, &mut write_half).await?;
                     }
@@ -134,18 +165,40 @@ pub fn encode_flv_preamble(
     has_video: bool,
     out: &mut SmallVec<[Bytes; 64]>,
 ) -> Result<(), HttpFlvError> {
+    let mut parts = SmallVec::new();
+    encode_flv_preamble_with_pref(
+        catalog,
+        has_audio,
+        has_video,
+        FlvMuxPreference::default(),
+        &mut parts,
+        out,
+    )
+}
+
+pub fn encode_flv_preamble_with_pref(
+    catalog: &TrackCatalog,
+    has_audio: bool,
+    has_video: bool,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    out: &mut SmallVec<[Bytes; 64]>,
+) -> Result<(), HttpFlvError> {
     let flags = (if has_audio { 0x04 } else { 0 }) | (if has_video { 0x01 } else { 0 });
     out.push(Bytes::copy_from_slice(&[
         b'F', b'L', b'V', 0x01, flags, 0, 0, 0, 9, 0, 0, 0, 0,
     ]));
-    if let Some(meta) = &catalog.metadata {
-        encode_metadata_tag(meta, 0, out)?;
+    if catalog.metadata.is_some() || catalog.video.is_some() || catalog.audio.is_some() {
+        encode_metadata_tag_with_pref(catalog.metadata.as_deref(), Some(catalog), 0, pref, out);
     }
     if let Some(v) = &catalog.video {
-        encode_video_seq_tag(v, out);
+        encode_video_seq_tag_with_pref(v, pref, parts, out);
     }
     if let Some(a) = &catalog.audio {
-        encode_audio_seq_tag(a, out);
+        encode_audio_seq_tag_with_pref(a, pref, parts, out);
+    }
+    if let Some(meta) = &catalog.metadata {
+        encode_color_info_tag(meta, pref, parts, out);
     }
     Ok(())
 }
@@ -165,82 +218,98 @@ fn put_flv_tag_header(dst: &mut [u8], tag_type: u8, data_size: u32, timestamp_ms
     dst[10] = 0;
 }
 
-fn encode_metadata_tag(
-    frame: &MediaFrame,
+fn append_flv_tag_from_parts(
+    tag_type: u8,
     timestamp_ms: u32,
+    parts: &mut SmallVec<[Bytes; 16]>,
     out: &mut SmallVec<[Bytes; 64]>,
-) -> Result<(), HttpFlvError> {
-    let FramePayload::MetaData { properties } = &frame.payload else {
-        return Ok(());
-    };
-    let mut amf_map = IndexMap::with_capacity(properties.len());
-    for (k, v) in properties.iter() {
-        if let Some(av) = json_to_amf0(v) {
-            amf_map.insert(k.clone(), av);
-        }
+) {
+    let data_size: usize = parts.iter().map(Bytes::len).sum();
+    if data_size == 0 {
+        parts.clear();
+        return;
     }
-    let mut writer = Amf0Writer::new();
-    writer.write_string(&String::from("onMetaData"))?;
-    writer.write_eacm_array(&amf_map)?;
-    let body = writer.extract_current_bytes().freeze();
+    let data_size_u32 = data_size as u32;
+    let mut hdr = [0u8; 11];
+    put_flv_tag_header(&mut hdr, tag_type, data_size_u32, timestamp_ms);
+    out.push(Bytes::copy_from_slice(&hdr));
+    for chunk in parts.drain(..) {
+        out.push(chunk);
+    }
+    out.push(Bytes::copy_from_slice(&(11 + data_size_u32).to_be_bytes()));
+}
+
+fn encode_metadata_tag_with_pref(
+    frame: Option<&MediaFrame>,
+    catalog: Option<&TrackCatalog>,
+    timestamp_ms: u32,
+    pref: FlvMuxPreference,
+    out: &mut SmallVec<[Bytes; 64]>,
+) {
+    let Some(body) = encode_on_metadata_body(frame, catalog, pref) else {
+        return;
+    };
     let data_size = body.len() as u32;
     let mut hdr = [0u8; 11];
     put_flv_tag_header(&mut hdr, TAG_SCRIPT, data_size, timestamp_ms);
     out.push(Bytes::copy_from_slice(&hdr));
     out.push(body);
     out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-    Ok(())
+}
+
+fn encode_color_info_tag(
+    meta: &MediaFrame,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    out: &mut SmallVec<[Bytes; 64]>,
+) {
+    encode_color_info_body(meta, pref, parts);
+    append_flv_tag_from_parts(TAG_VIDEO, 0, parts, out);
 }
 
 pub fn encode_video_seq_tag(cfg: &VideoCodecConfig, out: &mut SmallVec<[Bytes; 64]>) {
-    match cfg {
-        VideoCodecConfig::H264 { sps, pps, .. } => {
-            let avcc = build_avcc(sps, pps);
-            let data_size = (5 + avcc.len()) as u32;
-            let mut hdr = [0u8; 16];
-            put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, 0);
-            hdr[11] = 0x17;
-            out.push(Bytes::copy_from_slice(&hdr));
-            out.push(avcc);
-            out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-        }
-        VideoCodecConfig::H265 { vps, sps, pps, .. } => {
-            let hvcc = build_hvcc(vps, sps, pps);
-            let data_size = (5 + hvcc.len()) as u32;
-            let mut hdr = [0u8; 16];
-            put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, 0);
-            hdr[11] = 0x1c;
-            out.push(Bytes::copy_from_slice(&hdr));
-            out.push(hvcc);
-            out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-        }
-        VideoCodecConfig::Av1 { raw_av1c, .. } => {
-            let data_size = (5 + raw_av1c.len()) as u32;
-            let mut hdr = [0u8; 16];
-            put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, 0);
-            hdr[11..16].copy_from_slice(&[0x90, b'a', b'v', b'0', b'1']);
-            out.push(Bytes::copy_from_slice(&hdr));
-            out.push(raw_av1c.clone());
-            out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-        }
-    }
+    let mut parts = SmallVec::new();
+    encode_video_seq_tag_with_pref(cfg, FlvMuxPreference::default(), &mut parts, out);
+}
+
+pub fn encode_video_seq_tag_with_pref(
+    cfg: &VideoCodecConfig,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    out: &mut SmallVec<[Bytes; 64]>,
+) {
+    encode_video_seq_body(cfg, pref, parts);
+    append_flv_tag_from_parts(TAG_VIDEO, 0, parts, out);
 }
 
 pub fn encode_audio_seq_tag(cfg: &AudioCodecConfig, out: &mut SmallVec<[Bytes; 64]>) {
-    if let AudioCodecConfig::Aac { asc, .. } = cfg {
-        let data_size = (2 + asc.len()) as u32;
-        let mut hdr = [0u8; 13];
-        put_flv_tag_header(&mut hdr[..11], TAG_AUDIO, data_size, 0);
-        hdr[11] = 0xAF;
-        hdr[12] = 0x00;
-        out.push(Bytes::copy_from_slice(&hdr));
-        out.push(asc.clone());
-        out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-    }
+    let mut parts = SmallVec::new();
+    encode_audio_seq_tag_with_pref(cfg, FlvMuxPreference::default(), &mut parts, out);
+}
+
+pub fn encode_audio_seq_tag_with_pref(
+    cfg: &AudioCodecConfig,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
+    out: &mut SmallVec<[Bytes; 64]>,
+) {
+    encode_audio_seq_body(cfg, pref, parts);
+    append_flv_tag_from_parts(TAG_AUDIO, 0, parts, out);
 }
 
 pub fn encode_media_frame(
     frame: &MediaFrame,
+    out: &mut SmallVec<[Bytes; 64]>,
+) -> Result<(), HttpFlvError> {
+    let mut parts = SmallVec::new();
+    encode_media_frame_with_pref(frame, None, FlvMuxPreference::default(), &mut parts, out)
+}
+
+pub fn encode_media_frame_with_pref(
+    frame: &MediaFrame,
+    catalog: Option<&TrackCatalog>,
+    pref: FlvMuxPreference,
+    parts: &mut SmallVec<[Bytes; 16]>,
     out: &mut SmallVec<[Bytes; 64]>,
 ) -> Result<(), HttpFlvError> {
     let dts_ms_i64 = Rational::rescale(frame.dts_us, Rational::US, Rational::MS).max(0);
@@ -253,81 +322,18 @@ pub fn encode_media_frame(
             units,
             ..
         } => {
-            if units.is_empty() {
-                return Ok(());
-            }
             let pts_ms_i64 = Rational::rescale(frame.pts_us, Rational::US, Rational::MS);
             let cts_ms = (pts_ms_i64 - dts_ms_i64).clamp(-0x80_0000, 0x7F_FFFF) as i32;
-            match codec {
-                VideoCodec::H264 | VideoCodec::H265 => {
-                    let codec_id = if *codec == VideoCodec::H264 { 7 } else { 12 };
-                    let frame_type = if *is_keyframe { 1 } else { 2 };
-                    let body_len: usize = units.iter().map(|u| 4 + u.len()).sum();
-                    let data_size = (5 + body_len) as u32;
-                    let mut hdr = [0u8; 16];
-                    put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, dts_ms);
-                    hdr[11] = (frame_type << 4) | codec_id;
-                    hdr[12] = 0x01;
-                    hdr[13] = (cts_ms >> 16) as u8;
-                    hdr[14] = (cts_ms >> 8) as u8;
-                    hdr[15] = cts_ms as u8;
-                    out.push(Bytes::copy_from_slice(&hdr));
-                    for u in units.iter() {
-                        out.push(Bytes::copy_from_slice(&(u.len() as u32).to_be_bytes()));
-                        out.push(u.clone());
-                    }
-                    out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-                }
-                VideoCodec::Av1 => {
-                    let frame_type = if *is_keyframe { 1 } else { 2 };
-                    let body_len: usize = units.iter().map(|u| u.len()).sum();
-                    let data_size = (5 + body_len) as u32;
-                    let mut hdr = [0u8; 16];
-                    put_flv_tag_header(&mut hdr[..11], TAG_VIDEO, data_size, dts_ms);
-                    hdr[11..16].copy_from_slice(&[
-                        0x80 | (frame_type << 4) | 0x03,
-                        b'a',
-                        b'v',
-                        b'0',
-                        b'1',
-                    ]);
-                    out.push(Bytes::copy_from_slice(&hdr));
-                    for u in units.iter() {
-                        out.push(u.clone());
-                    }
-                    out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-                }
-            }
+            encode_video_frame_body(*codec, *is_keyframe, units, cts_ms, pref, parts);
+            append_flv_tag_from_parts(TAG_VIDEO, dts_ms, parts, out);
         }
-        FramePayload::Audio { codec, data } => match codec {
-            AudioCodec::Aac => {
-                let data_size = (2 + data.len()) as u32;
-                let mut hdr = [0u8; 13];
-                put_flv_tag_header(&mut hdr[..11], TAG_AUDIO, data_size, dts_ms);
-                hdr[11] = 0xAF;
-                hdr[12] = 0x01;
-                out.push(Bytes::copy_from_slice(&hdr));
-                out.push(data.clone());
-                out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-            }
-            AudioCodec::Pcma | AudioCodec::Pcmu | AudioCodec::Opus => {
-                let flags = match codec {
-                    AudioCodec::Pcma => 0x72,
-                    AudioCodec::Pcmu => 0x82,
-                    AudioCodec::Opus => 0xDF,
-                    AudioCodec::Aac => unreachable!(),
-                };
-                let data_size = (1 + data.len()) as u32;
-                let mut hdr = [0u8; 12];
-                put_flv_tag_header(&mut hdr[..11], TAG_AUDIO, data_size, dts_ms);
-                hdr[11] = flags;
-                out.push(Bytes::copy_from_slice(&hdr));
-                out.push(data.clone());
-                out.push(Bytes::copy_from_slice(&(11 + data_size).to_be_bytes()));
-            }
-        },
+        FramePayload::Audio { codec, data } => {
+            encode_audio_frame_body(*codec, data, pref, parts);
+            append_flv_tag_from_parts(TAG_AUDIO, dts_ms, parts, out);
+        }
         FramePayload::MetaData { .. } => {
-            encode_metadata_tag(frame, dts_ms, out)?;
+            encode_metadata_tag_with_pref(Some(frame), catalog, dts_ms, pref, out);
+            encode_color_info_tag(frame, pref, parts, out);
         }
     }
     Ok(())

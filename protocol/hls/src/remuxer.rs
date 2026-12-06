@@ -336,7 +336,17 @@ impl HlsManager {
                         resolution = Some((*width, *height));
                     }
                 }
-                _ => {}
+                VideoCodecConfig::Av1 {
+                    raw_av1c,
+                    width,
+                    height,
+                    ..
+                } => {
+                    codecs.push(xiu_codec::av1::rfc6381_codec(raw_av1c));
+                    if *width > 0 && *height > 0 {
+                        resolution = Some((*width, *height));
+                    }
+                }
             }
         }
         if let Some(AudioCodecConfig::Aac { asc, .. }) = tracks.audio.as_deref() {

@@ -26,7 +26,7 @@ use xiu_core::ring::{LagPolicy, ReadBatch, RingReader};
 
 use crate::errors::WebRTCError;
 use crate::rtp::WebRtcRtpPacketizer;
-use crate::{build_webrtc_api, install_default_crypto_provider};
+use crate::{build_webrtc_api_for_whep, install_default_crypto_provider, MIME_TYPE_AV1};
 
 const WHEP_LAG_POLICY: LagPolicy = LagPolicy::RealTime {
     max_lag_frames: 120,
@@ -110,14 +110,15 @@ pub async fn start_whep(
         probe_reader
     };
 
-    let api = build_webrtc_api(&offer)?;
+    let (video_codec_hint, video_mime) = match catalog.video.as_deref() {
+        Some(VideoCodecConfig::H265 { .. }) => (Some(VideoCodec::H265), MIME_TYPE_HEVC),
+        Some(VideoCodecConfig::Av1 { .. }) => (Some(VideoCodec::Av1), MIME_TYPE_AV1),
+        _ => (Some(VideoCodec::H264), MIME_TYPE_H264),
+    };
+
+    let api = build_webrtc_api_for_whep(&offer, video_codec_hint)?;
 
     let peer_connection = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
-
-    let video_mime = match catalog.video.as_deref() {
-        Some(VideoCodecConfig::H265 { .. }) => MIME_TYPE_HEVC,
-        _ => MIME_TYPE_H264,
-    };
 
     let mut video_track = None;
     let mut audio_track = None;
@@ -345,7 +346,13 @@ async fn run_whep_sender_loop(
                                             ts_90k,
                                             &mut rtp_batch,
                                         ),
-                                        VideoCodec::Av1 => {}
+                                        VideoCodec::Av1 => packetizer.pack_av1(
+                                            units,
+                                            *is_keyframe,
+                                            current_tracks.video.as_deref(),
+                                            ts_90k,
+                                            &mut rtp_batch,
+                                        ),
                                     }
                                     for pkt in &rtp_batch {
                                         if vt.write_rtp(pkt).await.is_err() {

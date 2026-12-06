@@ -42,22 +42,25 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
 ## 功能
 
 - [x] 支持多平台（Linux/macOS/Windows）
-- [x] 支持 RTMP
-  - [x] 支持发布和订阅 H.264/H.265/AAC 直播流；
+- [x] 支持 RTMP 与 Enhanced RTMP（v1/v2）
+  - [x] 支持发布和订阅 H.264（`avc1`）、H.265（`hvc1` 及传统 `CodecID=12`）、AV1（`av01`）、AAC（`mp4a`）与零转码 Opus（`Opus`）直播流；
+  - [x] 支持连接级 FourCC / `FourCcInfoMap` / `capsEx` 能力协商（对传统客户端自动回退 `0x1C`）、`ModEx` 纳秒时间戳偏移、`Multitrack` 默认主轨解析、HDR `colorInfo` 元数据透传与停机 `ReconnectRequest` 优雅重连通知；
   - [x] 支持秒开（零拷贝 `GopRingBuffer` GOP 缓存）；
-  - [x] 支持转换到 RTSP/WebRTC/SRT/HLS/HTTP-FLV 协议；
-  - [x] 支持部署集群（静态转推 / 回源）；
+  - [x] 支持转换到 RTSP/WebRTC/SRT/HLS（含 CMAF `fMP4` 与 `LL-HLS`）/HTTP-FLV 协议；
+  - [x] 支持部署集群（静态转推 / 回源，自动协商 Enhanced RTMP 能力）；
 - [x] 支持 RTSP
   - [x] 支持通过 TCP（Interleaved）和 UDP 发布或订阅 H.265/H.264/AAC/Opus 流；
   - [x] 支持转换到 RTMP/WebRTC/SRT/HLS/HTTP-FLV 协议；
 - [x] 支持 WebRTC（WHIP/WHEP）
-  - [x] 支持使用 WHIP 发布 RTC 流、使用 WHEP 订阅 RTC 流；
-  - [x] 支持按需音频转码（Opus ↔ AAC）及与 RTMP/RTSP/SRT/HLS/HTTP-FLV 互通；
+  - [x] 支持通过 WHIP / WHEP 发布与订阅 H.264、H.265、AV1（AOM AV1 RTP v1.0）视频及 Opus/G.711 音频；
+  - [x] 支持按需音频转码（Opus ↔ AAC）及与 Enhanced RTMP/RTSP/SRT/HLS/HTTP-FLV 无缝互通；
 - [x] 支持 SRT（纯安全 Rust Live SRT）
   - [x] 支持通过 SRT 推流和拉流（基于 MPEG-TS 与 StreamID 路由）；
   - [x] 支持 Passphrase AES 加密（`pbkeylen`：16/24/32）与可配置延迟；
   - [x] 支持与 RTMP/RTSP/WebRTC/HTTP-FLV/HLS 跨协议互通；
-- [x] 支持订阅 HLS（按需/自动录制模式）与 HTTP-FLV 直播流
+- [x] 支持 HTTP-FLV 与 HLS / LL-HLS 直播流（按需/自动录制模式）
+  - [x] HTTP-FLV：默认输出标准 Enhanced FLV（`hvc1`、`av01`），支持 `legacy_hevc` 配置及单请求 `?hevc=legacy|enhanced`、`?audio=opus` 零转码直通参数；
+  - [x] HLS：支持传统 `mpegts`、标准 CMAF `fmp4` 与低延迟 `low_latency`（LL-HLS，支持 H.264 / H.265 `hvc1` / AV1 `av01`、阻塞列表重载、`#EXT-X-PRELOAD-HINT`、Delta 更新及原生 HTTPS + HTTP/2）
 - [x] 支持命令行或者 v2 TOML 配置文件配置服务
 - [x] 支持 HTTP 管理 API 与 Webhook 事件通知（`on_publish`/`on_unpublish`/`on_play`/`on_stop`/`on_hls`）
 - [x] 支持 Token 鉴权
@@ -179,15 +182,19 @@ ring_capacity = 2048
 enabled = true
 bind = "0.0.0.0"
 port = 8080
+legacy_hevc = false      # false (default): 标准 E-FLV 'hvc1'; true: 传统 CodecID=12 (0x1C)
 
 [hls]
 enabled = true
 bind = "0.0.0.0"
 port = 8081
-mode = "on_demand" # "on_demand" | "eager_record"
+variant = "mpegts"       # "mpegts" (default) | "fmp4" | "low_latency"
+mode = "on_demand"       # "on_demand" | "eager_record"
 idle_timeout_secs = 15
 record = false
 fragment = 2
+part_duration_ms = 200
+live_ts_count = 6
 
 [api]
 enabled = true
@@ -218,11 +225,12 @@ level = "info"
 
 ##### 推流
 
-###### RTMP推流
+###### RTMP / Enhanced RTMP 推流
 
-可以用任何推流软件或者命令工具来推RTMP流，比如使用OBS或者用ffmpeg命令行：
+可以用 OBS（29.1+ 支持 Enhanced RTMP H.265/AV1）或 FFmpeg 推送传统 RTMP 或 Enhanced RTMP（`hvc1` / `av01` / `Opus`）流：
 
     ffmpeg -re -stream_loop -1 -i test.mp4 -c:a copy -c:v copy -f flv -flvflags no_duration_filesize rtmp://127.0.0.1:1935/live/test
+    ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -c:v libsvtav1 -preset 10 -g 30 -strict -2 -c:a libopus -b:a 64k -f flv rtmp://127.0.0.1:1935/live/av1_test
 
 ###### RTSP推流
 

@@ -4883,6 +4883,10 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "smallvec",
+ "tokio",
+ "xiu-codec",
+ "xiu-core",
 ]
 
 [[package]]

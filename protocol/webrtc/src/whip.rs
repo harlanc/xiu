@@ -23,7 +23,7 @@ use xiu_core::media::{
 use xiu_core::ring::{GopRingBuffer, DEFAULT_RING_CAPACITY};
 
 use crate::errors::WebRTCError;
-use crate::rtp::{H264RtpDepacketizer, H265RtpDepacketizer};
+use crate::rtp::{Av1RtpDepacketizer, H264RtpDepacketizer, H265RtpDepacketizer};
 use crate::{build_webrtc_api, install_default_crypto_provider};
 
 pub struct WhipHandle {
@@ -280,7 +280,7 @@ async fn run_whip_remote_track(
     let mime = cap.mime_type.to_ascii_lowercase();
     let clock_rate = cap.clock_rate;
 
-    if mime == "video/h264" || mime == "video/h265" || mime == "video/hevc" {
+    if mime == "video/h264" || mime == "video/h265" || mime == "video/hevc" || mime == "video/av1" {
         let media_ssrc = track.ssrc();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -302,7 +302,13 @@ async fn run_whip_remote_track(
             }
         });
 
-        if mime == "video/h265" || mime == "video/hevc" {
+        if mime == "video/av1" {
+            let mut depkt = Av1RtpDepacketizer::new(clock_rate);
+            while let Ok((pkt, _)) = track.read_rtp().await {
+                depkt.push_rtp(&pkt, &ring);
+            }
+            depkt.flush_tu(&ring);
+        } else if mime == "video/h265" || mime == "video/hevc" {
             let mut depkt = H265RtpDepacketizer::new(clock_rate);
             while let Ok((pkt, _)) = track.read_rtp().await {
                 depkt.push_rtp(&pkt, &ring);

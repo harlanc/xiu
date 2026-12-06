@@ -1027,10 +1027,7 @@ impl Fmp4StreamSegmenter {
     }
 
     async fn apply_track_catalog(&mut self, cat: &TrackCatalog) {
-        let next_video = cat.video.as_ref().and_then(|v| match **v {
-            VideoCodecConfig::H264 { .. } | VideoCodecConfig::H265 { .. } => Some(Arc::clone(v)),
-            _ => None,
-        });
+        let next_video = cat.video.clone();
         let next_audio = cat.audio.as_ref().and_then(|a| match **a {
             AudioCodecConfig::Aac { .. } => Some(Arc::clone(a)),
             _ => None,
@@ -1126,7 +1123,47 @@ impl Fmp4StreamSegmenter {
                     self.video_track = Some(TrackBuffer::new(next_track_id, VIDEO_TIMESCALE, true));
                     next_track_id += 1;
                 }
-                _ => {}
+                VideoCodecConfig::Av1 {
+                    seq_header_obu,
+                    raw_av1c,
+                    width,
+                    height,
+                } => {
+                    let av1c = if !raw_av1c.is_empty() {
+                        raw_av1c.clone()
+                    } else if let Some((built, _, _, _)) =
+                        xiu_codec::av1::build_av1c_from_seq_header(seq_header_obu)
+                    {
+                        built
+                    } else {
+                        Bytes::from_static(&[0x81, 0x08, 0x0C, 0x00])
+                    };
+                    let (mut w, mut h) = (*width, *height);
+                    if w == 0 || h == 0 {
+                        if let Some(info) = xiu_codec::av1::parse_sequence_header_obu(seq_header_obu)
+                        {
+                            w = info.width;
+                            h = info.height;
+                        }
+                        if w == 0 || h == 0 {
+                            w = 1920;
+                            h = 1080;
+                        }
+                    }
+                    codec_parts.push(xiu_codec::av1::rfc6381_codec(&av1c));
+                    resolution = Some((w, h));
+                    fmp4_tracks.push(Fmp4TrackConfig {
+                        track_id: next_track_id,
+                        timescale: VIDEO_TIMESCALE,
+                        codec: Fmp4TrackCodec::Av1 {
+                            width: w,
+                            height: h,
+                            av1c,
+                        },
+                    });
+                    self.video_track = Some(TrackBuffer::new(next_track_id, VIDEO_TIMESCALE, true));
+                    next_track_id += 1;
+                }
             }
         }
 
@@ -1210,7 +1247,7 @@ impl Fmp4StreamSegmenter {
     async fn process_frame(&mut self, frame: &MediaFrame) {
         match &frame.payload {
             FramePayload::Video {
-                codec: codec @ (VideoCodec::H264 | VideoCodec::H265),
+                codec,
                 is_keyframe,
                 units,
                 ..
@@ -1218,7 +1255,11 @@ impl Fmp4StreamSegmenter {
                 if self.video_track.is_none() {
                     return;
                 }
-                let Some(sample_data) = pack_length_prefixed_video(*codec, units) else {
+                let maybe_sample = match codec {
+                    VideoCodec::H264 | VideoCodec::H265 => pack_length_prefixed_video(*codec, units),
+                    VideoCodec::Av1 => xiu_codec::av1::pack_av1_isobmff_sample(units),
+                };
+                let Some(sample_data) = maybe_sample else {
                     return;
                 };
 

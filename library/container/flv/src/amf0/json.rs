@@ -8,7 +8,7 @@ pub fn amf0_to_json(val: Amf0ValueType) -> Option<serde_json::Value> {
         Amf0ValueType::UTF8String(s) | Amf0ValueType::LongUTF8String(s) => {
             Some(serde_json::Value::String(s))
         }
-        Amf0ValueType::Null => Some(serde_json::Value::Null),
+        Amf0ValueType::Null | Amf0ValueType::Undefined => Some(serde_json::Value::Null),
         Amf0ValueType::Object(map) | Amf0ValueType::EcmaArray(map) => {
             let mut obj = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {

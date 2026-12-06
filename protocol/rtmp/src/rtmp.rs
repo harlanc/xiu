@@ -69,12 +69,13 @@ impl RtmpServer {
                 res = listener.accept() => res?,
             };
 
-            let mut session = server_session::ServerSession::new(
+            let mut session = server_session::ServerSession::with_shutdown(
                 tcp_stream,
                 Arc::clone(&hub),
                 gop_num,
                 gop_max_frame_num,
                 auth.clone(),
+                Some(shutdown.clone()),
             );
             tokio::spawn(async move {
                 if let Err(err) = session.run().await {

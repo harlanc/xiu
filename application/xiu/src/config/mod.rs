@@ -156,6 +156,7 @@ impl Config {
                 enabled: true,
                 bind: default_bind_any(),
                 port,
+                legacy_hevc: false,
                 auth: None,
             }),
             hls: hls_port.filter(|&p| p > 0).map(|port| HlsConfig {
@@ -379,6 +380,8 @@ pub struct HttpFlvConfig {
     pub bind: IpAddr,
     #[serde(default = "default_httpflv_port")]
     pub port: u16,
+    #[serde(default)]
+    pub legacy_hevc: bool,
     pub auth: Option<AuthConfig>,
 }
 

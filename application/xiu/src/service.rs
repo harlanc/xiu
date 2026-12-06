@@ -147,9 +147,17 @@ impl Service {
         if let (Some(listener), Some(c)) = (httpflv_listener, &self.cfg.httpflv) {
             let hub_flv = Arc::clone(&hub);
             let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+            let legacy_hevc = c.legacy_hevc;
             let rx = shutdown_rx.clone();
             self.tasks.push(tokio::spawn(async move {
-                if let Err(err) = httpflv_server::serve_listener(listener, hub_flv, auth, rx).await
+                if let Err(err) = httpflv_server::serve_listener_with_options(
+                    listener,
+                    hub_flv,
+                    auth,
+                    legacy_hevc,
+                    rx,
+                )
+                .await
                 {
                     log::error!("httpflv server error: {err}");
                 }

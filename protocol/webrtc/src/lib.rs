@@ -20,8 +20,11 @@ use ::webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use ::webrtc::rtp_transceiver::RTCPFeedback;
+use xiu_core::media::VideoCodec;
 
 use crate::errors::WebRTCError;
+
+pub const MIME_TYPE_AV1: &str = "video/AV1";
 
 /// Explicitly installs the `ring` CryptoProvider for `rustls` 0.23 so WebRTC DTLS never panics
 /// when workspace dependencies unify both `ring` and `aws-lc-rs`.
@@ -114,6 +117,20 @@ const DYNAMIC_H264_FALLBACK_PTS: &[u8] = &[96, 97, 98, 99, 100, 101, 112, 113, 1
 /// - Dynamically registers any custom H.264 `fmtp` lines present in the incoming SDP offer so
 ///   browser / OBS encoders are never rejected with `m=video 0`.
 pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, WebRTCError> {
+    build_webrtc_api_with_hint(offer, None)
+}
+
+pub(crate) fn build_webrtc_api_for_whep(
+    offer: &RTCSessionDescription,
+    video_codec: Option<VideoCodec>,
+) -> Result<API, WebRTCError> {
+    build_webrtc_api_with_hint(offer, video_codec)
+}
+
+fn build_webrtc_api_with_hint(
+    offer: &RTCSessionDescription,
+    whep_video_codec: Option<VideoCodec>,
+) -> Result<API, WebRTCError> {
     install_default_crypto_provider();
 
     let mut media_engine = MediaEngine::default();
@@ -224,13 +241,22 @@ pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, Web
             if !md.media_name.media.eq_ignore_ascii_case("video") {
                 continue;
             }
+            let mut pt_to_codec: std::collections::HashMap<&str, String> =
+                std::collections::HashMap::new();
             let mut h264_pts: HashSet<&str> = HashSet::new();
+            let mut av1_pts: Vec<(u8, String)> = Vec::new();
             for attr in &md.attributes {
                 if attr.key.eq_ignore_ascii_case("rtpmap") {
                     if let Some(val) = &attr.value {
                         if let Some((pt, codec)) = val.split_once(char::is_whitespace) {
-                            if codec.trim().to_ascii_lowercase().starts_with("h264/") {
+                            let codec_lower = codec.trim().to_ascii_lowercase();
+                            pt_to_codec.insert(pt.trim(), codec_lower.clone());
+                            if codec_lower.starts_with("h264/") {
                                 h264_pts.insert(pt.trim());
+                            } else if codec_lower.starts_with("av1/") {
+                                if let Ok(pt_num) = pt.trim().parse::<u8>() {
+                                    av1_pts.push((pt_num, String::new()));
+                                }
                             }
                         }
                     }
@@ -246,6 +272,13 @@ pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, Web
                 let Some((pt, fmtp_line)) = val.split_once(char::is_whitespace) else {
                     continue;
                 };
+                if let Ok(pt_num) = pt.trim().parse::<u8>() {
+                    for (apt, afmtp) in &mut av1_pts {
+                        if *apt == pt_num {
+                            *afmtp = fmtp_line.trim().to_owned();
+                        }
+                    }
+                }
                 if !h264_pts.contains(pt.trim()) {
                     continue;
                 }
@@ -267,6 +300,53 @@ pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, Web
                                 rtcp_feedback: video_rtcp_feedback.clone(),
                             },
                             payload_type: dyn_pt,
+                            ..Default::default()
+                        },
+                        RTPCodecType::Video,
+                    )?;
+                }
+            }
+
+            // Decide whether to register AV1 on this PeerConnection:
+            // - WHEP: register whenever the source stream is AV1;
+            // - WHIP: register only when AV1 is explicitly the #1 preferred video codec in the offer
+            //   (e.g. OBS AV1 WHIP or `setCodecPreferences([AV1])`) OR when neither H.264 nor H.265 is offered,
+            //   preserving H.264 negotiation for default Chrome multi-codec offers (`[VP8, VP9, AV1, H264]`).
+            let ordered_primary_codecs: Vec<&str> = md
+                .media_name
+                .formats
+                .iter()
+                .filter_map(|fmt| pt_to_codec.get(fmt.as_str()).map(String::as_str))
+                .filter(|c| {
+                    !c.starts_with("rtx/") && !c.starts_with("red/") && !c.starts_with("ulpfec/")
+                })
+                .collect();
+            let first_is_av1 = ordered_primary_codecs
+                .first()
+                .is_some_and(|c| c.starts_with("av1/"));
+            let has_h264_or_hevc = ordered_primary_codecs.iter().any(|c| {
+                c.starts_with("h264/") || c.starts_with("h265/") || c.starts_with("hevc/")
+            });
+            let enable_av1 = match whep_video_codec {
+                Some(VideoCodec::Av1) => true,
+                Some(_) => false,
+                None => !av1_pts.is_empty() && (first_is_av1 || !has_h264_or_hevc),
+            };
+            if enable_av1 {
+                if av1_pts.is_empty() {
+                    av1_pts.push((45, String::new()));
+                }
+                for (pt_num, fmtp_str) in av1_pts {
+                    media_engine.register_codec(
+                        RTCRtpCodecParameters {
+                            capability: RTCRtpCodecCapability {
+                                mime_type: MIME_TYPE_AV1.to_owned(),
+                                clock_rate: 90_000,
+                                channels: 0,
+                                sdp_fmtp_line: fmtp_str,
+                                rtcp_feedback: video_rtcp_feedback.clone(),
+                            },
+                            payload_type: pt_num,
                             ..Default::default()
                         },
                         RTPCodecType::Video,
