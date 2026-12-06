@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.1](https://github.com/harlanc/xiu/compare/xsrt-v0.2.0...xsrt-v0.2.1) - 2026-12-06
+
+### Other
+
+- updated the following local packages: httpflv, xmpegts
+
 ## [0.2.0](https://github.com/harlanc/xiu/compare/xsrt-v0.1.1...xsrt-v0.2.0) - 2026-12-06
 
 ### Added
