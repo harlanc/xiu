@@ -1,6 +1,6 @@
 [package]
 name = "xiu-core"
-version = "0.1.1"
+version = "0.2.0"
 description = "Zero-copy media microkernel for xiu streaming server"
 authors.workspace = true
 repository.workspace = true

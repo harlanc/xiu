@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.16.0](https://github.com/harlanc/xiu/compare/v0.15.0...v0.16.0) - 2026-12-06
+
+### Added
+
+- *(rtmp,httpflv,hls,webrtc)* implement Enhanced RTMP v1/v2 and end-to-end AV1/Opus interop
+- *(xiu,hls)* wire LL-HLS & TLS config, fail-fast PEM check, and matrix E2E suite
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+
 ## [0.15.0] - 2026-12-01
 - fix(release): limit xiu crate keywords to 5 for crates.io
 - fix(release): avoid trailing blank line in new CHANGELOGs

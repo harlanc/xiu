@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.0](https://github.com/harlanc/xiu/compare/xsrt-v0.1.1...xsrt-v0.2.0) - 2026-12-06
+
+### Added
+
+- *(xiu,srt)* integrate SRT listener, fail-fast UDP pre-bind, and 4x6=24 E2E matrix
+- *(srt)* implement Live ARQ transport, SrtConnection, Hub sessions, and srt_probe
+- *(srt)* implement Sans-IO packets, symmetric HSv5 handshake, StreamID, and AES-CTR crypto
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+- *(release)* prepare v0.15.0
+- *(release)* prepare manifests, scripts, and docs for v0.15.0
+
 ## [0.1.1] - 2026-12-01
 - chore(release): prepare manifests, scripts, and docs for v0.15.0
 - feat(xiu,srt): integrate SRT listener, fail-fast UDP pre-bind, and 4x6=24 E2E matrix

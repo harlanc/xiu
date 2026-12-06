@@ -1,6 +1,6 @@
 [package]
 name = "xsrt"
-version = "0.1.1"
+version = "0.2.0"
 description = "Pure Safe Rust Live SRT protocol library for xiu."
 authors.workspace = true
 repository.workspace = true

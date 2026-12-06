@@ -1,6 +1,6 @@
 [package]
 name = "pprtmp"
-version = "0.1.6"
+version = "0.2.0"
 description = "A pull push RTMP app"
 authors.workspace = true
 repository.workspace = true

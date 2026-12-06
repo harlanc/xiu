@@ -9,6 +9,66 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.0](https://github.com/harlanc/xiu/compare/xrtsp-v0.3.2...xrtsp-v0.4.0) - 2026-12-06
+
+### Added
+
+- *(xiu,core,rtmp,rtsp)* implement legacy cleanup, v2 config, and non-blocking management API
+- *(webrtc,codec,core)* implement WHIP/WHEP hub integration and on-demand audio bridges
+- *(rtsp)* implement zero-copy RTP/RTSP hub integration and cross-protocol passthrough
+
+### Fixed
+
+- *(rtp_aac)* fix rtp seq_number overflow of the audio stream
+- *(rtp_h264)* solve rtsp adding overflow issue
+- fix cargo clippy --fix --allow-dirty --allow-no-vcs warnings
+- fix RTSP remux to RTMP error
+- fix error that xiu cannot receive RTSP stream published by gstreamer #135
+- fix cargo build warnings and cargo clippy --fix --allow-dirty --allow-no-vcs warnings; update config.toml which will be copied to docker image; Adjusting the release process.
+- fix UT
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+- *(release)* prepare v0.15.0
+- *(release)* prepare manifests, scripts, and docs for v0.15.0
+- *(core,codec)* unify stateless codec helpers in xiu-codec and refine core LOC guardrail
+- *(release)* prepare v0.14.0
+- remove deprecated calls ([#186](https://github.com/harlanc/xiu/pull/186))
+- log ports from listeners' local addrs ([#189](https://github.com/harlanc/xiu/pull/189))
+- Pr/versions ([#184](https://github.com/harlanc/xiu/pull/184))
+- ignore lint warning:non_local_definitions
+- rtsp udp remote address fix
+- update crate version for new release v0.13.0
+- support rtsp client
+- Implement Authorization header support for WebRTC
+- update changelogs and project files for new release
+- update crate versions and CHANGELOGs
+- upgrade the failure library from v0.1.1 to v0.1.8
+- Fix the issue that stopping the playback of RTSP stream leads to push(publish) failure
+- Merge remote-tracking branch 'origin/master' into add_new_http_apis
+- Add two new HTTP-APIs to query more detailed statistic data of streams
+- during use ffmpeg to push stream to server, occur this error.
+- CHANGELOG update
+- refactor api_kick_off_client of streamhub to simplify the process; rename struct name
+- release auth
+- remove no used codes
+- extract http mod into common library; support WebRTC/RTSP auth
+- support auth for RTMP/HTTP-FLV/HLS
+- xiu new release v0.10.0
+- Fix 77  ([#83](https://github.com/harlanc/xiu/pull/83))
+- Fix 71 ([#72](https://github.com/harlanc/xiu/pull/72))
+- Implement new feature :WebRTC(Whip/Whep) ([#57](https://github.com/harlanc/xiu/pull/57))
+- add rtsp library license
+- update rtsp package name
+- update release cargo project files
+- add makefile;do some fix
+- cargo clippy --fix --allow-dirty --allow-no-vcs
+- rtsp->rtmp
+- Split the channel module into a library to support multiple input protocols; support RTSP
+- refactor
+- add sdp parser and rtsp transport parser
+
 ## [0.3.2] - 2026-12-01
 - chore(release): prepare manifests, scripts, and docs for v0.15.0
 - feat(xiu,core,rtmp,rtsp): implement legacy cleanup, v2 config, and non-blocking management API

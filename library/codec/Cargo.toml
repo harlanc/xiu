@@ -1,6 +1,6 @@
 [package]
 name = "xiu-codec"
-version = "0.1.1"
+version = "0.2.0"
 description = "Stateless codec bitstream parsers, sequence header builders, and on-demand audio transcoders for xiu"
 authors.workspace = true
 repository.workspace = true

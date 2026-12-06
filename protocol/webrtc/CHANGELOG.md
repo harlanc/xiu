@@ -9,6 +9,58 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.0](https://github.com/harlanc/xiu/compare/xwebrtc-v0.3.7...xwebrtc-v0.4.0) - 2026-12-06
+
+### Added
+
+- *(rtmp,httpflv,hls,webrtc)* implement Enhanced RTMP v1/v2 and end-to-end AV1/Opus interop
+- *(xiu,core,rtmp,rtsp)* implement legacy cleanup, v2 config, and non-blocking management API
+- *(webrtc,codec,core)* implement WHIP/WHEP hub integration and on-demand audio bridges
+
+### Fixed
+
+- *(webrtc)* register only supported codecs to negotiate H.264/H.265 with browser offers ([#196](https://github.com/harlanc/xiu/pull/196))
+- *(webrtc)* improve OBS WHIP/WHEP H.264 profile negotiation, loopback ICE, and 100-continue
+- fix two bugs of xwebrtc library #111
+- fix some errors for cross compile on github action
+- fix HTTP response error
+
+### Other
+
+- *(release)* unify workspace manifests and migrate to release-plz
+- *(release)* prepare v0.15.0
+- *(release)* prepare manifests, scripts, and docs for v0.15.0
+- *(release)* prepare v0.14.0
+- log ports from listeners' local addrs ([#189](https://github.com/harlanc/xiu/pull/189))
+- Pr/versions ([#184](https://github.com/harlanc/xiu/pull/184))
+- ignore lint warning:non_local_definitions
+- update crate version for new release v0.13.0
+- support rtsp client
+- Add Authorization support to client example
+- Implement Authorization header support for WebRTC
+- update changelogs and project files for new release
+- update changelog
+- update crate versions and CHANGELOGs
+- upgrade the failure library from v0.1.1 to v0.1.8
+- Add two new HTTP-APIs to query more detailed statistic data of streams
+- CHANGELOG update
+- refactor api_kick_off_client of streamhub to simplify the process; rename struct name
+- release auth
+- remove no used codes
+- extract http mod into common library; support WebRTC/RTSP auth
+- xiu new release v0.10.0
+- remove UT
+- remove no used SPS/PPS; add rtp cache for whip
+- remove not passed unit tests
+- some fix
+- whip2rtmp
+- coding for whip2rtmp
+- add test cases for transcode between opus<=>aac
+- sync codes from gb28181
+- Fix 77  ([#83](https://github.com/harlanc/xiu/pull/83))
+- Fix 71 ([#72](https://github.com/harlanc/xiu/pull/72))
+- Implement new feature :WebRTC(Whip/Whep) ([#57](https://github.com/harlanc/xiu/pull/57))
+
 ## [0.3.7] - 2026-12-01
 - fix(webrtc): register only supported codecs to negotiate H.264/H.265 with browser offers (#196)
 - chore(release): prepare manifests, scripts, and docs for v0.15.0

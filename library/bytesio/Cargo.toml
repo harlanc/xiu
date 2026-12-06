@@ -1,6 +1,6 @@
 [package]
 name = "bytesio"
-version = "0.3.6"
+version = "0.4.0"
 description = "In-memory byte and bit buffer readers/writers for xiu."
 authors.workspace = true
 repository.workspace = true
