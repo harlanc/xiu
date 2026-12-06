@@ -1,9 +1,13 @@
 [package]
 name = "xiu-codec"
+version = "0.1.1"
 description = "Stateless codec bitstream parsers, sequence header builders, and on-demand audio transcoders for xiu"
-version = "0.1.0"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+keywords = ["h264", "h265", "aac", "opus", "codec"]
 edition = "2021"
 
 [features]
@@ -11,7 +15,7 @@ default = ["audio-transcode"]
 audio-transcode = ["dep:audiopus", "dep:fdk-aac"]
 
 [dependencies]
-audiopus = { version = "0.3.0-rc.0", optional = true }
-bytes = "1.11.1"
-fdk-aac = { version = "0.8.0", optional = true }
-smallvec = "1.15.1"
+audiopus = { workspace = true, optional = true }
+bytes = { workspace = true }
+fdk-aac = { workspace = true, optional = true }
+smallvec = { workspace = true }

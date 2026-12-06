@@ -1,0 +1,22 @@
+[workspace]
+# Keep Cargo.lock stable; only update workspace crate versions and internal deps.
+dependencies_update = false
+# `.github/workflows/release.yml` owns GitHub Release creation and binary/Docker publishing.
+git_release_enable = false
+# Create per-crate git tags (`<package>-v<version>`) by default; `xiu` overrides to `v<version>`.
+git_tag_enable = true
+# Skip cargo-semver-checks in release-pr to avoid native CMake/Opus/FDK-AAC build overhead.
+semver_check = false
+# Publish crates to crates.io in dependency order when the Release PR is merged.
+publish = true
+pr_labels = ["release"]
+
+[[package]]
+name = "xiu"
+# Formal xiu tags stay `vX.Y.Z` so `.github/workflows/release.yml` triggers on `v*`.
+git_tag_name = "v{{ version }}"
+
+[[package]]
+name = "http-server"
+# Internal helper/demo crate; never bump, tag, or publish.
+release = false

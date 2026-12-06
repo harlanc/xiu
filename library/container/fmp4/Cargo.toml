@@ -1,13 +1,17 @@
 [package]
 name = "xfmp4"
-description = "Stateless ISO BMFF / CMAF fMP4 initialization and media fragment packer for xiu"
 version = "0.1.0"
-license = "MIT"
+description = "Stateless ISO BMFF / CMAF fMP4 initialization and media fragment packer for xiu"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+keywords = ["fmp4", "cmaf", "mp4", "hls", "streaming"]
 edition = "2021"
 
 [dependencies]
-bytes = "1.11.1"
+bytes = { workspace = true }
 
 [dev-dependencies]
-xiu-codec = { path = "../../codec", default-features = false }
+xiu-codec = { workspace = true }

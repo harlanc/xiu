@@ -1,22 +1,26 @@
 [package]
 name = "xiu-core"
+version = "0.1.1"
 description = "Zero-copy media microkernel for xiu streaming server"
-version = "0.1.0"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+keywords = ["streaming", "media", "live", "zero-copy"]
 edition = "2021"
 
 [dependencies]
 arc-swap = "1.8.2"
-bytes = "1.11.1"
-dashmap = "6"
-log = "0.4"
-parking_lot = "0.12.5"
+bytes = { workspace = true }
+dashmap = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
 reqwest = { version = "0.13", features = ["json"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1"
-smallvec = "1.15.1"
-tokio = { version = "1.49.0", default-features = false, features = [
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, default-features = true }
+smallvec = { workspace = true }
+tokio = { workspace = true, features = [
     "io-util",
     "rt",
     "sync",
@@ -24,4 +28,4 @@ tokio = { version = "1.49.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-tokio = { version = "1.49.0", features = ["macros", "net", "rt-multi-thread", "io-util", "time", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util", "time", "sync"] }

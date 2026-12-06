@@ -1,0 +1,69 @@
+name: Release-plz
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+# Publishing crates is irreversible. Serialize release runs on master.
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-plz-release:
+    name: Publish crates and create tags
+    runs-on: ubuntu-latest
+    environment: crates-publish
+    permissions:
+      contents: write
+    env:
+      # audiopus_sys 0.2.2 bundles an Opus CMake project that predates CMake 4.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release-plz release
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          # RELEASE_BOT_TOKEN is used instead of GITHUB_TOKEN so the `vX.Y.Z`
+          # tag created for `xiu` triggers `.github/workflows/release.yml`.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  release-plz-pr:
+    name: Create or update Release PR
+    needs: release-plz-release
+    runs-on: ubuntu-latest
+    environment: crates-publish
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release-plz release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}

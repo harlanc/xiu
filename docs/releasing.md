@@ -1,83 +1,41 @@
 # Automated releases
 
-External publication is initiated only by a request tag. Normal pushes and
-pull requests never publish a crate, a GitHub Release, or a Docker image.
+Releases are managed by [`release-plz`](https://release-plz.dev/) via a **Release PR → Merge** workflow, while `.github/workflows/release.yml` builds cross-platform binaries, publishes the GitHub Release, and pushes multi-architecture Docker images.
 
-## Start a release
+## How a release works
 
-Before creating a request tag, run **Actions → Release preflight → Run
-workflow** and enter the target version, for example `0.15.0`. It performs the
-same version planning, test, manifest materialization, and a `cargo publish
---dry-run` against the first dependency-safe crate as a real release. It also
-verifies the crates.io, Docker Hub, GitHub Release, and release-bot
-credentials. It uses only a disposable runner: it does not push a commit or
-tag, publish a crate, or publish an image. Dependent crates are not dry-run:
-their new dependency versions do not exist on crates.io until the real release
-has published the preceding crates.
+1. **Develop and merge into `master` as usual.**
+   Every push to `master` runs `.github/workflows/release-plz.yml`:
+   - `release-plz-release` checks whether any crate version in `Cargo.toml` is newer than what is published on crates.io (a fast no-op for ordinary commits).
+   - `release-plz-pr` inspects commits since the last release, bumps affected crate versions (and their internal `[workspace.dependencies]` entries in the root `Cargo.toml`), updates each affected crate's `CHANGELOG.md`, and opens or updates a single **Release PR**.
+2. **Review and merge the Release PR.**
+   - Review the version bumps and generated `CHANGELOG.md` entries directly in the PR.
+   - If you want a specific version (for example `0.16.0` instead of `0.15.1`), edit the version in `Cargo.toml` / `application/xiu/Cargo.toml` on the Release PR branch before merging.
+3. **Merge triggers publication automatically.**
+   - Merging the Release PR pushes to `master`, causing `release-plz-release` to publish all updated crates to crates.io in dependency order and create git tags:
+     - Sub-crates receive `<crate>-vX.Y.Z` tags (which do not trigger `release.yml`).
+     - `xiu` receives the formal `vX.Y.Z` tag (configured in `release-plz.toml`).
+   - Because `release-plz.yml` uses `RELEASE_BOT_TOKEN`, the `vX.Y.Z` tag automatically triggers `.github/workflows/release.yml`, which builds binaries, creates the GitHub Release from `application/xiu/CHANGELOG.md`, and pushes Docker Hub images.
 
-Push a request tag that points to the current `master` tip:
+## Single-track Cargo workspace
 
-```bash
-git switch master
-git pull --ff-only
-git tag release-request/v0.15.0
-git push origin release-request/v0.15.0
-```
+All workspace crates use a single `Cargo.toml` for both local development and publishing:
 
-The version in the request tag is the desired xiu version. The tag must be
-greater than the version in `confs/release/xiu.Cargo.toml`.
-
-`release-request.yml` then:
-
-1. compares the request commit with the preceding formal `v*` tag;
-2. finds changed crates from `confs/release-packages.toml`, including every
-   reverse dependency, and increments their patch versions;
-3. updates the affected release manifests and their internal dependencies;
-4. generates a versioned changelog entry for every affected crate, tests and
-   dry-runs every publish;
-5. publishes crates in dependency order;
-6. creates a release commit on `master`, then creates the formal `vX.Y.Z`
-   tag at that commit.
-
-The formal tag triggers `release.yml`, which builds binaries, creates the
-GitHub Release, and publishes Docker images. Request tags are retained as an
-audit record and never trigger that artifact workflow.
-
-Repository `Cargo.toml` files are local-development manifests and keep their
-path dependencies. A normal clone needs only `make` (or `make build`) to build
-the local source tree. The release workflow is the only place that temporarily
-copies the release manifests over those files for `cargo publish`; those copies
-are never committed.
+- Internal crate dependencies are declared once in the root `Cargo.toml` under `[workspace.dependencies]` with both `version` and `path` (Cargo uses `path` locally and strips `path` when publishing to crates.io).
+- Shared package metadata (`authors`, `repository`, `license`) lives under `[workspace.package]`.
+- Internal non-published crates (such as `application/http-server`) set `publish = false` in their `Cargo.toml` and `release = false` in `release-plz.toml`.
 
 ## Required repository configuration
 
-Create the protected GitHub Environment `crates-publish` and place these
-secrets there:
+Configure the protected GitHub Environment `crates-publish` with these secrets:
 
 - `CARGO_REGISTRY_TOKEN`: crates.io token with publish permission.
-- `RELEASE_BOT_TOKEN`: a GitHub App installation token or fine-grained PAT
-  limited to this repository, with **Contents: Read and write**. It creates
-  the release commit and the formal tag.
-- `ACCESS_TOKEN`: token with repository contents write permission, used by the
-  GitHub Release upload action.
-- `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`: Docker Hub credentials used to
-  publish the multi-architecture image.
-
-`RELEASE_BOT_TOKEN` is required because a tag pushed with the default
-`GITHUB_TOKEN` does not trigger another GitHub Actions workflow. The bot token
-lets the generated formal `v*` tag start `release.yml` normally.
-
-Protect `master` and avoid merging other changes while a release is running.
-The workflow verifies that `master` is unchanged before it pushes the release
-commit; it stops rather than tagging a release built from stale code.
+- `RELEASE_BOT_TOKEN`: a GitHub App installation token or fine-grained PAT limited to this repository, with **Contents: Read and write** and **Pull requests: Read and write**. Used by `release-plz` so that Release PRs trigger CI and the `vX.Y.Z` tag triggers `release.yml`.
+- `ACCESS_TOKEN`: token with repository contents write permission, used by `release.yml` to upload GitHub Release assets.
+- `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`: Docker Hub credentials used by `release.yml` to publish multi-architecture images.
 
 ## Adding a publishable crate
 
-1. Add one entry to `confs/release-packages.toml` with its crate name, source
-   directory, release manifest (`confs/release/<name>.Cargo.toml`), and in-tree
-   manifest. The release planner derives the dependency order from the
-   `[dependencies]` sections of the release manifests; do not hand-maintain an
-   order in a workflow.
-2. Create `<source>/CHANGELOG.md` containing a `## [Unreleased]` heading (required
-   by `scripts/release_prepare.py`) and `<source>/README.md`, and declare
-   `readme = "README.md"` in both the in-tree and release `Cargo.toml` files.
+1. Add the crate path to `[workspace].members` in the root `Cargo.toml`.
+2. If other workspace crates depend on it, add `<crate> = { version = "0.1.0", path = "..." }` under `[workspace.dependencies]` in the root `Cargo.toml` and reference it with `{ workspace = true }`.
+3. Include `description`, `readme = "README.md"`, `authors.workspace = true`, `repository.workspace = true`, and `license.workspace = true` in the crate's `Cargo.toml`, and add a `README.md` in the crate directory. `release-plz` will create `CHANGELOG.md` automatically on its first release.
