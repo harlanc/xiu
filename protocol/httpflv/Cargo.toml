@@ -1,10 +1,10 @@
 [package]
 name = "httpflv"
+version = "0.4.7"
 description = "Zero-copy HTTP-FLV server with vectored writes."
-version = "0.4.0"
-authors = ["HarlanC <wawacry@qq.com>"]
-repository = "https://github.com/harlanc/xiu"
-license = "MIT"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
 categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 keywords = ["httpflv", "video", "streaming"]
@@ -15,18 +15,14 @@ default = ["audio-transcode"]
 audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
-bytes = "1.11.1"
-indexmap = "2.13.0"
-log = "0.4"
-serde_json = "1"
-smallvec = "1.15.1"
+bytes = { workspace = true }
+indexmap = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true, default-features = true }
+smallvec = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
-commonlib = { path = "../../library/common/" }
-xflv = { path = "../../library/container/flv/" }
-xiu-codec = { path = "../../library/codec/", default-features = false }
-xiu-core = { path = "../../library/core/" }
-
-[dependencies.tokio]
-version = "1.49.0"
-default-features = false
-features = ["io-util", "macros", "net", "rt", "sync", "time"]
+commonlib = { workspace = true }
+xflv = { workspace = true }
+xiu-codec = { workspace = true }
+xiu-core = { workspace = true }

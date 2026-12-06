@@ -1,14 +1,15 @@
 [package]
 name = "bytesio"
-version = "0.3.3"
-authors = ["HarlanC <wawacry@qq.com>"]
-edition = "2021"
+version = "0.3.6"
 description = "In-memory byte and bit buffer readers/writers for xiu."
-license = "MIT"
-repository = "https://github.com/harlanc/xiu"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+edition = "2021"
 
 [dependencies]
-byteorder = "1.5.0"
-bytes = "1.11.1"
-log = "0.4"
-rand = "0.10"
+byteorder = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }

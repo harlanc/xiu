@@ -5,7 +5,7 @@ on:
   push:
     # Pattern matched against refs/tags
     tags:
-      - "v*" # Formal xiu tags only; release-request/* never builds artifacts.
+      - "v*" # Formal xiu tags only (created by release-plz); sub-crate tags (<pkg>-v*) never build artifacts.
   workflow_dispatch:
     inputs:
       tag:
