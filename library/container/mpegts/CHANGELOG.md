@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.1](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.0...xmpegts-v0.3.1) - 2026-12-07
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.3.0](https://github.com/harlanc/xiu/compare/xmpegts-v0.2.6...xmpegts-v0.3.0) - 2026-12-06
 
 ### Added

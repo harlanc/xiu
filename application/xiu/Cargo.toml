@@ -1,6 +1,6 @@
 [package]
 name = "xiu"
-version = "0.16.0"
+version = "0.16.1"
 description = "A pure Rust live media server powered by a zero-copy microkernel."
 authors.workspace = true
 repository.workspace = true

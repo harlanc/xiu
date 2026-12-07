@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.16.1](https://github.com/harlanc/xiu/compare/v0.16.0...v0.16.1) - 2026-12-07
+
+### Fixed
+
+- fix[readme] update logo ([#202](https://github.com/harlanc/xiu/pull/202))
+
 ## [0.16.0](https://github.com/harlanc/xiu/compare/v0.15.0...v0.16.0) - 2026-12-06
 
 ### Added
