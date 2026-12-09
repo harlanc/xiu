@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="XIU Logo">
+  <style>
+    .xiu-ink { fill: #0b0e14; }
+    .xiu-accent { fill: #d9411e; }
+    @media (prefers-color-scheme: dark) {
+      .xiu-ink { fill: #f8fafc; }
+      .xiu-accent { fill: #ff6b42; }
+    }
+  </style>
+  <path class="xiu-accent" d="M10 55h12l7.93-11.4-6-8.62L10 55Z"/>
+  <path class="xiu-accent" d="M34.07 20.4L42 9h12L40.07 29.02l-6-8.62Z"/>
+  <path class="xiu-ink" d="M10 9h12l32 46H42L10 9Z"/>
+</svg>
