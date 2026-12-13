@@ -14,12 +14,15 @@ default = ["audio-transcode"]
 audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
+axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
+commonlib = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
+parking_lot = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
@@ -34,3 +37,8 @@ url = { workspace = true }
 
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+env_logger = { workspace = true }
