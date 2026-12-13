@@ -16,10 +16,21 @@ audio-transcode = ["xiu-codec/audio-transcode"]
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
+hex = { workspace = true }
+http = { workspace = true }
+log = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+url = { workspace = true }
 
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
