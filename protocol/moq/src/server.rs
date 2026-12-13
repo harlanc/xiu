@@ -4,7 +4,7 @@
 
 use std::{
     io,
-    net::{AddrParseError, SocketAddr},
+    net::{AddrParseError, IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -17,6 +17,7 @@ use axum::{
     Router,
 };
 use commonlib::auth::Auth;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use xiu_core::hub::Hub;
 
@@ -78,15 +79,25 @@ impl MoqServer {
         let tls_identity = Arc::new(config.load_tls_identity()?);
         let quinn_server_cfg = tls_identity.build_quinn_server_config()?;
 
-        let endpoint = quinn::Endpoint::server(quinn_server_cfg, bind_addr)?;
+        let std_udp = bind_udp_socket(bind_addr)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| io::Error::other("no async runtime found for QUIC endpoint"))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(quinn_server_cfg),
+            std_udp,
+            runtime,
+        )?;
         let udp_local_addr = endpoint.local_addr()?;
+        // `0.0.0.0` is transparently upgraded to dual-stack `[::]`; reuse the actual bound IP.
+        let listen_ip = udp_local_addr.ip();
 
         let (http_listener, http_local_addr) = if config.web_ui {
-            let desired_tcp = SocketAddr::new(bind_addr.ip(), udp_local_addr.port());
-            let std_tcp = match std::net::TcpListener::bind(desired_tcp) {
+            let desired_tcp = SocketAddr::new(listen_ip, udp_local_addr.port());
+            let std_tcp = match bind_tcp_listener(desired_tcp) {
                 Ok(l) => l,
                 Err(e) if config.port == 0 && e.kind() == io::ErrorKind::AddrInUse => {
-                    match std::net::TcpListener::bind(SocketAddr::new(bind_addr.ip(), 0)) {
+                    match bind_tcp_listener(SocketAddr::new(listen_ip, 0)) {
                         Ok(l) => l,
                         Err(e2) => {
                             endpoint.close(0u32.into(), b"tcp bind failed");
@@ -240,7 +251,7 @@ impl MoqServer {
                                 }
                             }
                             Err(err) => {
-                                log::debug!("MoQ incoming handshake failed: {err}");
+                                log::warn!("MoQ incoming handshake failed: {err}");
                             }
                         }
                     });
@@ -263,6 +274,58 @@ impl MoqServer {
 
         Ok(())
     }
+}
+
+/// Returns the dual-stack `[::]:port` address when `addr` is the IPv4 wildcard `0.0.0.0`.
+///
+/// Browsers resolve `localhost` to `::1` first, and Chrome's WebTransport (QUIC) does not
+/// fall back to `127.0.0.1` the way TCP Happy Eyeballs does; an IPv4-only UDP socket
+/// therefore makes `https://localhost:<port>` fail with "Opening handshake failed".
+fn dual_stack_candidate(addr: SocketAddr) -> Option<SocketAddr> {
+    match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => Some(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            addr.port(),
+        )),
+        _ => None,
+    }
+}
+
+fn new_socket(addr: SocketAddr, ty: Type, proto: Protocol, dual: bool) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), ty, Some(proto))?;
+    if dual {
+        socket.set_only_v6(false)?;
+    }
+    Ok(socket)
+}
+
+/// Binds the QUIC UDP socket, upgrading `0.0.0.0` to dual-stack `[::]` (IPv4 + IPv6) when possible.
+fn bind_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    if let Some(v6) = dual_stack_candidate(addr) {
+        let attempt = new_socket(v6, Type::DGRAM, Protocol::UDP, true).and_then(|s| {
+            s.bind(&v6.into())?;
+            Ok(s)
+        });
+        match attempt {
+            Ok(s) => return Ok(s.into()),
+            Err(e) => log::warn!(
+                "MoQ: dual-stack UDP bind on {v6} failed ({e}); falling back to IPv4-only {addr}"
+            ),
+        }
+    }
+    let s = new_socket(addr, Type::DGRAM, Protocol::UDP, false)?;
+    s.bind(&addr.into())?;
+    Ok(s.into())
+}
+
+/// Binds the Web UI TCP listener (dual-stack when `addr` is `[::]`).
+fn bind_tcp_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let dual = matches!(addr.ip(), IpAddr::V6(v6) if v6.is_unspecified());
+    let s = new_socket(addr, Type::STREAM, Protocol::TCP, dual)?;
+    s.set_reuse_address(true)?;
+    s.bind(&addr.into())?;
+    s.listen(1024)?;
+    Ok(s.into())
 }
 
 /// Builds the lightweight Axum router exposing `GET /certificate.sha256` (with permissive CORS),

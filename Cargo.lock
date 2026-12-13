@@ -4992,6 +4992,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+ "socket2 0.6.2",
  "thiserror 2.0.18",
  "tokio",
  "url",

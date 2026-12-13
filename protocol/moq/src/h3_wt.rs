@@ -864,9 +864,9 @@ impl WtConnectRequest {
                 "expected :method=CONNECT, got {method:?}"
             )));
         }
-        if protocol != Some("webtransport") {
+        if !matches!(protocol, Some("webtransport" | "webtransport-h3")) {
             return Err(H3WtError::InvalidConnect(format!(
-                "expected :protocol=webtransport, got {protocol:?}"
+                "expected :protocol=webtransport or webtransport-h3, got {protocol:?}"
             )));
         }
         let scheme = scheme.ok_or_else(|| H3WtError::InvalidConnect("missing :scheme".into()))?;
@@ -898,6 +898,9 @@ impl WtConnectRequest {
 
 /// Encodes our outbound HTTP/3 `0x00` Control stream payload (`[0x00][SETTINGS frame]`)
 /// with multi-draft WebTransport + H3 Datagram flags and zero QPACK dynamic table capacity.
+///
+/// Note: Intentionally omits `SETTINGS_WT_ENABLED (0x2c7cf000)` (draft-15+), which requires
+/// the QUIC `RESET_STREAM_AT` transport parameter not yet advertised by `quinn 0.11`.
 pub fn encode_h3_control_settings_stream() -> Bytes {
     const SETTINGS: &[(u64, u64)] = &[
         (H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1),
@@ -906,7 +909,6 @@ pub fn encode_h3_control_settings_stream() -> Bytes {
         (H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02, 1),
         (H3_SETTING_WT_MAX_SESSIONS_DRAFT07, 1),
         (H3_SETTING_WT_MAX_SESSIONS_DRAFT14, 1),
-        (H3_SETTING_WT_ENABLED_DRAFT15, 1),
     ];
 
     let mut payload = BytesMut::with_capacity(48);
@@ -1346,7 +1348,10 @@ struct ExchangedSettings {
     qpack_decoder: Option<quinn::RecvStream>,
 }
 
-async fn exchange_h3_settings(conn: &quinn::Connection) -> Result<ExchangedSettings, H3WtError> {
+async fn exchange_h3_settings(
+    conn: &quinn::Connection,
+    require_peer_wt_setting: bool,
+) -> Result<ExchangedSettings, H3WtError> {
     let send_fut = async {
         let mut send = conn
             .open_uni()
@@ -1421,7 +1426,8 @@ async fn exchange_h3_settings(conn: &quinn::Connection) -> Result<ExchangedSetti
             .await
             .map_err(|_| H3WtError::UnexpectedEof)?;
 
-        if !decode_h3_settings(&body)? {
+        let peer_supports_wt = decode_h3_settings(&body)?;
+        if require_peer_wt_setting && !peer_supports_wt {
             return Err(H3WtError::WebTransportUnsupported);
         }
 
@@ -1549,8 +1555,10 @@ async fn accept_webtransport_inner(
         Ok::<_, H3WtError>((req, connect_send, connect_recv, early_wt_bi, pending_bi))
     };
 
+    // Server-side: validate client SETTINGS syntax, but do NOT require server-only
+    // WebTransport capability settings (modern browsers signal WebTransport via Extended CONNECT).
     let (settings, (req, mut connect_send, connect_recv, early_wt_bi, pending_bi)) =
-        tokio::try_join!(exchange_h3_settings(conn), accept_connect_fut)?;
+        tokio::try_join!(exchange_h3_settings(conn, false), accept_connect_fut)?;
 
     // Subprotocol selection per ADR-MOQ-02 & draft-ietf-webtrans-http3 §3.3:
     // - If `wt-available-protocols` is present and offers `"moqt-22"`, select `"moqt-22"`;
@@ -1632,7 +1640,7 @@ async fn connect_webtransport_inner(
     conn: &quinn::Connection,
     url: &Url,
 ) -> Result<Arc<WebTransportState>, H3WtError> {
-    let settings = exchange_h3_settings(conn).await?;
+    let settings = exchange_h3_settings(conn, true).await?;
 
     let (mut connect_send, mut connect_recv) = conn
         .open_bi()
@@ -2001,6 +2009,40 @@ mod tests {
                 .h3_code(),
             H3_SETTINGS_ERROR
         );
+
+        // Modern Chrome client SETTINGS (QPACK + H3_DATAGRAM only, no server-only WT setting)
+        // must parse cleanly without protocol error (returning Ok(false))
+        let mut client_settings = BytesMut::new();
+        encode_varint(0x01, &mut client_settings).unwrap();
+        encode_varint(65536, &mut client_settings).unwrap();
+        encode_varint(H3_SETTING_H3_DATAGRAM, &mut client_settings).unwrap();
+        encode_varint(1, &mut client_settings).unwrap();
+        assert_eq!(decode_h3_settings(&client_settings), Ok(false));
+
+        // Ensure draft-15+ SETTINGS_WT_ENABLED is not advertised before RESET_STREAM_AT support
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let (id, used_id) = decode_varint(&body[pos..]).unwrap();
+            pos += used_id;
+            let (_, used_val) = decode_varint(&body[pos..]).unwrap();
+            pos += used_val;
+            assert_ne!(id, H3_SETTING_WT_ENABLED_DRAFT15);
+        }
+    }
+
+    #[test]
+    fn extended_connect_accepts_webtransport_h3_upgrade_token() {
+        let fields = vec![
+            (":method".to_owned(), "CONNECT".to_owned()),
+            (":scheme".to_owned(), "https".to_owned()),
+            (":authority".to_owned(), "localhost:4443".to_owned()),
+            (":path".to_owned(), "/live/test".to_owned()),
+            (":protocol".to_owned(), "webtransport-h3".to_owned()),
+            ("wt-available-protocols".to_owned(), "\"moqt-22\"".to_owned()),
+        ];
+        let parsed = WtConnectRequest::from_headers(&fields).expect("accept webtransport-h3");
+        assert_eq!(parsed.path, "/live/test");
+        assert_eq!(parsed.available_protocols, vec!["moqt-22".to_owned()]);
     }
 
     fn put_huffman_str(buf: &mut BytesMut, first_high: u8, prefix_bits: u8, s: &str) {
