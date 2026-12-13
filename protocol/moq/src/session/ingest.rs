@@ -54,6 +54,64 @@ const DIRECT_CATALOG_PARSE_GRACE: Duration = Duration::from_millis(500);
 struct VideoIngestState {
     unpacker: LocVideoUnpacker,
     latest_group_id: Option<u64>,
+    /// Armed on initial join and after any group skip/cut so Open-GOP (`CRA`) leading pictures
+    /// referencing an undelivered prior GOP are filtered out before entering `GopRingBuffer`.
+    recovery_needed: bool,
+    /// Presentation timestamp floor (`pts_us`) of the recovery keyframe; frames with `pts_us < floor`
+    /// or HEVC `RASL_N`/`RASL_R` NALUs are skipped until the next clean continuous keyframe.
+    recovery_floor_pts_us: Option<i64>,
+}
+
+impl VideoIngestState {
+    fn new(unpacker: LocVideoUnpacker) -> Self {
+        Self {
+            unpacker,
+            latest_group_id: None,
+            recovery_needed: true,
+            recovery_floor_pts_us: None,
+        }
+    }
+
+    fn note_group_gap(&mut self) {
+        self.recovery_needed = true;
+    }
+
+    /// Returns `false` when `frame` is an undecodable Open-GOP leading picture (either `pts_us`
+    /// earlier than the recovery keyframe or an HEVC `RASL_N`/`RASL_R` access unit) following
+    /// initial join or a group gap.
+    fn accept_recovered_frame(&mut self, frame: &xiu_core::media::MediaFrame) -> bool {
+        if frame.is_video_keyframe() {
+            self.recovery_floor_pts_us = if self.recovery_needed {
+                Some(frame.pts_us)
+            } else {
+                None
+            };
+            self.recovery_needed = false;
+            return true;
+        }
+        if let Some(floor) = self.recovery_floor_pts_us {
+            if frame.pts_us < floor || is_hevc_rasl_frame(frame) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Returns `true` when an H.265 video access unit carries `RASL_N (8)` or `RASL_R (9)` leading
+/// pictures, which cannot be decoded after random access / GOP loss because they reference frames
+/// prior to the associated `CRA` keyframe.
+fn is_hevc_rasl_frame(frame: &xiu_core::media::MediaFrame) -> bool {
+    match &frame.payload {
+        xiu_core::media::FramePayload::Video {
+            codec: VideoCodec::H265,
+            units,
+            ..
+        } => units.iter().any(|u| {
+            !u.is_empty() && matches!((u[0] >> 1) & 0x3F, 8 | 9)
+        }),
+        _ => false,
+    }
 }
 
 struct AudioIngestState {
@@ -777,10 +835,11 @@ fn on_catalog_payload(ctx: &Arc<SessionContext>, entry: &Arc<PublicationEntry>, 
         {
             let mut vs = entry.video_state.lock();
             if vs.is_none() {
-                *vs = Some(VideoIngestState {
-                    unpacker: LocVideoUnpacker::new(v.codec, v.nalu_len_size, v.config.clone()),
-                    latest_group_id: None,
-                });
+                *vs = Some(VideoIngestState::new(LocVideoUnpacker::new(
+                    v.codec,
+                    v.nalu_len_size,
+                    v.config.clone(),
+                )));
             }
         }
         let track_name = v.track_name.clone();
@@ -838,10 +897,11 @@ fn ensure_default_video_state(entry: &PublicationEntry) {
     let mut vs = entry.video_state.lock();
     if vs.is_none() {
         // Minimal Annex-B H.264 fallback when direct `PUBLISH` omits `"catalog"`.
-        *vs = Some(VideoIngestState {
-            unpacker: LocVideoUnpacker::new(VideoCodec::H264, None, None),
-            latest_group_id: None,
-        });
+        *vs = Some(VideoIngestState::new(LocVideoUnpacker::new(
+            VideoCodec::H264,
+            None,
+            None,
+        )));
     }
 }
 
@@ -874,8 +934,12 @@ fn on_video_payload(
     // into `GopRingBuffer` after a newer GOP keyframe has already started!
     if let Some(latest) = state.latest_group_id {
         if group_id < latest {
+            state.note_group_gap();
             recv.stop(MoqtStreamResetCode::TooFarBehind.as_u32());
             return false;
+        }
+        if group_id > latest.saturating_add(1) {
+            state.note_group_gap();
         }
     }
 
@@ -889,6 +953,14 @@ fn on_video_payload(
                     .map_or(group_id, |cur| cur.max(group_id)),
             );
             let discovered = unpacked.discovered_config;
+            if !state.accept_recovered_frame(&unpacked.frame) {
+                if let Some(cfg) = discovered {
+                    drop(guard);
+                    entry.stream.ring.set_video_config(cfg);
+                }
+                return true;
+            }
+
             let frame = Arc::new(unpacked.frame);
             drop(guard);
 
@@ -948,5 +1020,53 @@ fn on_audio_payload(
             recv.stop(MoqtStreamResetCode::MalformedTrack.as_u32());
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xiu_core::media::{FramePayload, MediaFrame};
+
+    fn hevc_frame(nal_type: u8, pts_us: i64, is_keyframe: bool) -> MediaFrame {
+        let header0 = (nal_type & 0x3F) << 1;
+        let unit = Bytes::from_static(&[0x00, 0x01]);
+        let mut raw = vec![header0, 0x01, 0xAA];
+        let _ = unit;
+        let nalu = Bytes::from(std::mem::take(&mut raw));
+        MediaFrame {
+            dts_us: pts_us,
+            pts_us,
+            payload: FramePayload::Video {
+                codec: VideoCodec::H265,
+                is_keyframe,
+                total_bytes: nalu.len(),
+                units: Arc::from([nalu]),
+            },
+        }
+    }
+
+    #[test]
+    fn open_gop_recovery_drops_rasl_and_leading_pictures_after_join_or_gap() {
+        let mut state = VideoIngestState::new(LocVideoUnpacker::new(VideoCodec::H265, Some(4), None));
+
+        // Initial join on CRA (nal_type=21) at pts=100_000 arms floor=100_000.
+        assert!(state.accept_recovered_frame(&hevc_frame(21, 100_000, true)));
+        // Leading picture with pts < 100_000 and RASL_R (nal_type=9) are dropped.
+        assert!(!state.accept_recovered_frame(&hevc_frame(1, 66_666, false)));
+        assert!(!state.accept_recovered_frame(&hevc_frame(9, 133_333, false)));
+        // Normal trailing picture with pts >= 100_000 passes.
+        assert!(state.accept_recovered_frame(&hevc_frame(1, 133_333, false)));
+
+        // Continuous next keyframe clears recovery floor (leading frames are now decodable).
+        assert!(state.accept_recovered_frame(&hevc_frame(21, 1_000_000, true)));
+        assert!(state.accept_recovered_frame(&hevc_frame(9, 966_666, false)));
+
+        // After a group gap, recovery re-arms on the next keyframe.
+        state.note_group_gap();
+        assert!(state.accept_recovered_frame(&hevc_frame(21, 3_000_000, true)));
+        assert!(!state.accept_recovered_frame(&hevc_frame(8, 3_033_333, false)));
+        assert!(!state.accept_recovered_frame(&hevc_frame(1, 2_966_666, false)));
+        assert!(state.accept_recovered_frame(&hevc_frame(1, 3_033_333, false)));
     }
 }
