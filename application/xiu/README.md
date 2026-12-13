@@ -258,12 +258,10 @@ Use ffplay to play the rtmp/rtsp/srt/httpflv/hls live stream:
     ffplay -i http://localhost:8080/live/test.flv
     ffplay -i http://localhost:8081/live/test/test.m3u8
 
-- How to play WebRTC stream*(Whep)
+- How to publish & play WebRTC streams via built-in Web UI (WHIP / WHEP, no external static files needed)
 
-  1. Copy the files under xiu/protocol/webrtc/src/clients/ folder to the same level directory of the binary file xiu.
-  2. Open the address http://localhost:8900 in the browser.
-  3. Enter the app name and stream name corresponding to the OBS whip publish address.
-  4. Click Start WHEP(After OBS publish) to play the RTC stream.
+  1. Play (WHEP): Open `http://localhost:8900/live/test` (or `http://localhost:8900/`) in the browser and click **Connect & Play**.
+  2. Publish (WHIP): Open `http://localhost:8900/live/test/publish` (or `http://localhost:8900/publish`), select Camera + Mic, Screen Share, or a Local File, and click **Start Publish**.
   
 ![image](https://github.com/harlanc/xiu/assets/10411078/a6e1317f-0ad0-4f98-8b79-5ed8c96741f7)
     

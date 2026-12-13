@@ -289,12 +289,10 @@ OBS（3.0或者更高版本）支持whip协议，按照如下配置推流：
     ffplay -i http://localhost:8080/live/test.flv
     ffplay -i http://localhost:8081/live/test/test.m3u8
 
-- 如何播放RTC流（使用Whep协议）
+- 如何通过内置 Web UI 进行 WebRTC 推拉流（WHIP / WHEP，无需拷贝任何静态文件）
 
-  1. 把xiu/protocol/webrtc/src/clients/目录下的文件拷贝到xiu可执行文件同级目录下；
-  2. 在浏览器中打开地址：http://localhost:8900；
-  3. 输入和推流地址相对应的app name和stream name；
-  4. 点击Start WHEP进行播放.
+  1. 拉流（WHEP）：浏览器打开 `http://localhost:8900/live/test`（或 `http://localhost:8900/`），确认 app/stream 后点击 **Connect & Play**；
+  2. 推流（WHIP）：浏览器打开 `http://localhost:8900/live/test/publish`（或 `http://localhost:8900/publish`），选择摄像头、屏幕共享或本地视频文件后点击 **Start Publish**。
 
 ![image](https://github.com/harlanc/xiu/assets/10411078/a6e1317f-0ad0-4f98-8b79-5ed8c96741f7)    
 
