@@ -992,3 +992,588 @@ async fn service_https_http2_llhls_end_to_end_srt_ingest_and_multiplexed_blockin
     pub_conn.close().await;
     svc.shutdown().await;
 }
+
+#[test]
+fn moq_config_validation_tls_pairing_cli_and_port_conflicts() {
+    let example_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/config/examples/config.toml"
+    );
+    let example_cfg = config::load(example_path).expect("example config.toml must be valid");
+    let moq_ex = example_cfg.moq.as_ref().expect("[moq] present in example");
+    assert!(moq_ex.enabled);
+    assert_eq!(moq_ex.port, 4443);
+    assert!(moq_ex.web_ui);
+    assert_eq!(moq_ex.initial_gops, 1);
+    assert_eq!(moq_ex.ring_capacity, 2048);
+    assert!(moq_ex.tls_cert.is_none() && moq_ex.tls_key.is_none());
+
+    // Config::from_cli with --moq-port alone must validate cleanly as a first-class ingress
+    let cli_cfg = Config::from_cli(
+        None,
+        None,
+        None,
+        None,
+        Some(14443),
+        None,
+        None,
+        None,
+        "info".to_owned(),
+    );
+    cli_cfg.validate().expect("CLI --moq-port must validate");
+    assert_eq!(cli_cfg.moq.as_ref().unwrap().port, 14443);
+
+    // Invalid [moq] field combinations must be rejected synchronously
+    for bad_toml in [
+        "[moq]\nport = 0\n",
+        "[moq]\nport = 4443\ninitial_gops = 0\n",
+        "[moq]\nport = 4443\nring_capacity = 0\n",
+        "[moq]\nport = 4443\ntls_cert = \"/only/cert.pem\"\n",
+        "[moq]\nport = 4443\ntls_key = \"/only/key.pem\"\n",
+        "[moq]\nport = 4443\ntls_cert = \"  \"\ntls_key = \"/a/key.pem\"\n",
+        "[srt]\nport = 4443\n[moq]\nport = 4443\n",
+        "[httpflv]\nport = 4443\n[moq]\nport = 4443\n",
+        "[api]\nbind = \"127.0.0.1\"\nport = 4443\n[moq]\nbind = \"0.0.0.0\"\nport = 4443\n",
+    ] {
+        let cfg: Config = toml::from_str(bad_toml).unwrap();
+        assert!(
+            cfg.validate().is_err(),
+            "expected [moq] validation failure for:\n{bad_toml}"
+        );
+    }
+
+    // Disabled [moq] on same port must NOT conflict
+    let disabled_ok: Config =
+        toml::from_str("[srt]\nport = 4443\n[moq]\nenabled = false\nport = 4443\n").unwrap();
+    disabled_ok.validate().unwrap();
+}
+
+#[tokio::test]
+async fn service_moq_fail_fast_rejects_bad_tls_pem_and_occupied_udp_or_tcp_ports() {
+    let dir = TempDir::new("moq-fail-fast");
+
+    // Reserve a free port on both TCP and UDP
+    let probe_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moq_port = probe_tcp.local_addr().unwrap().port();
+    drop(probe_tcp);
+
+    // 1. Missing TLS PEM files -> fail-fast error
+    let cfg_missing: Config = toml::from_str(&format!(
+        "[moq]\nbind = \"127.0.0.1\"\nport = {moq_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        dir.path().join("no_cert.pem").display(),
+        dir.path().join("no_key.pem").display(),
+    ))
+    .unwrap();
+    let mut svc_missing = Service::new(cfg_missing);
+    assert!(svc_missing.run().await.is_err());
+
+    // 2. Corrupt TLS PEM files -> fail-fast error
+    let bad_cert = dir.path().join("bad_cert.pem");
+    let bad_key = dir.path().join("bad_key.pem");
+    std::fs::write(&bad_cert, b"invalid cert pem").unwrap();
+    std::fs::write(&bad_key, b"invalid key pem").unwrap();
+    let cfg_corrupt: Config = toml::from_str(&format!(
+        "[moq]\nbind = \"127.0.0.1\"\nport = {moq_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        bad_cert.display(),
+        bad_key.display(),
+    ))
+    .unwrap();
+    let mut svc_corrupt = Service::new(cfg_corrupt);
+    assert!(svc_corrupt.run().await.is_err());
+
+    // 3. Mismatched certificate & private key -> fail-fast error
+    let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let mm_cert = dir.path().join("mm_cert.pem");
+    let mm_key = dir.path().join("mm_key.pem");
+    std::fs::write(&mm_cert, cert_a.cert.pem()).unwrap();
+    std::fs::write(&mm_key, cert_b.key_pair.serialize_pem()).unwrap();
+    let cfg_mismatch: Config = toml::from_str(&format!(
+        "[moq]\nbind = \"127.0.0.1\"\nport = {moq_port}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n",
+        mm_cert.display(),
+        mm_key.display(),
+    ))
+    .unwrap();
+    let mut svc_mismatch = Service::new(cfg_mismatch);
+    assert!(svc_mismatch.run().await.is_err());
+
+    // 4. Occupied UDP port -> fail-fast error
+    let occ_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let occ_udp_port = occ_udp.local_addr().unwrap().port();
+    let cfg_occ_udp: Config = toml::from_str(&format!(
+        "[moq]\nbind = \"127.0.0.1\"\nport = {occ_udp_port}\nweb_ui = false\n"
+    ))
+    .unwrap();
+    let mut svc_occ_udp = Service::new(cfg_occ_udp);
+    assert!(svc_occ_udp.run().await.is_err());
+    drop(occ_udp);
+
+    // 5. Occupied TCP port when web_ui = true -> fail-fast error without leaking the UDP socket
+    let occ_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occ_tcp_port = occ_tcp.local_addr().unwrap().port();
+    let cfg_occ_tcp: Config = toml::from_str(&format!(
+        "[moq]\nbind = \"127.0.0.1\"\nport = {occ_tcp_port}\nweb_ui = true\n"
+    ))
+    .unwrap();
+    let mut svc_occ_tcp = Service::new(cfg_occ_tcp);
+    assert!(svc_occ_tcp.run().await.is_err());
+    // Allow Tokio runtime one brief tick for quinn EndpointDriver teardown, then verify UDP port is free
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let rebind_udp = UdpSocket::bind(("127.0.0.1", occ_tcp_port)).await;
+    assert!(
+        rebind_udp.is_ok(),
+        "MoQ QUIC UDP socket must not leak when web_ui TCP pre-bind fails"
+    );
+    drop(occ_tcp);
+}
+
+#[tokio::test]
+async fn service_moq_end_to_end_web_ui_publish_play_api_snapshot_metrics_and_kick() {
+    use bytes::Buf as _;
+    use xiu_core::media::AudioCodec;
+    use xiu_core::ring::TrackCatalog;
+    use xmoq::{
+        error::MoqError,
+        loc::{pack_media_frame, LocPtsNormalizer},
+        msf::MsfCatalog,
+        tls::{
+            build_quinn_client_config_for_fingerprints, parse_sha256_fingerprint_hex, ALPN_H3,
+            ALPN_MOQT_22,
+        },
+        transport::{MoqRecvStream, MoqSendStream, MoqTransportSession},
+        varint::Decoder,
+        wire::{
+            request::{
+                PeerRole, PublishNamespace, RequestIdAllocator, RequestMessage, Subscribe,
+                SubscribeOk,
+            },
+            setup::{ControlMessage, Setup},
+            subgroup::{GroupFlags, GroupHeader, SubgroupObject, SubgroupReader, SubgroupWriter},
+            MSG_SETUP,
+        },
+    };
+
+    // Reserve a free port on both TCP and UDP for MoQ, plus a distinct TCP port for Management API
+    let moq_port = loop {
+        let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = t.local_addr().unwrap().port();
+        if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+            drop(u);
+            drop(t);
+            break p;
+        }
+    };
+    let api_port = loop {
+        let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = t.local_addr().unwrap().port();
+        drop(t);
+        if p != moq_port {
+            break p;
+        }
+    };
+
+    let token = "window4-moq-api-token";
+    let cfg: Config = toml::from_str(&format!(
+        r#"
+        [moq]
+        bind = "127.0.0.1"
+        port = {moq_port}
+        web_ui = true
+
+        [api]
+        bind = "127.0.0.1"
+        port = {api_port}
+        token = "{token}"
+        "#
+    ))
+    .unwrap();
+
+    let mut svc = Service::new(cfg);
+    svc.run().await.expect("Service with MoQ + API must start");
+
+    // 1. Verify HTTP /certificate.sha256 and built-in WebCodecs Player & Publisher routes
+    let (st_fp, fp_body) = http_request(moq_port, "GET", "/certificate.sha256", None, None).await;
+    assert_eq!(st_fp, 200);
+    let fp_bytes = parse_sha256_fingerprint_hex(fp_body.trim()).expect("valid 64-char hex SHA-256");
+
+    let (st_watch, watch_html) = http_request(moq_port, "GET", "/live/moq_cam", None, None).await;
+    assert_eq!(st_watch, 200);
+    assert!(watch_html.contains("xiu MoQ Player"));
+    assert!(watch_html.contains("VideoDecoder"));
+
+    let (st_pub_ui, pub_html) =
+        http_request(moq_port, "GET", "/live/moq_cam/publish", None, None).await;
+    assert_eq!(st_pub_ui, 200);
+    assert!(pub_html.contains("xiu MoQ Publisher"));
+    assert!(pub_html.contains("VideoEncoder"));
+
+    let (st_bad_ui, _) = http_request(moq_port, "GET", "/live/%2e%2e", None, None).await;
+    assert_eq!(st_bad_ui, 400);
+
+    async fn send_req(send: &mut MoqSendStream, msg: &RequestMessage) {
+        let mut b = BytesMut::new();
+        msg.encode(&mut b).unwrap();
+        send.write_chunk(b.freeze()).await.unwrap();
+    }
+    async fn recv_req(recv: &mut MoqRecvStream) -> RequestMessage {
+        let mut b = BytesMut::new();
+        loop {
+            if !b.is_empty() {
+                match RequestMessage::decode_frame(&b) {
+                    Ok((m, _)) => return m,
+                    Err(MoqError::UnexpectedEof) => {}
+                    Err(e) => panic!("wire decode error: {e}"),
+                }
+            }
+            let c = recv
+                .read_chunk(4096)
+                .await
+                .unwrap()
+                .expect("expected req frame");
+            b.extend_from_slice(&c);
+        }
+    }
+
+    // 2. Connect WebTransport publisher (ALPN h3, WT-Protocol: moqt-22) with `.msf` broadcast name
+    let pub_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let wt_cfg = build_quinn_client_config_for_fingerprints(vec![fp_bytes], &[ALPN_H3]).unwrap();
+    let wt_url = format!("https://127.0.0.1:{moq_port}/").parse().unwrap();
+    let pub_sess = MoqTransportSession::connect_webtransport(&pub_ep, wt_cfg, &wt_url)
+        .await
+        .expect("WebTransport handshake");
+
+    let mut pub_ctrl = pub_sess.open_uni().await.unwrap();
+    let mut sbuf = BytesMut::new();
+    Setup::with_implementation("app_test_pub")
+        .encode(&mut sbuf)
+        .unwrap();
+    pub_ctrl.write_chunk(sbuf.freeze()).await.unwrap();
+
+    let (goaway_tx, goaway_rx) = tokio::sync::oneshot::channel::<()>();
+    let pub_sess_ctrl = pub_sess.clone();
+    tokio::spawn(async move {
+        let mut goaway_tx = Some(goaway_tx);
+        while let Ok(mut recv) = pub_sess_ctrl.accept_uni().await {
+            let mut peek = BytesMut::new();
+            let Some(c) = recv.read_chunk(4096).await.ok().flatten() else {
+                continue;
+            };
+            peek.extend_from_slice(&c);
+            if Decoder::new(&peek).read_varint().ok() == Some(MSG_SETUP) {
+                while let Err(MoqError::UnexpectedEof) = ControlMessage::decode_frame(&peek) {
+                    let Some(m) = recv.read_chunk(4096).await.ok().flatten() else {
+                        break;
+                    };
+                    peek.extend_from_slice(&m);
+                }
+                if let Ok((_, used)) = ControlMessage::decode_frame(&peek) {
+                    peek.advance(used);
+                }
+                loop {
+                    if let Ok((ControlMessage::GoAway(_), _)) = ControlMessage::decode_frame(&peek)
+                    {
+                        if let Some(tx) = goaway_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        break;
+                    }
+                    match recv.read_chunk(1024).await {
+                        Ok(Some(m)) => peek.extend_from_slice(&m),
+                        _ => break,
+                    }
+                }
+                break;
+            }
+        }
+    });
+
+    let mut pub_reqs = RequestIdAllocator::new(PeerRole::Client);
+    let mut pub_ns_bi = pub_sess.open_bi().await.unwrap();
+    send_req(
+        &mut pub_ns_bi.send,
+        &RequestMessage::PublishNamespace(PublishNamespace {
+            request_id: pub_reqs.next_id().unwrap(),
+            track_namespace: vec!["live".to_owned(), "moq_cam.msf".to_owned()],
+            authorization_token: None,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        recv_req(&mut pub_ns_bi.recv).await,
+        RequestMessage::RequestOk(_)
+    ));
+
+    let sps = Bytes::from_static(&[
+        0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD9, 0x44, 0x26, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00,
+        0x00, 0x03, 0x00, 0xF0, 0x3C, 0x48, 0x96, 0x58,
+    ]);
+    let pps = Bytes::from_static(&[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0]);
+    let cat = TrackCatalog {
+        version: 1,
+        video: Some(Arc::new(VideoCodecConfig::H264 {
+            sps,
+            pps,
+            width: 64,
+            height: 64,
+        })),
+        audio: Some(Arc::new(AudioCodecConfig::Opus {
+            sample_rate: 48_000,
+            channels: 2,
+        })),
+        metadata: None,
+    };
+    let msf_json = MsfCatalog::from_track_catalog(&cat, Some(1_765_000_000_000))
+        .to_json_bytes()
+        .unwrap();
+
+    let mut held_subs = Vec::new();
+    for _ in 0..3 {
+        let mut bi = tokio::time::timeout(Duration::from_secs(2), pub_sess.accept_bi())
+            .await
+            .unwrap()
+            .unwrap();
+        let RequestMessage::Subscribe(sub) = recv_req(&mut bi.recv).await else {
+            panic!("expected server reverse SUBSCRIBE");
+        };
+        let alias = match sub.track_name.as_str() {
+            "catalog" => 0,
+            "video" => 1,
+            "audio" => 2,
+            other => panic!("unexpected track {other}"),
+        };
+        send_req(
+            &mut bi.send,
+            &RequestMessage::SubscribeOk(SubscribeOk {
+                track_alias: alias,
+                ..SubscribeOk::default()
+            }),
+        )
+        .await;
+        if alias == 0 {
+            let mut u = pub_sess.open_uni().await.unwrap();
+            let hdr = GroupHeader::live_gop(0, 0, 0);
+            let mut b = BytesMut::new();
+            hdr.encode(&mut b).unwrap();
+            SubgroupWriter::new(hdr.flags)
+                .encode_object(&SubgroupObject::normal(0, msf_json.clone()), &mut b)
+                .unwrap();
+            u.write_chunk(b.freeze()).await.unwrap();
+            u.finish().await.unwrap();
+        }
+        held_subs.push(bi);
+    }
+
+    // Push 1 GOP of H.264 + Opus LOC objects
+    let mut pts_norm = LocPtsNormalizer::new();
+    let mut v_uni = pub_sess.open_uni().await.unwrap();
+    let v_hdr = GroupHeader::live_gop(1, 0, 128);
+    let mut v_buf = BytesMut::new();
+    v_hdr.encode(&mut v_buf).unwrap();
+    let mut vw = SubgroupWriter::new(v_hdr.flags);
+    for (idx, is_kf, unit) in [
+        (
+            0u64,
+            true,
+            Bytes::from_static(&[0x65, 0x88, 0x84, 0x21, 0x21]),
+        ),
+        (1u64, false, Bytes::from_static(&[0x41, 0x9A, 0x11, 0x22])),
+    ] {
+        let vf = MediaFrame {
+            dts_us: (idx * 33_000) as i64,
+            pts_us: (idx * 33_000) as i64,
+            payload: FramePayload::Video {
+                codec: VideoCodec::H264,
+                is_keyframe: is_kf,
+                total_bytes: unit.len(),
+                units: Arc::from([unit]),
+            },
+        };
+        let loc = pack_media_frame(&vf, &mut pts_norm).unwrap().unwrap();
+        vw.encode_object(&SubgroupObject::normal(idx, loc), &mut v_buf)
+            .unwrap();
+    }
+    v_uni.write_chunk(v_buf.freeze()).await.unwrap();
+    v_uni.finish().await.unwrap();
+
+    let mut a_uni = pub_sess.open_uni().await.unwrap();
+    let a_hdr = GroupHeader::live_gop(2, 0, 32);
+    let mut a_buf = BytesMut::new();
+    a_hdr.encode(&mut a_buf).unwrap();
+    let af = MediaFrame {
+        dts_us: 0,
+        pts_us: 0,
+        payload: FramePayload::Audio {
+            codec: AudioCodec::Opus,
+            data: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+        },
+    };
+    let a_loc = pack_media_frame(&af, &mut pts_norm).unwrap().unwrap();
+    SubgroupWriter::new(a_hdr.flags)
+        .encode_object(&SubgroupObject::normal(0, a_loc), &mut a_buf)
+        .unwrap();
+    a_uni.write_chunk(a_buf.freeze()).await.unwrap();
+    a_uni.finish().await.unwrap();
+
+    // 3. Connect Raw QUIC (`ALPN: moqt-22`) subscriber on clean `/live/moq_cam` namespace
+    let sub_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let rq_cfg =
+        build_quinn_client_config_for_fingerprints(vec![fp_bytes], &[ALPN_MOQT_22]).unwrap();
+    let rq_url = format!("moqt://127.0.0.1:{moq_port}/").parse().unwrap();
+    let sub_sess = MoqTransportSession::connect_raw_quic(&sub_ep, rq_cfg, &rq_url)
+        .await
+        .expect("Raw QUIC moqt-22 handshake");
+    let mut sub_ctrl = sub_sess.open_uni().await.unwrap();
+    let mut sub_sbuf = BytesMut::new();
+    let mut sub_setup = Setup::with_implementation("app_test_sub");
+    sub_setup.options.path = Some("/".to_owned());
+    sub_setup.encode(&mut sub_sbuf).unwrap();
+    sub_ctrl.write_chunk(sub_sbuf.freeze()).await.unwrap();
+
+    let (obj_tx, mut obj_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Bytes)>();
+    let sub_sess_uni = sub_sess.clone();
+    tokio::spawn(async move {
+        while let Ok(mut recv) = sub_sess_uni.accept_uni().await {
+            let tx = obj_tx.clone();
+            tokio::spawn(async move {
+                let mut b = BytesMut::new();
+                let first = loop {
+                    if !b.is_empty() {
+                        if let Ok(v) = Decoder::new(&b).read_varint() {
+                            break v;
+                        }
+                    }
+                    let Some(c) = recv.read_chunk(4096).await.ok().flatten() else {
+                        return;
+                    };
+                    b.extend_from_slice(&c);
+                };
+                if first == MSG_SETUP {
+                    while recv.read_chunk(1024).await.ok().flatten().is_some() {}
+                    return;
+                }
+                if GroupFlags::from_stream_type(first).is_err() {
+                    return;
+                }
+                let hdr = loop {
+                    match GroupHeader::decode(&b) {
+                        Ok((h, u)) => {
+                            b.advance(u);
+                            break h;
+                        }
+                        Err(MoqError::UnexpectedEof) => {
+                            let Some(c) = recv.read_chunk(4096).await.ok().flatten() else {
+                                return;
+                            };
+                            b.extend_from_slice(&c);
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let mut rdr = SubgroupReader::new(hdr.flags);
+                let mut pend = b.freeze();
+                loop {
+                    while let Ok(Some((o, u))) = rdr.decode_next(&pend) {
+                        pend = pend.slice(u..);
+                        if !o.payload.is_empty() {
+                            let _ = tx.send((hdr.track_alias, o.payload));
+                        }
+                    }
+                    let Some(c) = recv.read_chunk(8192).await.ok().flatten() else {
+                        break;
+                    };
+                    let mut m = BytesMut::with_capacity(pend.len() + c.len());
+                    m.extend_from_slice(&pend);
+                    m.extend_from_slice(&c);
+                    pend = m.freeze();
+                }
+            });
+        }
+    });
+
+    let mut sub_reqs = RequestIdAllocator::new(PeerRole::Client);
+    let mut sub_bis = Vec::new();
+    for track in ["catalog", "video", "audio"] {
+        let mut bi = sub_sess.open_bi().await.unwrap();
+        send_req(
+            &mut bi.send,
+            &RequestMessage::Subscribe(Subscribe::new(
+                sub_reqs.next_id().unwrap(),
+                vec!["live".to_owned(), "moq_cam".to_owned()],
+                track,
+            )),
+        )
+        .await;
+        assert!(matches!(
+            recv_req(&mut bi.recv).await,
+            RequestMessage::SubscribeOk(_)
+        ));
+        sub_bis.push(bi);
+    }
+
+    let mut got_objs = 0usize;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while got_objs < 3 {
+            if obj_rx.recv().await.is_some() {
+                got_objs += 1;
+            }
+        }
+    })
+    .await
+    .expect("Raw QUIC subscriber must receive catalog + video + audio objects");
+
+    // 4. Verify REST API stream snapshot (clean StreamKey `live/moq_cam` without `.msf`) & Prometheus /metrics
+    let (st_snap, snap_body) = http_request(
+        api_port,
+        "GET",
+        "/api/streams/live/moq_cam",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st_snap, 200);
+    let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["source_protocol"], "moq");
+    assert_eq!(snap["video"]["codec"], "h264");
+    assert_eq!(snap["video"]["width"], 64);
+    assert_eq!(snap["video"]["height"], 64);
+    assert_eq!(snap["audio"]["codec"], "opus");
+    assert!(snap["in_bytes"].as_u64().unwrap() > 0);
+    assert!(snap["out_bytes"].as_u64().unwrap() > 0);
+
+    let (st_prom, prom_body) = http_request(api_port, "GET", "/metrics", Some(token), None).await;
+    assert_eq!(st_prom, 200);
+    assert!(prom_body
+        .contains("xiu_stream_in_bytes_total{app=\"live\",stream=\"moq_cam\",protocol=\"moq\"}"));
+
+    // 5. Kick active MoQ publisher via DELETE /api/streams/live/moq_cam -> GOAWAY + 404
+    let (st_kick, _) = http_request(
+        api_port,
+        "DELETE",
+        "/api/streams/live/moq_cam",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st_kick, 200);
+
+    tokio::time::timeout(Duration::from_secs(2), goaway_rx)
+        .await
+        .expect("MoQ publisher must receive GOAWAY promptly on API kick")
+        .unwrap();
+
+    let (st_after, _) = http_request(
+        api_port,
+        "GET",
+        "/api/streams/live/moq_cam",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st_after, 404);
+
+    drop(sub_bis);
+    drop(held_subs);
+    sub_sess.close(0, "done");
+    pub_sess.close(0, "done");
+    svc.shutdown().await;
+}

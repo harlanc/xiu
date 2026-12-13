@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use xiu_core::hub::WebhookConfig;
 use xiu_core::ring::DEFAULT_RING_CAPACITY;
+use xmoq::config::{MoqServerConfig, DEFAULT_MOQ_PORT};
 use xsrt::config::{
     DEFAULT_LATENCY_MS as DEFAULT_SRT_LATENCY_MS,
     DEFAULT_MAX_FLOW_WINDOW as DEFAULT_SRT_MAX_FLOW_WINDOW,
@@ -56,6 +57,10 @@ fn default_srt_max_flow_window() -> u32 {
     DEFAULT_SRT_MAX_FLOW_WINDOW
 }
 
+fn default_moq_port() -> u16 {
+    DEFAULT_MOQ_PORT
+}
+
 fn default_httpflv_port() -> u16 {
     8080
 }
@@ -95,6 +100,7 @@ pub struct Config {
     pub rtsp: Option<RtspConfig>,
     pub webrtc: Option<WebRtcConfig>,
     pub srt: Option<SrtConfig>,
+    pub moq: Option<MoqConfig>,
     pub httpflv: Option<HttpFlvConfig>,
     pub hls: Option<HlsConfig>,
     pub api: Option<ApiConfig>,
@@ -111,6 +117,7 @@ impl Config {
         rtsp_port: Option<u16>,
         webrtc_port: Option<u16>,
         srt_port: Option<u16>,
+        moq_port: Option<u16>,
         httpflv_port: Option<u16>,
         hls_port: Option<u16>,
         api_port: Option<u16>,
@@ -150,6 +157,17 @@ impl Config {
                 max_flow_window: default_srt_max_flow_window(),
                 initial_gops: default_initial_gops(),
                 ring_capacity: default_ring_capacity(),
+                auth: None,
+            }),
+            moq: moq_port.filter(|&p| p > 0).map(|port| MoqConfig {
+                enabled: true,
+                bind: default_bind_any(),
+                port,
+                web_ui: true,
+                initial_gops: default_initial_gops(),
+                ring_capacity: default_ring_capacity(),
+                tls_cert: None,
+                tls_key: None,
                 auth: None,
             }),
             httpflv: httpflv_port.filter(|&p| p > 0).map(|port| HttpFlvConfig {
@@ -230,6 +248,10 @@ impl Config {
                 .validate()
                 .map_err(|e| ConfigError::Invalid(format!("srt: {e}")))?;
             check("srt", c.enabled, c.bind, c.port)?;
+        }
+        if let Some(c) = &self.moq {
+            c.validate()?;
+            check("moq", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.httpflv {
             check("httpflv", c.enabled, c.bind, c.port)?;
@@ -367,6 +389,90 @@ impl SrtConfig {
             max_flow_window: self.max_flow_window,
             initial_gops: self.initial_gops,
             ring_capacity: self.ring_capacity,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct MoqConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_bind_any")]
+    pub bind: IpAddr,
+    #[serde(default = "default_moq_port")]
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub web_ui: bool,
+    #[serde(default = "default_initial_gops")]
+    pub initial_gops: usize,
+    #[serde(default = "default_ring_capacity")]
+    pub ring_capacity: usize,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
+    pub auth: Option<AuthConfig>,
+}
+
+impl MoqConfig {
+    pub fn socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.port)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.initial_gops == 0 {
+            return Err(ConfigError::Invalid(
+                "moq.initial_gops must be >= 1".to_owned(),
+            ));
+        }
+        if self.ring_capacity == 0 {
+            return Err(ConfigError::Invalid(
+                "moq.ring_capacity must be >= 1".to_owned(),
+            ));
+        }
+        match (
+            self.tls_cert.as_deref().map(str::trim),
+            self.tls_key.as_deref().map(str::trim),
+        ) {
+            (None, None) => {}
+            (Some(cert), Some(key)) => {
+                if cert.is_empty() || key.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "moq.tls_cert and moq.tls_key must not be empty when set".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "moq.tls_cert and moq.tls_key must both be set or both omitted".to_owned(),
+                ));
+            }
+        }
+        self.to_protocol_config()
+            .validate()
+            .map_err(|e| ConfigError::Invalid(format!("moq: {e}")))?;
+        Ok(())
+    }
+
+    pub fn to_protocol_config(&self) -> MoqServerConfig {
+        MoqServerConfig {
+            enabled: self.enabled,
+            bind: self.bind.to_string(),
+            port: self.port,
+            web_ui: self.web_ui,
+            initial_gops: self.initial_gops,
+            ring_capacity: self.ring_capacity,
+            tls_cert: self
+                .tls_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            tls_key: self
+                .tls_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         }
     }
 }

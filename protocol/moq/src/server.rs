@@ -1,5 +1,6 @@
 //! `MoqServer`: drives a pre-bound dual-ALPN (`h3` + `moqt-22`) `quinn::Endpoint` alongside
-//! an optional same-port TCP HTTP helper serving `GET /certificate.sha256` with CORS.
+//! an optional same-port TCP HTTP helper serving `GET /certificate.sha256` and built-in
+//! WebTransport + WebCodecs player/publisher pages.
 
 use std::{
     io,
@@ -20,10 +21,11 @@ use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use xiu_core::hub::Hub;
 
 use crate::{
-    config::MoqServerConfig,
+    config::{MoqServerConfig, DEFAULT_MOQ_PORT},
     session::{wait_shutdown, MoqSession},
     tls::{MoqTlsError, MoqTlsIdentity},
     transport::MoqTransportSession,
+    web_ui::{handle_publish_page, handle_watch_page, WebUiState},
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,21 +43,24 @@ pub enum MoqServerError {
     Io(#[from] io::Error),
 }
 
-#[derive(Clone)]
-struct HttpHelperState {
-    fingerprint_hex: Arc<str>,
-}
-
 /// Pre-bound Media over QUIC (`moqt-22` + WebTransport `h3`) server instance.
 pub struct MoqServer {
     config: MoqServerConfig,
     hub: Arc<Hub>,
     auth: Option<Auth>,
     tls_identity: Arc<MoqTlsIdentity>,
-    endpoint: quinn::Endpoint,
+    endpoint: Option<quinn::Endpoint>,
     udp_local_addr: SocketAddr,
     http_listener: Option<TcpListener>,
     http_local_addr: Option<SocketAddr>,
+}
+
+impl Drop for MoqServer {
+    fn drop(&mut self) {
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(0u32.into(), b"server dropped");
+        }
+    }
 }
 
 impl MoqServer {
@@ -81,9 +86,18 @@ impl MoqServer {
             let std_tcp = match std::net::TcpListener::bind(desired_tcp) {
                 Ok(l) => l,
                 Err(e) if config.port == 0 && e.kind() == io::ErrorKind::AddrInUse => {
-                    std::net::TcpListener::bind(SocketAddr::new(bind_addr.ip(), 0))?
+                    match std::net::TcpListener::bind(SocketAddr::new(bind_addr.ip(), 0)) {
+                        Ok(l) => l,
+                        Err(e2) => {
+                            endpoint.close(0u32.into(), b"tcp bind failed");
+                            return Err(MoqServerError::Io(e2));
+                        }
+                    }
                 }
-                Err(e) => return Err(MoqServerError::Io(e)),
+                Err(e) => {
+                    endpoint.close(0u32.into(), b"tcp bind failed");
+                    return Err(MoqServerError::Io(e));
+                }
             };
             std_tcp.set_nonblocking(true)?;
             let tcp_addr = std_tcp.local_addr()?;
@@ -98,7 +112,7 @@ impl MoqServer {
             hub,
             auth,
             tls_identity,
-            endpoint,
+            endpoint: Some(endpoint),
             udp_local_addr,
             http_listener,
             http_local_addr,
@@ -144,22 +158,23 @@ impl MoqServer {
         self.serve_with_shutdown(rx).await
     }
 
-    /// Drives the QUIC `Endpoint` accept loop and optional TCP `/certificate.sha256` HTTP server
-    /// until `shutdown_rx` signals `true`.
+    /// Drives the QUIC `Endpoint` accept loop and optional TCP `/certificate.sha256` + WebCodecs UI
+    /// HTTP server until `shutdown_rx` signals `true`.
     pub async fn serve_with_shutdown(
-        self,
+        mut self,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), MoqServerError> {
-        let Self {
-            config,
-            hub,
-            auth,
-            tls_identity,
-            endpoint,
-            udp_local_addr,
-            http_listener,
-            http_local_addr,
-        } = self;
+        let config = self.config.clone();
+        let hub = Arc::clone(&self.hub);
+        let auth = self.auth.clone();
+        let tls_identity = Arc::clone(&self.tls_identity);
+        let endpoint = self
+            .endpoint
+            .take()
+            .expect("MoqServer endpoint initialized");
+        let udp_local_addr = self.udp_local_addr;
+        let http_listener = self.http_listener.take();
+        let http_local_addr = self.http_local_addr;
 
         log::info!(
             "MoQ server listening on UDP {udp_local_addr} (ALPN: h3, moqt-22; self_signed={}, sha256={})",
@@ -169,9 +184,15 @@ impl MoqServer {
 
         let http_task = if let Some(tcp_listener) = http_listener {
             if let Some(addr) = http_local_addr {
-                log::info!("MoQ HTTP helper listening on http://{addr}/certificate.sha256");
+                log::info!(
+                    "MoQ HTTP helper & WebCodecs UI listening on http://{addr} (/certificate.sha256, /<app>/<stream>[/publish])"
+                );
             }
-            let app = build_http_helper_router(tls_identity.sha256_fingerprint_hex());
+            let app = build_web_ui_router(
+                tls_identity.sha256_fingerprint_hex(),
+                udp_local_addr.port(),
+                tls_identity.is_self_signed(),
+            );
             let mut http_shutdown = shutdown_rx.clone();
             Some(tokio::spawn(async move {
                 let _ = axum::serve(tcp_listener, app)
@@ -244,20 +265,30 @@ impl MoqServer {
     }
 }
 
-/// Builds the lightweight Axum router exposing `GET /certificate.sha256` with permissive CORS.
-pub fn build_http_helper_router(fingerprint_hex: &str) -> Router {
-    let state = HttpHelperState {
+/// Builds the lightweight Axum router exposing `GET /certificate.sha256` (with permissive CORS),
+/// `GET /{app}/{stream}` (WebCodecs player), and `GET /{app}/{stream}/publish` (WebCodecs publisher).
+pub fn build_web_ui_router(fingerprint_hex: &str, quic_port: u16, is_self_signed: bool) -> Router {
+    let state = WebUiState {
         fingerprint_hex: Arc::from(fingerprint_hex),
+        quic_port,
+        is_self_signed,
     };
     Router::new()
         .route(
             "/certificate.sha256",
             get(handle_certificate_sha256).options(handle_certificate_options),
         )
+        .route("/{app}/{stream}", get(handle_watch_page))
+        .route("/{app}/{stream}/publish", get(handle_publish_page))
         .with_state(state)
 }
 
-async fn handle_certificate_sha256(State(state): State<HttpHelperState>) -> impl IntoResponse {
+/// Convenience wrapper building the HTTP helper & Web UI router with default port metadata.
+pub fn build_http_helper_router(fingerprint_hex: &str) -> Router {
+    build_web_ui_router(fingerprint_hex, DEFAULT_MOQ_PORT, true)
+}
+
+async fn handle_certificate_sha256(State(state): State<WebUiState>) -> impl IntoResponse {
     (
         StatusCode::OK,
         [

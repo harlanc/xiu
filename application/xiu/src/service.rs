@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use xiu_core::hub::Hub;
+use xmoq::server::MoqServer;
 use xrtsp::relay::pull_client_manager::RtspPullClientManager;
 use xrtsp::rtsp::RtspServer;
 use xsrt::srt::SrtServer;
@@ -61,7 +62,12 @@ impl Service {
         self.cfg.validate()?;
         xwebrtc::install_default_crypto_provider();
 
-        // Phase 1: Fail-fast synchronous port pre-binding
+        let hub = match &self.cfg.webhooks {
+            Some(w) if w.enabled => Hub::with_webhooks(w.to_hub_config()),
+            _ => Hub::new(),
+        };
+
+        // Phase 1: Fail-fast synchronous TLS initialization & port pre-binding
         let rtmp_listener = match &self.cfg.rtmp {
             Some(c) if c.enabled => {
                 Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
@@ -91,6 +97,18 @@ impl Service {
                 Some(UdpSocket::bind(c.socket_addr()).await.with_context(|| {
                     format!("failed to bind SRT UDP listener on {}", c.socket_addr())
                 })?)
+            }
+            _ => None,
+        };
+        let moq_server = match &self.cfg.moq {
+            Some(c) if c.enabled => {
+                let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
+                Some(
+                    MoqServer::bind_sync(c.to_protocol_config(), Arc::clone(&hub), auth)
+                        .with_context(|| {
+                            format!("failed to initialize MoQ server on {}", c.socket_addr())
+                        })?,
+                )
             }
             _ => None,
         };
@@ -136,11 +154,7 @@ impl Service {
             _ => None,
         };
 
-        // Phase 2: Construct Hub & protocol managers
-        let hub = match &self.cfg.webhooks {
-            Some(w) if w.enabled => Hub::with_webhooks(w.to_hub_config()),
-            _ => Hub::new(),
-        };
+        // Phase 2: Construct protocol managers & spawn tasks
         let rtsp_pulls = RtspPullClientManager::new(Arc::clone(&hub));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -268,6 +282,15 @@ impl Service {
                 if let Err(err) = SrtServer::serve_socket(socket, srt_cfg, hub_srt, auth, rx).await
                 {
                     log::error!("srt server error: {err}");
+                }
+            }));
+        }
+
+        if let Some(server) = moq_server {
+            let rx = shutdown_rx.clone();
+            self.tasks.push(tokio::spawn(async move {
+                if let Err(err) = server.serve_with_shutdown(rx).await {
+                    log::error!("moq server error: {err}");
                 }
             }));
         }

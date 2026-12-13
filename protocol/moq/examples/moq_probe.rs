@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -13,6 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use clap::{value_parser, Arg, Command};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -116,6 +120,16 @@ async fn main() -> Result<()> {
                         .long("hold-ms")
                         .default_value("300")
                         .value_parser(value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("video_file")
+                        .long("video-file")
+                        .help("Optional Annex-B (.h264/.h265) or IVF (.ivf AV1) fixture file to loop"),
+                )
+                .arg(
+                    Arg::new("audio_file")
+                        .long("audio-file")
+                        .help("Optional ADTS (.aac) fixture file to loop (transcoded to Opus when --audio=opus)"),
                 ),
         )
         .subcommand(
@@ -181,6 +195,8 @@ async fn main() -> Result<()> {
                 frames_per_gop: *m.get_one::<usize>("frames_per_gop").unwrap(),
                 interval_ms: *m.get_one::<u64>("interval_ms").unwrap(),
                 hold_ms: *m.get_one::<u64>("hold_ms").unwrap(),
+                video_file: m.get_one::<String>("video_file").cloned(),
+                audio_file: m.get_one::<String>("audio_file").cloned(),
             };
             run_publish(cfg).await?;
         }
@@ -231,6 +247,8 @@ struct PublishArgs {
     frames_per_gop: usize,
     interval_ms: u64,
     hold_ms: u64,
+    video_file: Option<String>,
+    audio_file: Option<String>,
 }
 
 #[derive(Clone)]
@@ -285,6 +303,8 @@ struct ConnectedProbe {
     session: MoqTransportSession,
     _local_ctrl: MoqSendStream,
     default_namespace: Vec<String>,
+    peer_closed_flag: Arc<AtomicBool>,
+    peer_closed_notify: Arc<Notify>,
 }
 
 async fn connect_probe(raw_url: &str, explicit_fp: Option<&str>) -> Result<ConnectedProbe> {
@@ -354,6 +374,11 @@ async fn connect_probe(raw_url: &str, explicit_fp: Option<&str>) -> Result<Conne
     setup.encode(&mut sbuf)?;
     local_ctrl.write_chunk(sbuf.freeze()).await?;
 
+    let peer_closed_flag = Arc::new(AtomicBool::new(false));
+    let peer_closed_notify = Arc::new(Notify::new());
+    let closed_flag_bg = Arc::clone(&peer_closed_flag);
+    let closed_notify_bg = Arc::clone(&peer_closed_notify);
+
     // Spawn listener for server's Control stream SETUP so it never blocks early data streams.
     let sess_ctrl = session.clone();
     let (ctrl_ok_tx, ctrl_ok_rx) = tokio::sync::oneshot::channel::<()>();
@@ -371,23 +396,42 @@ async fn connect_probe(raw_url: &str, explicit_fp: Option<&str>) -> Result<Conne
                 continue;
             };
             if first_type == MSG_SETUP {
-                while ControlMessage::decode_frame(&peek).is_err() {
-                    let Some(more) = recv.read_chunk(4096).await.ok().flatten() else {
-                        break;
-                    };
-                    peek.extend_from_slice(&more);
+                let consumed = loop {
+                    match ControlMessage::decode_frame(&peek) {
+                        Ok((_, used)) => break Some(used),
+                        Err(MoqError::UnexpectedEof) => {
+                            let Some(more) = recv.read_chunk(4096).await.ok().flatten() else {
+                                break None;
+                            };
+                            peek.extend_from_slice(&more);
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                if let Some(used) = consumed {
+                    peek.advance(used);
                 }
                 if let Some(tx) = tx_opt.take() {
                     let _ = tx.send(());
                 }
-                // Keep reading server control stream (e.g. GOAWAY) until session ends.
-                while recv.read_chunk(1024).await.ok().flatten().is_some() {}
+                // Monitor server control stream for GOAWAY (e.g. REST API kick) or session close.
+                loop {
+                    if let Ok((ControlMessage::GoAway(_), _)) = ControlMessage::decode_frame(&peek)
+                    {
+                        break;
+                    }
+                    match recv.read_chunk(1024).await {
+                        Ok(Some(c)) => peek.extend_from_slice(&c),
+                        _ => break,
+                    }
+                }
                 break;
             } else {
-                // Should not happen before SUBSCRIBE on client, stash if needed.
                 let _ = early_unis_bg;
             }
         }
+        closed_flag_bg.store(true, Ordering::Release);
+        closed_notify_bg.notify_waiters();
     });
     tokio::time::timeout(Duration::from_secs(5), ctrl_ok_rx)
         .await
@@ -398,6 +442,8 @@ async fn connect_probe(raw_url: &str, explicit_fp: Option<&str>) -> Result<Conne
         session,
         _local_ctrl: local_ctrl,
         default_namespace,
+        peer_closed_flag,
+        peer_closed_notify,
     })
 }
 
@@ -438,9 +484,14 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
         bail!("publish requires track namespace via URL path (/<app>/<stream>) or --namespace");
     }
 
-    let (track_cat, sample_video, sample_audio) = build_synthetic_media(args.video, args.audio);
-    let msf_bytes =
-        MsfCatalog::from_track_catalog(&track_cat, Some(1_765_000_000_000)).to_json_bytes()?;
+    let media_source = load_publish_media(
+        args.video,
+        args.audio,
+        args.video_file.as_deref(),
+        args.audio_file.as_deref(),
+    )?;
+    let msf_bytes = MsfCatalog::from_track_catalog(&media_source.catalog, Some(1_765_000_000_000))
+        .to_json_bytes()?;
 
     let mut req_ids = RequestIdAllocator::new(PeerRole::Client);
 
@@ -505,19 +556,18 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
             subs_ready += 1;
         }
 
-        stream_synthetic_gops(
-            &probe.session,
+        stream_publish_media(
+            &probe,
             video_alias,
             audio_alias,
-            sample_video.as_ref(),
-            sample_audio.as_ref(),
+            &media_source,
             args.gops,
             args.frames_per_gop,
             args.interval_ms,
         )
         .await?;
 
-        tokio::time::sleep(Duration::from_millis(args.hold_ms)).await;
+        wait_hold_or_closed(&probe, args.hold_ms).await;
         drop(held_sub_streams);
         drop(pub_bi);
     } else {
@@ -554,19 +604,18 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
             None
         };
 
-        stream_synthetic_gops(
-            &probe.session,
+        stream_publish_media(
+            &probe,
             v_bi.as_ref().map(|_| 1),
             a_bi.as_ref().map(|_| 2),
-            sample_video.as_ref(),
-            sample_audio.as_ref(),
+            &media_source,
             args.gops,
             args.frames_per_gop,
             args.interval_ms,
         )
         .await?;
 
-        tokio::time::sleep(Duration::from_millis(args.hold_ms)).await;
+        wait_hold_or_closed(&probe, args.hold_ms).await;
         if let Some(mut bi) = v_bi {
             let _ = write_req_msg(
                 &mut bi.send,
@@ -592,102 +641,207 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
     Ok(())
 }
 
+async fn wait_hold_or_closed(probe: &ConnectedProbe, hold_ms: u64) {
+    if hold_ms == 0 || probe.peer_closed_flag.load(Ordering::Acquire) {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(hold_ms)) => {}
+        _ = probe.peer_closed_notify.notified() => {}
+    }
+}
+
+struct VideoAuSample {
+    is_keyframe: bool,
+    units: Arc<[Bytes]>,
+    total_bytes: usize,
+}
+
+struct PublishMediaSource {
+    catalog: TrackCatalog,
+    video_codec: Option<VideoCodec>,
+    /// Either real GOPs loaded from `--video-file` or a 1-GOP synthetic template.
+    video_gops: Vec<Vec<VideoAuSample>>,
+    from_video_file: bool,
+    audio_codec: Option<AudioCodec>,
+    /// `(duration_us, encoded_frame_bytes)` looped continuously alongside video timeline.
+    audio_packets: Vec<(i64, Bytes)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn stream_synthetic_gops(
-    session: &MoqTransportSession,
+async fn stream_publish_media(
+    probe: &ConnectedProbe,
     video_alias: Option<u64>,
     audio_alias: Option<u64>,
-    sample_video: Option<&(VideoCodec, Bytes, Bytes)>,
-    sample_audio: Option<&(AudioCodec, Bytes)>,
+    media: &PublishMediaSource,
     gops: usize,
     frames_per_gop: usize,
     interval_ms: u64,
 ) -> Result<()> {
+    let session = &probe.session;
     let mut pts_norm = LocPtsNormalizer::new();
-    let mut pts_us = 0i64;
+    let mut video_pts_us = 0i64;
+    let mut audio_pts_us = 0i64;
+    let mut audio_pkt_cursor = 0usize;
     let step_us = (interval_ms.max(1) * 1_000) as i64;
 
-    let mut audio_uni = if let Some(a_alias) = audio_alias {
-        let mut u = session.open_uni().await?;
-        let hdr = GroupHeader::live_gop(a_alias, 0, 32);
-        let mut hbuf = BytesMut::new();
-        hdr.encode(&mut hbuf)?;
-        u.write_chunk(hbuf.freeze()).await?;
-        Some((u, SubgroupWriter::new(hdr.flags), 0u64))
-    } else {
-        None
-    };
+    let mut audio_group_id = 0u64;
+    let mut audio_group_anchor_us = 0i64;
+    let mut audio_uni: Option<(MoqSendStream, SubgroupWriter, u64)> = None;
 
     for gop_idx in 0..gops {
+        if probe.peer_closed_flag.load(Ordering::Acquire) || session.close_reason().is_some() {
+            break;
+        }
+
         let mut video_uni = if let Some(v_alias) = video_alias {
-            let mut u = session.open_uni().await?;
+            let Ok(mut u) = session.open_uni().await else {
+                break;
+            };
             let hdr = GroupHeader::live_gop(v_alias, gop_idx as u64, 128);
             let mut hbuf = BytesMut::new();
             hdr.encode(&mut hbuf)?;
-            u.write_chunk(hbuf.freeze()).await?;
+            if u.write_chunk(hbuf.freeze()).await.is_err() {
+                break;
+            }
             Some((u, SubgroupWriter::new(hdr.flags)))
         } else {
             None
         };
 
-        for f_idx in 0..frames_per_gop.max(1) {
-            if let (Some((u, w)), Some((v_codec, kf_unit, pf_unit))) =
-                (video_uni.as_mut(), sample_video)
-            {
-                let is_kf = f_idx == 0;
-                let unit = if is_kf {
-                    kf_unit.clone()
-                } else {
-                    pf_unit.clone()
-                };
-                let total_bytes = unit.len();
+        let gop_frames: Vec<&VideoAuSample> =
+            if media.from_video_file && !media.video_gops.is_empty() {
+                media.video_gops[gop_idx % media.video_gops.len()]
+                    .iter()
+                    .collect()
+            } else if !media.video_gops.is_empty() {
+                let tmpl = &media.video_gops[0];
+                (0..frames_per_gop.max(1))
+                    .map(|f_idx| {
+                        if f_idx == 0 {
+                            &tmpl[0]
+                        } else {
+                            &tmpl[tmpl.len().saturating_sub(1)]
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let slots = if gop_frames.is_empty() {
+            frames_per_gop.max(1)
+        } else {
+            gop_frames.len()
+        };
+
+        let mut aborted = false;
+        for f_idx in 0..slots {
+            if probe.peer_closed_flag.load(Ordering::Acquire) || session.close_reason().is_some() {
+                aborted = true;
+                break;
+            }
+
+            if let (Some((u, w)), Some(v_codec), Some(au_sample)) = (
+                video_uni.as_mut(),
+                media.video_codec,
+                gop_frames.get(f_idx).copied(),
+            ) {
                 let vf = MediaFrame {
-                    dts_us: pts_us,
-                    pts_us,
+                    dts_us: video_pts_us,
+                    pts_us: video_pts_us,
                     payload: FramePayload::Video {
-                        codec: *v_codec,
-                        is_keyframe: is_kf,
-                        units: Arc::from([unit]),
-                        total_bytes,
+                        codec: v_codec,
+                        is_keyframe: au_sample.is_keyframe,
+                        units: Arc::clone(&au_sample.units),
+                        total_bytes: au_sample.total_bytes,
                     },
                 };
                 let loc = pack_media_frame(&vf, &mut pts_norm)?.unwrap();
                 let mut obuf = BytesMut::new();
                 w.encode_object(&SubgroupObject::normal(f_idx as u64, loc), &mut obuf)?;
-                u.write_chunk(obuf.freeze()).await?;
+                if u.write_chunk(obuf.freeze()).await.is_err() {
+                    aborted = true;
+                    break;
+                }
             }
 
-            if let (Some((au, aw, a_obj_id)), Some((a_codec, a_data))) =
-                (audio_uni.as_mut(), sample_audio)
-            {
-                let af = MediaFrame {
-                    dts_us: pts_us,
-                    pts_us,
-                    payload: FramePayload::Audio {
-                        codec: *a_codec,
-                        data: a_data.clone(),
-                    },
-                };
-                let loc = pack_media_frame(&af, &mut pts_norm)?.unwrap();
-                let mut obuf = BytesMut::new();
-                aw.encode_object(&SubgroupObject::normal(*a_obj_id, loc), &mut obuf)?;
-                *a_obj_id += 1;
-                au.write_chunk(obuf.freeze()).await?;
+            if let (Some(a_alias), Some(a_codec)) = (audio_alias, media.audio_codec) {
+                if !media.audio_packets.is_empty() {
+                    let target_end_us = video_pts_us + step_us;
+                    while audio_pts_us < target_end_us {
+                        if audio_uni.is_none()
+                            || (audio_pts_us - audio_group_anchor_us) >= 1_000_000
+                        {
+                            if let Some((mut prev_au, _, _)) = audio_uni.take() {
+                                let _ = prev_au.finish().await;
+                            }
+                            let Ok(mut u) = session.open_uni().await else {
+                                aborted = true;
+                                break;
+                            };
+                            let hdr = GroupHeader::live_gop(a_alias, audio_group_id, 32);
+                            audio_group_id += 1;
+                            audio_group_anchor_us = audio_pts_us;
+                            let mut hbuf = BytesMut::new();
+                            hdr.encode(&mut hbuf)?;
+                            if u.write_chunk(hbuf.freeze()).await.is_err() {
+                                aborted = true;
+                                break;
+                            }
+                            audio_uni = Some((u, SubgroupWriter::new(hdr.flags), 0u64));
+                        }
+                        let (au, aw, a_obj_id) = audio_uni.as_mut().unwrap();
+                        let (dur_us, ref pkt_bytes) =
+                            media.audio_packets[audio_pkt_cursor % media.audio_packets.len()];
+                        audio_pkt_cursor += 1;
+
+                        let af = MediaFrame {
+                            dts_us: audio_pts_us,
+                            pts_us: audio_pts_us,
+                            payload: FramePayload::Audio {
+                                codec: a_codec,
+                                data: pkt_bytes.clone(),
+                            },
+                        };
+                        let loc = pack_media_frame(&af, &mut pts_norm)?.unwrap();
+                        let mut obuf = BytesMut::new();
+                        aw.encode_object(&SubgroupObject::normal(*a_obj_id, loc), &mut obuf)?;
+                        *a_obj_id += 1;
+                        if au.write_chunk(obuf.freeze()).await.is_err() {
+                            aborted = true;
+                            break;
+                        }
+                        audio_pts_us += dur_us.max(1_000);
+                    }
+                    if aborted {
+                        break;
+                    }
+                }
             }
 
-            pts_us += step_us;
+            video_pts_us += step_us;
             if interval_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                    _ = probe.peer_closed_notify.notified() => {
+                        aborted = true;
+                        break;
+                    }
+                }
             }
         }
 
         if let Some((mut u, _)) = video_uni {
-            u.finish().await?;
+            let _ = u.finish().await;
+        }
+        if aborted {
+            break;
         }
     }
 
     if let Some((mut au, _, _)) = audio_uni {
-        au.finish().await?;
+        let _ = au.finish().await;
     }
     Ok(())
 }
@@ -968,6 +1122,8 @@ async fn connect_subscriber_with_uni_router(
             session,
             _local_ctrl: local_ctrl,
             default_namespace: path_segs,
+            peer_closed_flag: Arc::new(AtomicBool::new(false)),
+            peer_closed_notify: Arc::new(Notify::new()),
         },
         ns,
         alias_map,
@@ -1158,6 +1314,8 @@ async fn run_selftest() -> Result<()> {
             frames_per_gop: 4,
             interval_ms: 15,
             hold_ms: 800,
+            video_file: None,
+            audio_file: None,
         })
         .await
     });
@@ -1222,6 +1380,366 @@ type SyntheticMediaBundle = (
     Option<(VideoCodec, Bytes, Bytes)>,
     Option<(AudioCodec, Bytes)>,
 );
+
+fn load_publish_media(
+    video: Option<VideoCodec>,
+    audio: Option<AudioCodec>,
+    video_file: Option<&str>,
+    audio_file: Option<&str>,
+) -> Result<PublishMediaSource> {
+    let (syn_cat, syn_v, syn_a) = build_synthetic_media(video, audio);
+    let step_us_default = 20_000i64;
+
+    let (v_cfg, video_gops, from_video_file) = match (video, video_file) {
+        (Some(codec), Some(path)) => {
+            let raw = Bytes::from(
+                std::fs::read(path)
+                    .with_context(|| format!("failed to read --video-file '{path}'"))?,
+            );
+            let (cfg, gops) = parse_video_fixture(codec, &raw)?;
+            (Some(Arc::new(cfg)), gops, true)
+        }
+        _ => {
+            let gops = match syn_v {
+                Some((_, kf, pf)) => vec![vec![
+                    VideoAuSample {
+                        is_keyframe: true,
+                        total_bytes: kf.len(),
+                        units: Arc::from([kf]),
+                    },
+                    VideoAuSample {
+                        is_keyframe: false,
+                        total_bytes: pf.len(),
+                        units: Arc::from([pf]),
+                    },
+                ]],
+                None => Vec::new(),
+            };
+            (syn_cat.video, gops, false)
+        }
+    };
+
+    let (a_cfg, audio_packets) = match (audio, audio_file) {
+        (Some(codec), Some(path)) => {
+            let raw = Bytes::from(
+                std::fs::read(path)
+                    .with_context(|| format!("failed to read --audio-file '{path}'"))?,
+            );
+            let (cfg, pkts) = parse_adts_audio_fixture(codec, &raw)?;
+            (Some(Arc::new(cfg)), pkts)
+        }
+        _ => {
+            let pkts = match syn_a {
+                Some((_, data)) => vec![(step_us_default, data)],
+                None => Vec::new(),
+            };
+            (syn_cat.audio, pkts)
+        }
+    };
+
+    Ok(PublishMediaSource {
+        catalog: TrackCatalog {
+            version: 1,
+            video: v_cfg,
+            audio: a_cfg,
+            metadata: None,
+        },
+        video_codec: video,
+        video_gops,
+        from_video_file,
+        audio_codec: audio,
+        audio_packets,
+    })
+}
+
+fn parse_video_fixture(
+    codec: VideoCodec,
+    raw: &Bytes,
+) -> Result<(VideoCodecConfig, Vec<Vec<VideoAuSample>>)> {
+    match codec {
+        VideoCodec::H264 => {
+            let nalus = xiu_codec::nalu::split_annexb_nalus(raw);
+            let mut sps: Option<Bytes> = None;
+            let mut pps: Option<Bytes> = None;
+            let mut aus: Vec<VideoAuSample> = Vec::new();
+            let mut cur: Vec<Bytes> = Vec::new();
+            let mut cur_has_vcl = false;
+            let mut cur_is_idr = false;
+
+            let flush_au = |cur: &mut Vec<Bytes>,
+                            has_vcl: &mut bool,
+                            is_idr: &mut bool,
+                            aus: &mut Vec<VideoAuSample>| {
+                if *has_vcl && !cur.is_empty() {
+                    let total_bytes = cur.iter().map(Bytes::len).sum();
+                    let units: Arc<[Bytes]> = Arc::from(std::mem::take(cur));
+                    aus.push(VideoAuSample {
+                        is_keyframe: *is_idr,
+                        units,
+                        total_bytes,
+                    });
+                } else {
+                    cur.clear();
+                }
+                *has_vcl = false;
+                *is_idr = false;
+            };
+
+            for nalu in nalus {
+                if nalu.is_empty() {
+                    continue;
+                }
+                let ntype = nalu[0] & 0x1F;
+                if ntype == 7 && sps.is_none() {
+                    sps = Some(nalu.clone());
+                } else if ntype == 8 && pps.is_none() {
+                    pps = Some(nalu.clone());
+                }
+                if ntype == 9 {
+                    flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_idr, &mut aus);
+                    continue;
+                }
+                let is_vcl = (1..=5).contains(&ntype);
+                if (is_vcl || matches!(ntype, 6..=8)) && cur_has_vcl {
+                    flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_idr, &mut aus);
+                }
+                if is_vcl {
+                    cur_has_vcl = true;
+                    if ntype == 5 {
+                        cur_is_idr = true;
+                    }
+                    cur.push(nalu);
+                } else if ntype == 6 {
+                    cur.push(nalu);
+                }
+            }
+            flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_idr, &mut aus);
+
+            let sps = sps.ok_or_else(|| anyhow!("H.264 fixture missing SPS NALU"))?;
+            let pps = pps.ok_or_else(|| anyhow!("H.264 fixture missing PPS NALU"))?;
+            let (width, height) = xiu_codec::h264::parse_sps_dimensions(&sps);
+            let gops = group_aus_into_gops(aus)?;
+            Ok((
+                VideoCodecConfig::H264 {
+                    sps,
+                    pps,
+                    width,
+                    height,
+                },
+                gops,
+            ))
+        }
+        VideoCodec::H265 => {
+            let nalus = xiu_codec::nalu::split_annexb_nalus(raw);
+            let mut vps: Option<Bytes> = None;
+            let mut sps: Option<Bytes> = None;
+            let mut pps: Option<Bytes> = None;
+            let mut aus: Vec<VideoAuSample> = Vec::new();
+            let mut cur: Vec<Bytes> = Vec::new();
+            let mut cur_has_vcl = false;
+            let mut cur_is_irap = false;
+
+            let flush_au = |cur: &mut Vec<Bytes>,
+                            has_vcl: &mut bool,
+                            is_irap: &mut bool,
+                            aus: &mut Vec<VideoAuSample>| {
+                if *has_vcl && !cur.is_empty() {
+                    let total_bytes = cur.iter().map(Bytes::len).sum();
+                    let units: Arc<[Bytes]> = Arc::from(std::mem::take(cur));
+                    aus.push(VideoAuSample {
+                        is_keyframe: *is_irap,
+                        units,
+                        total_bytes,
+                    });
+                } else {
+                    cur.clear();
+                }
+                *has_vcl = false;
+                *is_irap = false;
+            };
+
+            for nalu in nalus {
+                if nalu.len() < 2 {
+                    continue;
+                }
+                let ntype = (nalu[0] >> 1) & 0x3F;
+                match ntype {
+                    32 if vps.is_none() => vps = Some(nalu.clone()),
+                    33 if sps.is_none() => sps = Some(nalu.clone()),
+                    34 if pps.is_none() => pps = Some(nalu.clone()),
+                    _ => {}
+                }
+                if ntype == 35 {
+                    flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_irap, &mut aus);
+                    continue;
+                }
+                let is_vcl = ntype <= 31;
+                let is_first_slice = is_vcl && nalu.len() > 2 && (nalu[2] & 0x80) != 0;
+                if (is_first_slice || matches!(ntype, 32..=34 | 39)) && cur_has_vcl {
+                    flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_irap, &mut aus);
+                }
+                if is_vcl {
+                    cur_has_vcl = true;
+                    if (16..=21).contains(&ntype) {
+                        cur_is_irap = true;
+                    }
+                    cur.push(nalu);
+                }
+            }
+            flush_au(&mut cur, &mut cur_has_vcl, &mut cur_is_irap, &mut aus);
+
+            let vps = vps.ok_or_else(|| anyhow!("H.265 fixture missing VPS NALU"))?;
+            let sps = sps.ok_or_else(|| anyhow!("H.265 fixture missing SPS NALU"))?;
+            let pps = pps.ok_or_else(|| anyhow!("H.265 fixture missing PPS NALU"))?;
+            let (width, height) = xiu_codec::h265::parse_hevc_sps_dimensions(&sps);
+            let gops = group_aus_into_gops(aus)?;
+            Ok((
+                VideoCodecConfig::H265 {
+                    vps,
+                    sps,
+                    pps,
+                    width,
+                    height,
+                },
+                gops,
+            ))
+        }
+        VideoCodec::Av1 => {
+            if raw.len() < 32 || &raw[0..4] != b"DKIF" {
+                bail!("AV1 --video-file must be an IVF container starting with 'DKIF'");
+            }
+            let hdr_len = u16::from_le_bytes([raw[6], raw[7]]) as usize;
+            let mut off = hdr_len.max(32);
+            let mut seq_header_obu: Option<Bytes> = None;
+            let mut aus = Vec::new();
+
+            while off + 12 <= raw.len() {
+                let sz = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+                    as usize;
+                off += 12;
+                if off + sz > raw.len() {
+                    break;
+                }
+                let frame_bytes = raw.slice(off..off + sz);
+                off += sz;
+
+                let obus = xiu_codec::av1::split_av1_obus(&frame_bytes);
+                if obus.is_empty() {
+                    continue;
+                }
+                for obu in &obus {
+                    if !obu.is_empty()
+                        && ((obu[0] >> 3) & 0x0F) == xiu_codec::av1::OBU_SEQUENCE_HEADER
+                        && seq_header_obu.is_none()
+                    {
+                        seq_header_obu = Some(obu.clone());
+                    }
+                }
+                let is_kf = xiu_codec::av1::is_av1_keyframe(&obus);
+                let total_bytes = obus.iter().map(Bytes::len).sum();
+                let units: Arc<[Bytes]> = Arc::from(obus.into_vec());
+                aus.push(VideoAuSample {
+                    is_keyframe: is_kf,
+                    units,
+                    total_bytes,
+                });
+            }
+
+            let seq_obu = seq_header_obu
+                .ok_or_else(|| anyhow!("AV1 IVF fixture missing OBU_SEQUENCE_HEADER"))?;
+            let (raw_av1c, _, width, height) = xiu_codec::av1::build_av1c_from_seq_header(&seq_obu)
+                .ok_or_else(|| anyhow!("failed to build av1C from OBU_SEQUENCE_HEADER"))?;
+            let gops = group_aus_into_gops(aus)?;
+            Ok((
+                VideoCodecConfig::Av1 {
+                    seq_header_obu: seq_obu,
+                    raw_av1c,
+                    width,
+                    height,
+                },
+                gops,
+            ))
+        }
+    }
+}
+
+fn group_aus_into_gops(aus: Vec<VideoAuSample>) -> Result<Vec<Vec<VideoAuSample>>> {
+    let mut gops: Vec<Vec<VideoAuSample>> = Vec::new();
+    for au in aus {
+        if au.is_keyframe {
+            gops.push(vec![au]);
+        } else if let Some(last) = gops.last_mut() {
+            last.push(au);
+        }
+    }
+    if gops.is_empty() {
+        bail!("video fixture contains no keyframe GOPs");
+    }
+    Ok(gops)
+}
+
+fn parse_adts_audio_fixture(
+    codec: AudioCodec,
+    raw: &Bytes,
+) -> Result<(AudioCodecConfig, Vec<(i64, Bytes)>)> {
+    let adts = xiu_codec::aac::parse_adts_frames(raw);
+    let Some(first) = adts.first() else {
+        bail!("--audio-file contains no valid ADTS AAC frames");
+    };
+    let sr = first.sample_rate.max(8_000);
+    let ch = first.channels.max(1);
+    let asc = first.asc.clone();
+    let aac_dur_us = ((1024u64 * 1_000_000) / u64::from(sr)) as i64;
+
+    match codec {
+        AudioCodec::Aac => {
+            let pkts: Vec<(i64, Bytes)> =
+                adts.into_iter().map(|f| (aac_dur_us, f.raw_aac)).collect();
+            Ok((
+                AudioCodecConfig::Aac {
+                    asc,
+                    sample_rate: sr,
+                    channels: ch,
+                },
+                pkts,
+            ))
+        }
+        AudioCodec::Opus => {
+            if let Some((out_sr, out_ch, mut bridge)) =
+                xiu_codec::transcode::aac_to_opus_bridge(&asc, sr, ch)
+            {
+                let mut opus_pkts = Vec::new();
+                let mut batch: SmallVec<[(i64, Bytes); 4]> = SmallVec::new();
+                let mut pts = 0i64;
+                for f in &adts {
+                    batch.clear();
+                    bridge(pts, &f.raw_aac, &mut batch);
+                    for (_, opkt) in batch.drain(..) {
+                        opus_pkts.push((20_000i64, opkt));
+                    }
+                    pts += aac_dur_us;
+                }
+                if !opus_pkts.is_empty() {
+                    return Ok((
+                        AudioCodecConfig::Opus {
+                            sample_rate: out_sr,
+                            channels: out_ch,
+                        },
+                        opus_pkts,
+                    ));
+                }
+            }
+            Ok((
+                AudioCodecConfig::Opus {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+                vec![(20_000i64, Bytes::from_static(&[0xF8, 0xFF, 0xFE]))],
+            ))
+        }
+        other => bail!("unsupported MoQ audio codec {other:?}"),
+    }
+}
 
 fn build_synthetic_media(
     video: Option<VideoCodec>,

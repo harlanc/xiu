@@ -1403,3 +1403,59 @@ async fn dynamic_catalog_tracks_updated_reemission_and_track_status() {
     drop(guard);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn web_ui_http_routes_serve_fingerprint_player_publisher_and_reject_traversal() {
+    let srv = TestServerHandle::start(256, None, true).await;
+    let http_addr = srv
+        .http_addr
+        .expect("HTTP helper must bind when web_ui=true");
+    let quic_port = srv.udp_addr.port();
+
+    async fn raw_get(addr: SocketAddr, path: &str) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = txt.split_once("\r\n\r\n").unwrap();
+        let code = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (code, head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    // 1. GET /certificate.sha256
+    let (st_fp, hdr_fp, body_fp) = raw_get(http_addr, "/certificate.sha256").await;
+    assert_eq!(st_fp, 200);
+    assert!(hdr_fp.contains("access-control-allow-origin: *"));
+    assert_eq!(body_fp.trim(), srv.fingerprint_hex);
+
+    // 2. GET /live/demo.msf -> Player HTML (strips .msf in normalized STREAM constant)
+    let (st_play, hdr_play, body_play) = raw_get(http_addr, "/live/demo.msf").await;
+    assert_eq!(st_play, 200);
+    assert!(hdr_play.contains("text/html"));
+    assert!(body_play.contains("xiu MoQ Player"));
+    assert!(body_play.contains("const STREAM = \"demo\";"));
+    assert!(body_play.contains(&format!("const QUIC_PORT = {quic_port};")));
+
+    // 3. GET /live/demo/publish -> Publisher HTML
+    let (st_pub, hdr_pub, body_pub) = raw_get(http_addr, "/live/demo/publish").await;
+    assert_eq!(st_pub, 200);
+    assert!(hdr_pub.contains("text/html"));
+    assert!(body_pub.contains("xiu MoQ Publisher"));
+    assert!(body_pub.contains("encodePublishNamespace"));
+
+    // 4. Invalid StreamKey traversal (%2e%2e) -> 400 Bad Request
+    let (st_bad, _, _) = raw_get(http_addr, "/live/%2e%2e").await;
+    assert_eq!(st_bad, 400);
+
+    srv.stop().await;
+}

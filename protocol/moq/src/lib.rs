@@ -9,4 +9,5 @@ pub mod session;
 pub mod tls;
 pub mod transport;
 pub mod varint;
+pub mod web_ui;
 pub mod wire;
