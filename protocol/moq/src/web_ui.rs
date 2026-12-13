@@ -260,6 +260,9 @@ body { margin: 0; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont,
 .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1e293b; border: 1px solid var(--border); color: var(--accent); font-family: ui-monospace, monospace; }
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 button, select, input { background: #1e293b; color: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 7px 12px; font-size: 13px; }
+input[type="file"] { max-width: 240px; padding: 5px 8px; }
+input[type="checkbox"] { padding: 0; margin: 0; accent-color: var(--accent); }
+label { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; cursor: pointer; }
 button { cursor: pointer; font-weight: 600; }
 button.primary { background: #0284c7; border-color: #38bdf8; }
 button.danger { background: #991b1b; border-color: #ef4444; }
@@ -600,35 +603,67 @@ async function startPlay() {{
         const vTrack = cat.tracks.find(t => t.role === "video" || t.name === "video");
         if (vTrack && !vDec) {{
           setStat("stVCodec", vTrack.codec || "video");
-          vDec = new VideoDecoder({{
-            output: (frame) => {{
-              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {{
-                canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
-              }}
-              ctx2d.drawImage(frame, 0, 0);
-              frame.close();
-              vFrames++; fpsCounter++;
-              setStat("stFrames", `${{vFrames}} / ${{aFrames}}`);
-            }},
-            error: (e) => log("VideoDecoder error: " + e.message),
-          }});
           const vCfg = {{ codec: vTrack.codec, optimizeForLatency: true }};
           const vInit = resolveInit(vTrack);
           if (vInit) vCfg.description = vInit;
           if (vTrack.width) vCfg.codedWidth = vTrack.width;
           if (vTrack.height) vCfg.codedHeight = vTrack.height;
-          vDec.configure(vCfg);
+
+          let gotKey = false, latestGroupId = -1, recoveryNeeded = true, recoveryFloorUs = null;
+          function createVideoDecoder() {{
+            const dec = new VideoDecoder({{
+              output: (frame) => {{
+                if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {{
+                  canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+                }}
+                ctx2d.drawImage(frame, 0, 0);
+                frame.close();
+                vFrames++; fpsCounter++;
+                setStat("stFrames", `${{vFrames}} / ${{aFrames}}`);
+              }},
+              error: (e) => {{
+                log("VideoDecoder error (recovering on next keyframe): " + e.message);
+                gotKey = false;
+                recoveryNeeded = true;
+                recoveryFloorUs = null;
+                if (vDec === dec) {{
+                  try {{ dec.close(); }} catch (_) {{}}
+                  if (activeSession) {{
+                    try {{ vDec = createVideoDecoder(); }} catch (_) {{ vDec = null; }}
+                  }} else {{
+                    vDec = null;
+                  }}
+                }}
+              }},
+            }});
+            dec.configure(vCfg);
+            return dec;
+          }}
+          vDec = createVideoDecoder();
 
           const vSub = await subscribeTrack(wt, allocReq(), ns, vTrack.name);
           activeSession.subs.push(vSub);
-          let gotKey = false;
-          registerAlias(vSub.alias, (_g, objId, locBytes) => {{
+          registerAlias(vSub.alias, (groupId, objId, locBytes) => {{
             const {{ ptsUs, payload }} = decodeLocPayload(locBytes);
             if (!payload.length || !vDec || vDec.state !== "configured") return;
+            if (groupId < latestGroupId) return;
+            if (latestGroupId >= 0 && groupId > latestGroupId + 1) recoveryNeeded = true;
+            latestGroupId = groupId;
             const isKey = objId === 0;
-            if (isKey) gotKey = true;
+            if (isKey) {{
+              gotKey = true;
+              recoveryFloorUs = recoveryNeeded ? ptsUs : null;
+              recoveryNeeded = false;
+            }}
             if (!gotKey) return;
-            vDec.decode(new EncodedVideoChunk({{ type: isKey ? "key" : "delta", timestamp: ptsUs, data: payload }}));
+            if (!isKey && recoveryFloorUs !== null && ptsUs < recoveryFloorUs) return;
+            try {{
+              vDec.decode(new EncodedVideoChunk({{ type: isKey ? "key" : "delta", timestamp: ptsUs, data: payload }}));
+            }} catch (e) {{
+              log("VideoDecoder decode failed: " + e.message);
+              gotKey = false;
+              recoveryNeeded = true;
+            }}
           }});
         }}
 
@@ -742,7 +777,12 @@ pub fn render_publish_html(
       <select id="selSource">
         <option value="camera">Camera + Mic</option>
         <option value="screen">Screen Share</option>
+        <option value="file">Local File (MP4/WebM)</option>
       </select>
+      <span id="fileOpts" style="display:none;align-items:center;gap:8px">
+        <input type="file" id="fileInput" accept="video/*,.mp4,.m4v,.mov,.webm,.mkv" />
+        <label><input type="checkbox" id="chkLoop" checked /> Loop</label>
+      </span>
       <select id="selCodec">
         <option value="avc1.42E01F">H.264 (avc1)</option>
         <option value="hvc1.1.6.L93.B0">H.265 (hvc1)</option>
@@ -778,6 +818,57 @@ const SELF_SIGNED = {is_self_signed};
 const preview = document.getElementById("preview");
 const logBox = document.getElementById("logBox");
 let pubCtx = null;
+let fileCleanup = null;
+
+const selSource = document.getElementById("selSource");
+selSource.onchange = () => {{
+  document.getElementById("fileOpts").style.display = selSource.value === "file" ? "inline-flex" : "none";
+}};
+
+// Plays a local video file in a detached <video> element and turns it into a MediaStream:
+// video via captureStream(), audio via WebAudio (so the file is not played on local speakers).
+async function openFileSource(file, loop) {{
+  const url = URL.createObjectURL(file);
+  const v = document.createElement("video");
+  v.src = url; v.loop = loop; v.playsInline = true; v.preload = "auto";
+  v.muted = false; v.volume = 1;
+  let cap = null, actx = null;
+  const cleanup = () => {{
+    v.onended = null;
+    try {{ v.pause(); }} catch (_) {{}}
+    if (cap) for (const t of cap.getTracks()) t.stop();
+    v.removeAttribute("src");
+    try {{ v.load(); }} catch (_) {{}}
+    URL.revokeObjectURL(url);
+    if (actx) {{ actx.close().catch(() => {{}}); actx = null; }}
+  }};
+  try {{
+    await new Promise((resolve, reject) => {{
+      v.onloadedmetadata = resolve;
+      v.onerror = () => reject(new Error("Browser cannot decode this file (unsupported container/codec)"));
+    }});
+    if (!v.videoWidth || !v.videoHeight) throw new Error("File has no video track");
+    if (v.captureStream) cap = v.captureStream();
+    else if (v.mozCaptureStream) cap = v.mozCaptureStream();
+    else throw new Error("HTMLMediaElement.captureStream() is not supported by this browser");
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const dest = actx.createMediaStreamDestination();
+    actx.createMediaElementSource(v).connect(dest);
+    await v.play();
+    await actx.resume();
+    if (!cap.getVideoTracks().length || !cap.getAudioTracks().length) {{
+      await new Promise((r) => setTimeout(r, 300)); // captured tracks may appear slightly after play()
+    }}
+    const vTrack = cap.getVideoTracks()[0];
+    if (!vTrack) throw new Error("captureStream() produced no video track");
+    const hasFileAudio = cap.getAudioTracks().length > 0;
+    const media = new MediaStream(hasFileAudio ? [vTrack, ...dest.stream.getAudioTracks()] : [vTrack]);
+    return {{ media, cleanup, video: v, srcW: v.videoWidth, srcH: v.videoHeight, hasFileAudio }};
+  }} catch (e) {{
+    cleanup();
+    throw e;
+  }}
+}}
 
 function log(msg) {{
   const ts = new Date().toISOString().slice(11, 23);
@@ -798,14 +889,31 @@ async function startPublish() {{
   setStat("stState", "Acquiring Media...");
 
   const [wStr, hStr] = document.getElementById("selRes").value.split("x");
-  const width = parseInt(wStr, 10), height = parseInt(hStr, 10), fps = 30;
+  let width = parseInt(wStr, 10), height = parseInt(hStr, 10);
+  const fps = 30;
   const codec = document.getElementById("selCodec").value;
-  const sourceKind = document.getElementById("selSource").value;
+  const sourceKind = selSource.value;
 
   try {{
-    const media = sourceKind === "screen"
-      ? await navigator.mediaDevices.getDisplayMedia({{ video: {{ width, height, frameRate: fps }}, audio: true }})
-      : await navigator.mediaDevices.getUserMedia({{ video: {{ width, height, frameRate: fps }}, audio: true }});
+    let media;
+    if (sourceKind === "file") {{
+      const file = document.getElementById("fileInput").files[0];
+      if (!file) throw new Error("Please choose a local video file first");
+      const src = await openFileSource(file, document.getElementById("chkLoop").checked);
+      fileCleanup = src.cleanup;
+      media = src.media;
+      // Fit the source into the selected resolution box, keep aspect ratio, never upscale, even dimensions
+      const scale = Math.min(1, width / src.srcW, height / src.srcH);
+      width = Math.max(2, Math.round((src.srcW * scale) / 2) * 2);
+      height = Math.max(2, Math.round((src.srcH * scale) / 2) * 2);
+      src.video.onended = () => {{ log("Local file playback ended"); stopPublish(); }};
+      const dur = Number.isFinite(src.video.duration) ? `${{src.video.duration.toFixed(1)}}s` : "unknown";
+      log(`Local file: ${{file.name}} (${{src.srcW}}x${{src.srcH}}, ${{dur}}, audio=${{src.hasFileAudio ? "yes" : "no"}}) -> encode ${{width}}x${{height}}`);
+    }} else {{
+      media = sourceKind === "screen"
+        ? await navigator.mediaDevices.getDisplayMedia({{ video: {{ width, height, frameRate: fps }}, audio: true }})
+        : await navigator.mediaDevices.getUserMedia({{ video: {{ width, height, frameRate: fps }}, audio: true }});
+    }}
     preview.srcObject = media;
 
     const wtUrl = `https://${{location.hostname}}:${{QUIC_PORT}}/${{encodeURIComponent(APP)}}/${{encodeURIComponent(STREAM)}}/publish${{location.search}}`;
@@ -830,13 +938,28 @@ async function startPublish() {{
     const hasAudio = media.getAudioTracks().length > 0 && "AudioEncoder" in window;
     let videoAlias = null, audioAlias = null;
     let vWriter = null, vGroupId = 0, vObjIdx = 0, vTotal = 0, aWriter = null, aGroupId = 0, aObjIdx = 0, lastAudioGroupMs = 0;
-    let bytesOut = 0, forceKeyframe = true;
+    let vSendChain = Promise.resolve(), aSendChain = Promise.resolve();
+    let vBaseUs = null, aBaseUs = null;
+    function normalizeVideoTsUs(ts) {{
+      if (vBaseUs === null) {{
+        vBaseUs = (aBaseUs !== null && Math.abs(ts - aBaseUs) < 5_000_000) ? aBaseUs : ts;
+      }}
+      return Math.max(0, Math.round(ts - vBaseUs));
+    }}
+    function normalizeAudioTsUs(ts) {{
+      if (aBaseUs === null) {{
+        aBaseUs = (vBaseUs !== null && Math.abs(ts - vBaseUs) < 5_000_000) ? vBaseUs : ts;
+      }}
+      return Math.max(0, Math.round(ts - aBaseUs));
+    }}
+    let bytesOut = 0, forceKeyframe = true, lastVideoPtsUs = null, warnedReorder = false;
     let resolveFirstConfig;
     const firstConfigReady = new Promise((r) => {{ resolveFirstConfig = r; }});
     let catalogConfig = {{ codec, width, height, initB64: null }};
+    let audioConfig = {{ sampleRate: 48000, channels: 2, configured: false, failed: false }};
 
     const vEnc = new VideoEncoder({{
-      output: async (chunk, meta) => {{
+      output: (chunk, meta) => {{
         if (meta && meta.decoderConfig) {{
           const dc = meta.decoderConfig;
           if (dc.codec) catalogConfig.codec = dc.codec;
@@ -848,26 +971,36 @@ async function startPublish() {{
           resolveFirstConfig();
         }}
         if (videoAlias === null) return;
+        const alias = videoAlias;
+        const isKey = chunk.type === "key";
+        const ptsUs = normalizeVideoTsUs(chunk.timestamp);
+        if (lastVideoPtsUs !== null && ptsUs < lastVideoPtsUs && !warnedReorder) {{
+          warnedReorder = true;
+          log("WARN: VideoEncoder emitted reordered frames (B-frames/Open-GOP) despite realtime mode");
+        }}
+        lastVideoPtsUs = ptsUs;
         const raw = new Uint8Array(chunk.byteLength);
         chunk.copyTo(raw);
-        try {{
-          if (chunk.type === "key" || !vWriter) {{
+        vSendChain = vSendChain.then(async () => {{
+          if (!running) return;
+          if (!isKey && !vWriter) return;
+          if (isKey || !vWriter) {{
             if (vWriter) {{ try {{ await vWriter.close(); }} catch (_) {{}} }}
             const uni = await wt.createUnidirectionalStream();
             vWriter = uni.getWriter();
-            await vWriter.write(encodeGroupHeader(videoAlias, vGroupId++, 128));
+            await vWriter.write(encodeGroupHeader(alias, vGroupId++, 128));
             vObjIdx = 0;
           }}
-          const pkt = encodeLocObject(0, chunk.timestamp, raw);
+          const pkt = encodeLocObject(0, ptsUs, raw);
           vObjIdx++; vTotal++; bytesOut += pkt.length;
           await vWriter.write(pkt);
           setStat("stGops", `${{vGroupId}} / ${{vTotal}}`);
-        }} catch (_) {{}}
+        }}).catch(() => {{}});
       }},
       error: (e) => log("VideoEncoder error: " + e.message),
     }});
 
-    const encCfg = {{ codec, width, height, bitrate: width >= 1920 ? 3_500_000 : 1_500_000, framerate: fps, latencyMode: "realtime" }};
+    const encCfg = {{ codec, width, height, bitrate: width >= 1920 ? 3_500_000 : 1_500_000, bitrateMode: "constant", framerate: fps, latencyMode: "realtime" }};
     if (codec.startsWith("avc1")) encCfg.avc = {{ format: "avc" }};
     if (codec.startsWith("hvc1")) encCfg.hevc = {{ format: "hevc" }};
     vEnc.configure(encCfg);
@@ -876,28 +1009,33 @@ async function startPublish() {{
     let aEnc = null, capAudioCtx = null;
     if (hasAudio) {{
       aEnc = new AudioEncoder({{
-        output: async (chunk) => {{
+        output: (chunk) => {{
           if (audioAlias === null) return;
+          const alias = audioAlias;
+          const ptsUs = normalizeAudioTsUs(chunk.timestamp);
           const raw = new Uint8Array(chunk.byteLength);
           chunk.copyTo(raw);
-          const nowMs = performance.now();
-          try {{
+          aSendChain = aSendChain.then(async () => {{
+            if (!running) return;
+            const nowMs = performance.now();
             if (!aWriter || nowMs - lastAudioGroupMs >= 1000) {{
               if (aWriter) {{ try {{ await aWriter.close(); }} catch (_) {{}} }}
               const uni = await wt.createUnidirectionalStream();
               aWriter = uni.getWriter();
-              await aWriter.write(encodeGroupHeader(audioAlias, aGroupId++, 32));
+              await aWriter.write(encodeGroupHeader(alias, aGroupId++, 32));
               aObjIdx = 0; lastAudioGroupMs = nowMs;
             }}
-            const pkt = encodeLocObject(0, chunk.timestamp, raw);
+            const pkt = encodeLocObject(0, ptsUs, raw);
             aObjIdx++; bytesOut += pkt.length;
             await aWriter.write(pkt);
-          }} catch (_) {{}}
+          }}).catch(() => {{}});
         }},
-        error: (e) => log("AudioEncoder error: " + e.message),
+        error: (e) => {{
+          audioConfig.failed = true;
+          log("AudioEncoder error: " + e.message);
+        }},
       }});
-      aEnc.configure({{ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 }});
-      setStat("stAudio", "opus (48kHz / 2ch)");
+      setStat("stAudio", "opus (detecting...)");
     }} else {{
       setStat("stAudio", "none");
     }}
@@ -913,8 +1051,10 @@ async function startPublish() {{
           const {{ value: vf, done }} = await reader.read();
           if (done || !vf) break;
           const kf = forceKeyframe || (frameCount % fps === 0);
-          forceKeyframe = false; frameCount++;
-          if (vEnc.state === "configured") vEnc.encode(vf, {{ keyFrame: kf }});
+          if (vEnc.state === "configured" && (kf || vEnc.encodeQueueSize <= 4)) {{
+            forceKeyframe = false; frameCount++;
+            vEnc.encode(vf, {{ keyFrame: kf }});
+          }}
           vf.close();
         }}
       }})().catch(() => {{}});
@@ -944,11 +1084,23 @@ async function startPublish() {{
           while (running) {{
             const {{ value: ad, done }} = await reader.read();
             if (done || !ad) break;
+            if (!audioConfig.configured && !audioConfig.failed && aEnc.state !== "closed") {{
+              const sr = ad.sampleRate || 48000;
+              const ch = ad.numberOfChannels || 1;
+              audioConfig.sampleRate = sr;
+              audioConfig.channels = ch;
+              audioConfig.configured = true;
+              aEnc.configure({{ codec: "opus", sampleRate: sr, numberOfChannels: ch, bitrate: 64000 }});
+              setStat("stAudio", `opus (${{(sr / 1000).toFixed(1).replace(/\.0$/, "")}}kHz / ${{ch}}ch)`);
+            }}
             if (aEnc.state === "configured") aEnc.encode(ad);
             ad.close();
           }}
         }})().catch(() => {{}});
       }} else {{
+        audioConfig = {{ sampleRate: 48000, channels: 2, configured: true, failed: false }};
+        aEnc.configure({{ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 }});
+        setStat("stAudio", "opus (48kHz / 2ch)");
         capAudioCtx = new (window.AudioContext || window.webkitAudioContext)({{ sampleRate: 48000 }});
         const src = capAudioCtx.createMediaStreamSource(new MediaStream([aTrack]));
         const sp = capAudioCtx.createScriptProcessor(2048, 2, 2);
@@ -1012,10 +1164,10 @@ async function startPublish() {{
               vt.initRef = "init0";
             }}
             tracks.push(vt);
-            if (hasAudio) {{
+            if (hasAudio && !audioConfig.failed) {{
               tracks.push({{
                 name: "audio", packaging: "loc", isLive: true, role: "audio",
-                codec: "opus", samplerate: 48000, channelConfig: "2", renderGroup: 1,
+                codec: "opus", samplerate: audioConfig.sampleRate, channelConfig: String(audioConfig.channels), renderGroup: 1,
               }});
             }}
             const catJson = TE.encode(JSON.stringify({{
@@ -1068,6 +1220,7 @@ async function startPublish() {{
 
 async function stopPublish() {{
   if (pubCtx) {{ const p = pubCtx; pubCtx = null; await p.stop(); }}
+  if (fileCleanup) {{ const c = fileCleanup; fileCleanup = null; c(); preview.srcObject = null; }}
   document.getElementById("btnPub").disabled = false;
   document.getElementById("btnStop").disabled = true;
   if (document.getElementById("stState").textContent !== "Error") setStat("stState", "Stopped");
@@ -1104,6 +1257,9 @@ mod tests {
         assert!(publish.contains("AudioEncoder"));
         assert!(publish.contains("version: \"draft-01\""));
         assert!(publish.contains("SELF_SIGNED = false"));
+        assert!(publish.contains("<option value=\"file\">"));
+        assert!(publish.contains("captureStream()"));
+        assert!(publish.contains("createMediaElementSource"));
 
         // Verify HTML escaping against XSS characters
         let escaped = render_watch_html("a<b", "c\"d", 4443, true);

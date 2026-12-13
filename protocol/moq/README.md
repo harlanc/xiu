@@ -17,7 +17,7 @@
   - When `web_ui = true` (default), binds a lightweight same-port TCP HTTP server exposing:
     - `GET /certificate.sha256` — Leaf certificate SHA-256 hex fingerprint (`Access-Control-Allow-Origin: *`).
     - `GET /{app}/{stream}` — Built-in zero-dependency **WebTransport + WebCodecs Player** (`VideoDecoder` + `AudioDecoder`).
-    - `GET /{app}/{stream}/publish` — Built-in **WebTransport + WebCodecs Camera / Screen Publisher** (`VideoEncoder` + `AudioEncoder`).
+    - `GET /{app}/{stream}/publish` — Built-in **WebTransport + WebCodecs Camera / Screen / Local File Publisher** (`VideoEncoder` + `AudioEncoder`).
 
 ## Configuration (`[moq]`)
 
