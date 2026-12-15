@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.0](https://github.com/harlanc/xiu/compare/xwebrtc-v0.4.0...xwebrtc-v0.5.0) - 2026-12-15
+
+### Added
+
+- *(webrtc)* add built-in WHIP/WHEP Web UI and remove legacy clients
+
+### Other
+
+- *(release)* update CLI --moq flag, Docker Hub org, and crate READMEs for v0.17.0
+
 ## [0.4.0](https://github.com/harlanc/xiu/compare/xwebrtc-v0.3.7...xwebrtc-v0.4.0) - 2026-12-06
 
 ### Added
