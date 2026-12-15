@@ -120,7 +120,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - run: sudo apt install musl-tools pkg-config libssl-dev gcc-multilib
+      #- run: sudo apt install musl-tools pkg-config libssl-dev gcc-multilib
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config libssl-dev gcc-multilib
         if: startsWith(matrix.os, 'ubuntu')
 
       - name: Set up project
