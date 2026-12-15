@@ -4,28 +4,9 @@
 
 
 ![XIU](https://img.shields.io/:XIU-blue.svg)[![crates.io](https://img.shields.io/crates/v/xiu.svg)](https://crates.io/crates/xiu)
-[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu)
-![RTMP](https://img.shields.io/:RTMP-blue.svg)[![crates.io](https://img.shields.io/crates/v/rtmp.svg)](https://crates.io/crates/rtmp)
-[![crates.io](https://img.shields.io/crates/d/rtmp.svg)](https://crates.io/crates/rtmp)
-![RTSP](https://img.shields.io/:RTSP-blue.svg)[![crates.io](https://img.shields.io/crates/v/xrtsp.svg)](https://crates.io/crates/xrtsp)
-[![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
-![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-[![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
-[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
-![MOQ](https://img.shields.io/:MOQ-blue.svg)[![crates.io](https://img.shields.io/crates/v/xmoq.svg)](https://crates.io/crates/xmoq)
-[![crates.io](https://img.shields.io/crates/d/xmoq.svg)](https://crates.io/crates/xmoq)
-![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
-[![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
-![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
-[![crates.io](https://img.shields.io/crates/d/hls.svg)](https://crates.io/crates/hls)
-![FLV](https://img.shields.io/:FLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/xflv.svg)](https://crates.io/crates/xflv)
-[![crates.io](https://img.shields.io/crates/d/xflv.svg)](https://crates.io/crates/xflv)
-![MPEGTS](https://img.shields.io/:MPEGTS-blue.svg)[![crates.io](https://img.shields.io/crates/v/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![crates.io](https://img.shields.io/crates/d/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
+[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu) [![](https://img.shields.io/docker/pulls/openmediars/xiu)](https://hub.docker.com/r/openmediars/xiu/tags) [![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
 [![](https://img.shields.io/discord/894502149764034560?logo=discord)](https://discord.gg/gS5wBRtpcB)
-![wechat](https://img.shields.io/:微信-harlancc-blue.svg)
+
 
 [English Doc](https://harlanc.github.io/) [中文文档](https://harlanc.github.io/zh-cn/) 
 
@@ -107,7 +88,8 @@ Thanks for their contributions!
 
 ## Thanks
 
- - [media_server](https://github.com/ireader/media-server.git)
+ - [media-server](https://github.com/ireader/media-server.git)
+ - [moq-dev](https://github.com/moq-dev/moq)
 
 ## Others
 

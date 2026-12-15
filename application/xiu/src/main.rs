@@ -59,8 +59,7 @@ async fn main() -> Result<()> {
         )
         .arg(
             Arg::new("moq")
-                .long("moq-port")
-                .alias("moq")
+                .long("moq")
                 .short('m')
                 .value_name("port")
                 .help("Specify the Media over QUIC (moqt-22 + WebTransport) port (e.g. 4443).")
@@ -122,7 +121,7 @@ async fn main() -> Result<()> {
             && srt_port.is_none()
             && moq_port.is_none()
         {
-            bail!("when not using --config, enable at least one ingress protocol (--rtmp, --rtsp, --webrtc, --srt, or --moq-port)");
+            bail!("when not using --config, enable at least one ingress protocol (--rtmp, --rtsp, --webrtc, --srt, or --moq)");
         }
         let log_level = matches
             .get_one::<String>("log")

@@ -4,26 +4,7 @@
 
 
 ![XIU](https://img.shields.io/:XIU-blue.svg)[![crates.io](https://img.shields.io/crates/v/xiu.svg)](https://crates.io/crates/xiu)
-[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu)
-![RTMP](https://img.shields.io/:RTMP-blue.svg)[![crates.io](https://img.shields.io/crates/v/rtmp.svg)](https://crates.io/crates/rtmp)
-[![crates.io](https://img.shields.io/crates/d/rtmp.svg)](https://crates.io/crates/rtmp)
-![RTSP](https://img.shields.io/:RTSP-blue.svg)[![crates.io](https://img.shields.io/crates/v/xrtsp.svg)](https://crates.io/crates/xrtsp)
-[![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
-![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-[![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
-[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
-![MOQ](https://img.shields.io/:MOQ-blue.svg)[![crates.io](https://img.shields.io/crates/v/xmoq.svg)](https://crates.io/crates/xmoq)
-[![crates.io](https://img.shields.io/crates/d/xmoq.svg)](https://crates.io/crates/xmoq)
-![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
-[![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
-![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
-[![crates.io](https://img.shields.io/crates/d/hls.svg)](https://crates.io/crates/hls)
-![FLV](https://img.shields.io/:FLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/xflv.svg)](https://crates.io/crates/xflv)
-[![crates.io](https://img.shields.io/crates/d/xflv.svg)](https://crates.io/crates/xflv)
-![MPEGTS](https://img.shields.io/:MPEGTS-blue.svg)[![crates.io](https://img.shields.io/crates/v/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![crates.io](https://img.shields.io/crates/d/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
+[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu) [![](https://img.shields.io/docker/pulls/openmediars/xiu)](https://hub.docker.com/r/openmediars/xiu/tags) [![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
 [![](https://img.shields.io/discord/894502149764034560?logo=discord)](https://discord.gg/gS5wBRtpcB)
 ![wechat](https://img.shields.io/:微信-harlancc-blue.svg)
 
@@ -105,10 +86,10 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
       -c, --config <path>   Specify the xiu v2 TOML configuration file path.
       -r, --rtmp <port>     Specify the RTMP listening port (e.g. 1935).
       -t, --rtsp <port>     Specify the RTSP listening port (e.g. 554).
-      -w, --webrtc <port>    Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).
-      -u, --srt <port>       Specify the SRT UDP listening port (e.g. 9000).
-      -m, --moq-port <port>  Specify the Media over QUIC (moqt-22 + WebTransport) port (e.g. 4443).
-      -f, --httpflv <port>   Specify the HTTP-FLV listening port (e.g. 8080).
+      -w, --webrtc <port>   Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).
+      -u, --srt <port>      Specify the SRT UDP listening port (e.g. 9000).
+      -m, --moq <port>      Specify the Media over QUIC (moqt-22 + WebTransport) port (e.g. 4443).
+      -f, --httpflv <port>  Specify the HTTP-FLV listening port (e.g. 8080).
       -s, --hls <port>      Specify the HLS listening port (e.g. 8081).
       -a, --api <port>      Specify the loopback management HTTP API port (e.g. 8000).
       -l, --log <level>     Specify the log level. [possible values: trace, debug, info, warn, error]

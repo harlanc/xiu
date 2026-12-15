@@ -1008,7 +1008,7 @@ fn moq_config_validation_tls_pairing_cli_and_port_conflicts() {
     assert_eq!(moq_ex.ring_capacity, 2048);
     assert!(moq_ex.tls_cert.is_none() && moq_ex.tls_key.is_none());
 
-    // Config::from_cli with --moq-port alone must validate cleanly as a first-class ingress
+    // Config::from_cli with --moq alone must validate cleanly as a first-class ingress
     let cli_cfg = Config::from_cli(
         None,
         None,
@@ -1020,7 +1020,7 @@ fn moq_config_validation_tls_pairing_cli_and_port_conflicts() {
         None,
         "info".to_owned(),
     );
-    cli_cfg.validate().expect("CLI --moq-port must validate");
+    cli_cfg.validate().expect("CLI --moq must validate");
     assert_eq!(cli_cfg.moq.as_ref().unwrap().port, 14443);
 
     // Invalid [moq] field combinations must be rejected synchronously
