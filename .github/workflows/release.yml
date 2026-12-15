@@ -161,8 +161,6 @@ jobs:
           echo ${GITHUB_WORKSPACE} 
           ls -lrth 
           cp -rf "./application/xiu/src/config/examples" "target/${{ matrix.target }}/release/"
-          cp -f "./protocol/webrtc/src/clients/index.html" "target/${{ matrix.target }}/release/"
-          cp -f "./protocol/webrtc/src/clients/whep.js" "target/${{ matrix.target }}/release/"
           cp -f "./docker/start.sh" "target/${{ matrix.target }}/release/"
 
       - name: Upload artifact
@@ -172,8 +170,6 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/xiu${{ env.EXE }}
             target/${{ matrix.target }}/release/examples
-            target/${{ matrix.target }}/release/index.html
-            target/${{ matrix.target }}/release/whep.js
             target/${{ matrix.target }}/release/start.sh
 
       - name: Get version from tag
@@ -271,10 +267,10 @@ jobs:
         run: podman build --format docker --platform linux/arm/v7 --manifest xiu -f ./docker/Dockerfile target/armv7-unknown-linux-gnueabihf/release
 
       - name: podman manifest push latest
-        run: podman manifest push xiu docker.io/harlancn/xiu:latest
+        run: podman manifest push xiu docker.io/openmediars/xiu:latest
 
       - name: podman manifest push tag version
-        run: podman manifest push xiu docker.io/harlancn/xiu:${{ needs.release.outputs.version }}
+        run: podman manifest push xiu docker.io/openmediars/xiu:${{ needs.release.outputs.version }}
         if: startsWith(env.RELEASE_TAG, 'v')
 
       #- name: podman build linux/arm64 (alpine edition)

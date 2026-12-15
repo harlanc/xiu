@@ -4,40 +4,24 @@
 
 
 ![XIU](https://img.shields.io/:XIU-blue.svg)[![crates.io](https://img.shields.io/crates/v/xiu.svg)](https://crates.io/crates/xiu)
-[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu)
-![RTMP](https://img.shields.io/:RTMP-blue.svg)[![crates.io](https://img.shields.io/crates/v/rtmp.svg)](https://crates.io/crates/rtmp)
-[![crates.io](https://img.shields.io/crates/d/rtmp.svg)](https://crates.io/crates/rtmp)
-![RTSP](https://img.shields.io/:RTSP-blue.svg)[![crates.io](https://img.shields.io/crates/v/xrtsp.svg)](https://crates.io/crates/xrtsp)
-[![crates.io](https://img.shields.io/crates/d/xrtsp.svg)](https://crates.io/crates/xrtsp)
-![WEBRTC](https://img.shields.io/:WEBRTC-blue.svg)[![crates.io](https://img.shields.io/crates/v/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-[![crates.io](https://img.shields.io/crates/d/xwebrtc.svg)](https://crates.io/crates/xwebrtc)
-![SRT](https://img.shields.io/:SRT-blue.svg)[![crates.io](https://img.shields.io/crates/v/xsrt.svg)](https://crates.io/crates/xsrt)
-[![crates.io](https://img.shields.io/crates/d/xsrt.svg)](https://crates.io/crates/xsrt)
-![HTTPFLV](https://img.shields.io/:HTTPFLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/httpflv.svg)](https://crates.io/crates/httpflv)
-[![crates.io](https://img.shields.io/crates/d/httpflv.svg)](https://crates.io/crates/httpflv)
-![HLS](https://img.shields.io/:HLS-blue.svg)[![crates.io](https://img.shields.io/crates/v/hls.svg)](https://crates.io/crates/hls)
-[![crates.io](https://img.shields.io/crates/d/hls.svg)](https://crates.io/crates/hls)
-![FLV](https://img.shields.io/:FLV-blue.svg)[![crates.io](https://img.shields.io/crates/v/xflv.svg)](https://crates.io/crates/xflv)
-[![crates.io](https://img.shields.io/crates/d/xflv.svg)](https://crates.io/crates/xflv)
-![MPEGTS](https://img.shields.io/:MPEGTS-blue.svg)[![crates.io](https://img.shields.io/crates/v/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![crates.io](https://img.shields.io/crates/d/xmpegts.svg)](https://crates.io/crates/xmpegts)
-[![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
+[![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu) [![](https://img.shields.io/docker/pulls/openmediars/xiu)](https://hub.docker.com/r/openmediars/xiu/tags) [![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
 [![](https://img.shields.io/discord/894502149764034560?logo=discord)](https://discord.gg/gS5wBRtpcB)
 ![wechat](https://img.shields.io/:微信-harlancc-blue.svg)
 
 
-XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体服务器，目前支持的流媒体协议包括 RTMP[cluster]/RTSP/WebRTC[WHIP/WHEP]/SRT/HLS/HTTP-FLV，并支持多协议无缝互通。
+XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体服务器，目前支持的流媒体协议包括 RTMP[cluster]/RTSP/WebRTC[WHIP/WHEP]/SRT/MoQ[`moqt-22` WebTransport & Raw QUIC]/HLS[LL-HLS]/HTTP-FLV，并支持 `5×7 = 35` 全协议无缝互通。
 
 ## 协议转换矩阵
 
-每一行为**输入（推流/拉流）协议**，每一列为**输出（播放）协议**。基于零拷贝 `xiu-core` 微内核，所有输入协议均可无缝转换为任意输出协议（开启默认 `audio-transcode` 特性时自动支持 Opus ↔ AAC 按需音频转码）：
+每一行为**输入（推流/拉流）协议**，每一列为**输出（播放）协议**。基于零拷贝 `xiu-core` 微内核，全部 5 种输入协议均可无缝转换为任意 7 种输出协议（共 `5×7 = 35` 条链路，开启默认 `audio-transcode` 特性时自动支持 Opus ↔ AAC 按需音频转码）：
 
-| 输入 \ 输出 | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 输入 \ 输出 | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS / LL-HLS | MoQ (`moqt-22` + MSF) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTMP / E-RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **MoQ (`moqt-22` + MSF)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## 功能
 
@@ -46,18 +30,22 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
   - [x] 支持发布和订阅 H.264（`avc1`）、H.265（`hvc1` 及传统 `CodecID=12`）、AV1（`av01`）、AAC（`mp4a`）与零转码 Opus（`Opus`）直播流；
   - [x] 支持连接级 FourCC / `FourCcInfoMap` / `capsEx` 能力协商（对传统客户端自动回退 `0x1C`）、`ModEx` 纳秒时间戳偏移、`Multitrack` 默认主轨解析、HDR `colorInfo` 元数据透传与停机 `ReconnectRequest` 优雅重连通知；
   - [x] 支持秒开（零拷贝 `GopRingBuffer` GOP 缓存）；
-  - [x] 支持转换到 RTSP/WebRTC/SRT/HLS（含 CMAF `fMP4` 与 `LL-HLS`）/HTTP-FLV 协议；
+  - [x] 支持转换到 RTSP/WebRTC/SRT/MoQ/HLS（含 CMAF `fMP4` 与 `LL-HLS`）/HTTP-FLV 协议；
   - [x] 支持部署集群（静态转推 / 回源，自动协商 Enhanced RTMP 能力）；
 - [x] 支持 RTSP
   - [x] 支持通过 TCP（Interleaved）和 UDP 发布或订阅 H.265/H.264/AAC/Opus 流；
-  - [x] 支持转换到 RTMP/WebRTC/SRT/HLS/HTTP-FLV 协议；
+  - [x] 支持转换到 RTMP/WebRTC/SRT/MoQ/HLS/HTTP-FLV 协议；
 - [x] 支持 WebRTC（WHIP/WHEP）
   - [x] 支持通过 WHIP / WHEP 发布与订阅 H.264、H.265、AV1（AOM AV1 RTP v1.0）视频及 Opus/G.711 音频；
-  - [x] 支持按需音频转码（Opus ↔ AAC）及与 Enhanced RTMP/RTSP/SRT/HLS/HTTP-FLV 无缝互通；
+  - [x] 支持按需音频转码（Opus ↔ AAC）及与 Enhanced RTMP/RTSP/SRT/MoQ/HLS/HTTP-FLV 无缝互通；
 - [x] 支持 SRT（纯安全 Rust Live SRT）
   - [x] 支持通过 SRT 推流和拉流（基于 MPEG-TS 与 StreamID 路由）；
   - [x] 支持 Passphrase AES 加密（`pbkeylen`：16/24/32）与可配置延迟；
-  - [x] 支持与 RTMP/RTSP/WebRTC/HTTP-FLV/HLS 跨协议互通；
+  - [x] 支持与 RTMP/RTSP/WebRTC/MoQ/HTTP-FLV/HLS 跨协议互通；
+- [x] 支持 Media over QUIC（`xmoq`：纯安全 Rust `moqt-22` + `MSF draft-01` + `LOC draft-04`）
+  - [x] 单 UDP 端口按 TLS ALPN 同时承载 HTTP/3 WebTransport（`h3`，`WT-Protocol: moqt-22`）与 Raw QUIC（`ALPN: moqt-22`）；
+  - [x] 同时支持 `PUBLISH_NAMESPACE` 反向订阅与 `PUBLISH` 直推、`.msf` 后缀透明归一化、`SUBSCRIBE_NAMESPACE` 活跃流发现，以及 H.264/H.265/AV1 + 零转码 Opus/AAC（及 `?audio=aac|opus` 按需转码）GOP 单向流优先级调度；
+  - [x] 未配置 PEM 时自动生成 Chrome 兼容的 13 天有效期 ECDSA P-256 自签证书，同端口 TCP 提供 `GET /certificate.sha256` 指纹引导及零构建依赖内置 WebTransport + WebCodecs 播放页（`GET /{app}/{stream}`）与推流页（`GET /{app}/{stream}/publish`）；
 - [x] 支持 HTTP-FLV 与 HLS / LL-HLS 直播流（按需/自动录制模式）
   - [x] HTTP-FLV：默认输出标准 Enhanced FLV（`hvc1`、`av01`），支持 `legacy_hevc` 配置及单请求 `?hevc=legacy|enhanced`、`?audio=opus` 零转码直通参数；
   - [x] HLS：支持传统 `mpegts`、标准 CMAF `fmp4` 与低延迟 `low_latency`（LL-HLS，支持 H.264 / H.265 `hvc1` / AV1 `av01`、阻塞列表重载、`#EXT-X-PRELOAD-HINT`、Delta 更新及原生 HTTPS + HTTP/2）
@@ -100,6 +88,7 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
       -t, --rtsp <port>     Specify the RTSP listening port (e.g. 554).
       -w, --webrtc <port>   Specify the WebRTC (WHIP/WHEP) listening port (e.g. 8900).
       -u, --srt <port>      Specify the SRT UDP listening port (e.g. 9000).
+      -m, --moq <port>      Specify the Media over QUIC (moqt-22 + WebTransport) port (e.g. 4443).
       -f, --httpflv <port>  Specify the HTTP-FLV listening port (e.g. 8080).
       -s, --hls <port>      Specify the HLS listening port (e.g. 8081).
       -a, --api <port>      Specify the loopback management HTTP API port (e.g. 8000).
@@ -141,7 +130,7 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
 
 ##### 通过命令行
 
-    xiu -r 1935 -t 5544 -w 8900 -u 9000 -f 8080 -s 8081 -a 8000 -l info
+    xiu -r 1935 -t 5544 -w 8900 -u 9000 -m 4443 -f 8080 -s 8081 -a 8000 -l info
 
 
 #### 配置文件说明（v2 TOML）
@@ -175,6 +164,14 @@ port = 9000
 latency_ms = 120
 # passphrase = "optional-10-to-79-char-secret"
 # pbkeylen = 16
+initial_gops = 1
+ring_capacity = 2048
+
+[moq]
+enabled = true
+bind = "0.0.0.0"
+port = 4443
+web_ui = true
 initial_gops = 1
 ring_capacity = 2048
 
@@ -252,6 +249,16 @@ OBS（3.0或者更高版本）支持whip协议，按照如下配置推流：
 
     ffmpeg -re -stream_loop -1 -i test.mp4 -c:v copy -c:a copy -f mpegts "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=publish"
 
+###### MoQ (WebTransport / Raw QUIC) 推流与播放
+
+- 浏览器直连内置 WebTransport + WebCodecs 摄像头/屏幕推流页与播放器（开启 `moq.web_ui = true` 时无需安装任何前端依赖）：
+  - 推流页：`http://127.0.0.1:4443/live/test/publish`
+  - 播放页：`http://127.0.0.1:4443/live/test`
+- 原生命令行探针 `moq_probe`（同时支持 HTTP/3 WebTransport 与 `moqt://` Raw QUIC）：
+
+        cargo run -p xmoq --example moq_probe -- publish --url http://127.0.0.1:4443/live/test.msf --video h264 --audio opus
+        cargo run -p xmoq --example moq_probe -- subscribe --url moqt://127.0.0.1:4443/live/test
+
 ##### 播放
 
 使用 ffplay 播放 rtmp/rtsp/srt/httpflv/hls 协议的直播流：
@@ -263,12 +270,10 @@ OBS（3.0或者更高版本）支持whip协议，按照如下配置推流：
     ffplay -i http://localhost:8080/live/test.flv
     ffplay -i http://localhost:8081/live/test/test.m3u8
 
-- 如何播放RTC流（使用Whep协议）
+- 如何通过内置 Web UI 进行 WebRTC 推拉流（WHIP / WHEP，无需拷贝任何静态文件）
 
-  1. 把xiu/protocol/webrtc/src/clients/目录下的文件拷贝到xiu可执行文件同级目录下；
-  2. 在浏览器中打开地址：http://localhost:8900；
-  3. 输入和推流地址相对应的app name和stream name；
-  4. 点击Start WHEP进行播放.
+  1. 拉流（WHEP）：浏览器打开 `http://localhost:8900/live/test`（或 `http://localhost:8900/`），确认 app/stream 后点击 **Connect & Play**；
+  2. 推流（WHIP）：浏览器打开 `http://localhost:8900/live/test/publish`（或 `http://localhost:8900/publish`），选择摄像头、屏幕共享或本地视频文件后点击 **Start Publish**。
 
 ![image](https://github.com/harlanc/xiu/assets/10411078/a6e1317f-0ad0-4f98-8b79-5ed8c96741f7)    
 

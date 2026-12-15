@@ -27,6 +27,17 @@ latency_ms = 120
 initial_gops = 1
 ring_capacity = 2048
 
+[moq]
+enabled = true
+bind = "0.0.0.0"
+port = 4443              # UDP QUIC (ALPN: h3 + moqt-22); when web_ui=true, same-port TCP serves /certificate.sha256 & WebCodecs UI
+web_ui = true
+initial_gops = 1
+ring_capacity = 2048
+# Optional TLS certificate chain & private key (auto-generates 13-day ECDSA P-256 self-signed cert when omitted):
+# tls_cert = "/path/to/fullchain.pem"
+# tls_key  = "/path/to/privkey.pem"
+
 [httpflv]
 enabled = true
 bind = "0.0.0.0"

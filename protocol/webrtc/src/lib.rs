@@ -1,6 +1,7 @@
 pub mod errors;
 pub mod rtp;
 pub mod session;
+pub mod web_ui;
 pub mod webrtc;
 pub mod whep;
 pub mod whip;

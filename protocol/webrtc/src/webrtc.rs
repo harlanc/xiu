@@ -43,7 +43,7 @@ impl WebRTCServer {
     ) -> Result<(), Error> {
         install_default_crypto_provider();
         log::info!(
-            "WebRTC server listening on http://{}",
+            "WebRTC server listening on http://{} (UI: /<app>/<stream>[/publish], signaling: /whip, /whep)",
             listener.local_addr()?
         );
         let sessions: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));

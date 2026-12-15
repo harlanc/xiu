@@ -8,6 +8,7 @@ members = [
   "protocol/rtsp",
   "protocol/webrtc",
   "protocol/srt",
+  "protocol/moq",
   "library/bytesio",
   "application/xiu",
   "application/http-server",
@@ -38,6 +39,7 @@ xfmp4 = { version = "0.1.1", path = "library/container/fmp4" }
 xiu-codec = { version = "0.2.0", path = "library/codec", default-features = false }
 xiu-core = { version = "0.2.0", path = "library/core" }
 xmpegts = { version = "0.3.0", path = "library/container/mpegts" }
+xmoq = { version = "0.1.0", path = "protocol/moq", default-features = false }
 xrtsp = { version = "0.4.0", path = "protocol/rtsp", default-features = false }
 xsrt = { version = "0.2.0", path = "protocol/srt", default-features = false }
 xwebrtc = { version = "0.4.0", path = "protocol/webrtc", default-features = false }
@@ -68,6 +70,7 @@ indexmap = "2.13.0"
 job_scheduler_ng = "2.4.0"
 log = "0.4.29"
 parking_lot = "0.12.5"
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"
 rcgen = "0.13.2"
 rustls = { version = "0.23", default-features = false }
@@ -75,10 +78,14 @@ rustls-pki-types = "1.14.0"
 serde = "1.0.228"
 serde_derive = "1.0"
 serde_json = { version = "1", default-features = false }
+sha2 = "0.10.9"
 smallvec = "1.15.1"
+socket2 = "0.6"
+thiserror = "2"
 tokio = { version = "1.49.0", default-features = false }
 tokio-rustls = { version = "0.26.4", default-features = false }
 tokio-util = "0.7.18"
+url = "2.5.8"
 
 [profile.release]
 codegen-units = 1

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,14 +18,13 @@ use xiu_core::hub::{Hub, HubError};
 use xiu_core::media::StreamKey;
 
 use crate::errors::WebRTCError;
+use crate::web_ui::{render_publish_html, render_watch_html};
 use crate::whep::{start_whep, WhepHandle};
 use crate::whip::{start_whip, WhipHandle};
 
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_SDP_BODY_BYTES: usize = 256 * 1024;
-const EMBEDDED_INDEX_HTML: &str = include_str!("../clients/index.html");
-const EMBEDDED_WHEP_JS: &str = include_str!("../clients/whep.js");
 
 pub enum ActiveWebRtcSession {
     Whip(Arc<WhipHandle>),
@@ -94,7 +92,7 @@ pub async fn handle_http_connection(
     }
 
     if method.eq_ignore_ascii_case("GET") {
-        serve_static_asset(&mut write_half, &req.path).await?;
+        serve_get_request(&mut write_half, &req.path, &req.query_pairs).await?;
         return Ok(());
     }
 
@@ -345,56 +343,127 @@ async fn apply_trickle_ice_candidates(pc: &RTCPeerConnection, sdp_frag: &str) {
     }
 }
 
-async fn serve_static_asset(
+async fn serve_get_request(
     write_half: &mut OwnedWriteHalf,
     path: &str,
+    query_pairs: &HashMap<String, String>,
 ) -> Result<(), WebRTCError> {
-    let (file_name, content_type, fallback) = match path {
-        "/" | "/index.html" => (
-            "index.html",
-            "text/html; charset=utf-8",
-            Some(EMBEDDED_INDEX_HTML),
-        ),
-        "/whip.js" => ("whip.js", "application/javascript; charset=utf-8", None),
-        "/whep.js" => (
-            "whep.js",
-            "application/javascript; charset=utf-8",
-            Some(EMBEDDED_WHEP_JS),
-        ),
-        _ => {
-            write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await?;
-            return Ok(());
-        }
-    };
-
-    let mut dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.push(file_name);
-
-    match tokio::fs::read_to_string(&dir).await {
-        Ok(body) => {
+    match path {
+        "/" | "/index.html" => {
+            let app = query_pairs.get("app").map(String::as_str).unwrap_or("live");
+            let stream = query_pairs
+                .get("stream")
+                .map(String::as_str)
+                .unwrap_or("test");
+            if StreamKey::new(app, stream).is_err() {
+                write_http_response(
+                    write_half,
+                    StatusCode::BAD_REQUEST,
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    "invalid stream path",
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = render_watch_html(app, stream);
             write_http_response(
                 write_half,
                 StatusCode::OK,
-                &[("Content-Type", content_type)],
+                &[
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                &body,
+            )
+            .await?;
+            return Ok(());
+        }
+        "/publish" => {
+            let app = query_pairs.get("app").map(String::as_str).unwrap_or("live");
+            let stream = query_pairs
+                .get("stream")
+                .map(String::as_str)
+                .unwrap_or("test");
+            if StreamKey::new(app, stream).is_err() {
+                write_http_response(
+                    write_half,
+                    StatusCode::BAD_REQUEST,
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    "invalid stream path",
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = render_publish_html(app, stream);
+            write_http_response(
+                write_half,
+                StatusCode::OK,
+                &[
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                &body,
+            )
+            .await?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let segments: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    match segments.as_slice() {
+        [app, stream] => {
+            if StreamKey::new(app, stream).is_err() {
+                write_http_response(
+                    write_half,
+                    StatusCode::BAD_REQUEST,
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    "invalid stream path",
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = render_watch_html(app, stream);
+            write_http_response(
+                write_half,
+                StatusCode::OK,
+                &[
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
                 &body,
             )
             .await
         }
-        Err(_) => match fallback {
-            Some(body) => {
+        [app, stream, "publish"] => {
+            if StreamKey::new(app, stream).is_err() {
                 write_http_response(
                     write_half,
-                    StatusCode::OK,
-                    &[("Content-Type", content_type)],
-                    body,
+                    StatusCode::BAD_REQUEST,
+                    &[("Content-Type", "text/plain; charset=utf-8")],
+                    "invalid stream path",
                 )
-                .await
+                .await?;
+                return Ok(());
             }
-            None => write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await,
-        },
+            let body = render_publish_html(app, stream);
+            write_http_response(
+                write_half,
+                StatusCode::OK,
+                &[
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                &body,
+            )
+            .await
+        }
+        _ => write_http_response(write_half, StatusCode::NOT_FOUND, &[], "not found").await,
     }
 }
 

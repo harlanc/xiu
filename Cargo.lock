@@ -4917,6 +4917,7 @@ dependencies = [
  "hyper 1.8.1",
  "hyper-util",
  "log",
+ "quinn",
  "rcgen",
  "rtmp",
  "rustls 0.23.37",
@@ -4928,6 +4929,7 @@ dependencies = [
  "toml",
  "xiu-codec",
  "xiu-core",
+ "xmoq",
  "xmpegts",
  "xrtsp",
  "xsrt",
@@ -4965,6 +4967,38 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "xmoq"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "bytes",
+ "clap",
+ "commonlib",
+ "env_logger",
+ "futures-util",
+ "hex",
+ "http 1.4.0",
+ "log",
+ "parking_lot",
+ "quinn",
+ "rcgen",
+ "rustls 0.23.37",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
+ "socket2 0.6.2",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+ "xiu-codec",
+ "xiu-core",
+]
 
 [[package]]
 name = "xmpegts"

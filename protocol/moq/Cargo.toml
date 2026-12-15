@@ -1,0 +1,46 @@
+[package]
+name = "xmoq"
+version = "0.1.0"
+description = "Pure Safe Rust Media over QUIC (moqt-22 + MSF + LOC) protocol library for xiu."
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+keywords = ["moq", "quic", "webtransport", "streaming", "live"]
+edition = "2021"
+
+[features]
+default = ["audio-transcode"]
+audio-transcode = ["xiu-codec/audio-transcode"]
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+commonlib = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
+hex = { workspace = true }
+http = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+smallvec = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+url = { workspace = true }
+
+xiu-codec = { workspace = true }
+xiu-core = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+env_logger = { workspace = true }

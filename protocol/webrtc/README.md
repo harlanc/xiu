@@ -7,14 +7,15 @@ Zero-copy WHIP/WHEP WebRTC server library backed by `xiu-core`'s `GopRingBuffer`
 `xwebrtc` provides WebRTC live ingest (WHIP) and egress (WHEP) over HTTP signaling:
 
 - **WHIP & WHEP**: Standard HTTP SDP offer/answer endpoints for browser and OBS 30+ integration, supporting H.264, H.265, and AV1 (AOM AV1 RTP Payload Format v1.0 with multi-OBU aggregation, fragmentation, and loss recovery) video plus Opus / G.711 audio.
-- **Zero-copy fan-out**: Shares media frames via `xiu-core` across Enhanced RTMP, RTSP, SRT, HTTP-FLV, and HLS / LL-HLS.
+- **Built-in Web UI**: Zero-dependency browser WHIP publisher (`GET /{app}/{stream}/publish`) and WHEP player (`GET /{app}/{stream}`) served directly on the signaling port.
+- **Zero-copy fan-out**: Shares media frames via `xiu-core` across Enhanced RTMP, RTSP, SRT, MoQ (`moqt-22`), HTTP-FLV, and HLS / LL-HLS.
 - **On-demand audio transcoding** (`audio-transcode` feature, enabled by default): Bridges Opus and AAC automatically when needed.
 
 ## Usage
 
 ```toml
 [dependencies]
-xwebrtc = "0.3"
+xwebrtc = "0.5"
 ```
 
 ## License

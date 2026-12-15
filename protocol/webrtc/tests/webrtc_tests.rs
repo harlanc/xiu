@@ -610,8 +610,8 @@ async fn whip_negotiates_main_profile_h264_includes_loopback_and_accepts_trickle
     let hub = Hub::new();
     let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
 
-    // 1. Embedded index.html & whep.js fallback must work out of the box without manual file copy.
-    for path in ["/", "/whep.js"] {
+    // 1. Built-in WHEP player & WHIP publisher pages must work out of the box without manual file copy.
+    for path in ["/", "/publish"] {
         let mut sock = TcpStream::connect(addr).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
@@ -1161,4 +1161,56 @@ async fn whip_av1_preferred_negotiation_and_srtp_whep_loopback() {
     assert_eq!(http_delete(addr, &whip_loc).await, 200);
     let _ = sub_pc.close().await;
     let _ = pub_pc.close().await;
+}
+
+#[tokio::test]
+async fn web_ui_serves_whep_player_and_whip_publisher_routes() {
+    let hub = Hub::new();
+    let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+    async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (hdrs, body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    let (st, body) = http_get(addr, "/").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xiu WebRTC Player"));
+    assert!(body.contains("WHEP · RFC 9725"));
+
+    let (st, body) = http_get(addr, "/live/cam01").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xiu WebRTC Player"));
+    assert!(body.contains("live/cam01"));
+    assert!(body.contains("/live/cam01/publish"));
+
+    let (st, body) = http_get(addr, "/live/cam01/publish").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xiu WebRTC Publisher"));
+    assert!(body.contains("WHIP · RFC 9725"));
+    assert!(body.contains("live/cam01"));
+    assert!(body.contains("<option value=\"file\">"));
+
+    let (st, body) = http_get(addr, "/publish?app=demo&stream=s1").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xiu WebRTC Publisher"));
+    assert!(body.contains("demo/s1"));
+
+    let (st, _) = http_get(addr, "/a/b/c/d").await;
+    assert_eq!(st, 404);
 }

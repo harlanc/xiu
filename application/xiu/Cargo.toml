@@ -29,6 +29,7 @@ hls = { workspace = true }
 httpflv = { workspace = true }
 rtmp = { workspace = true }
 xiu-core = { workspace = true }
+xmoq = { workspace = true }
 xrtsp = { workspace = true }
 xsrt = { workspace = true }
 xwebrtc = { workspace = true }
@@ -43,6 +44,7 @@ audio-transcode = [
     "xrtsp/audio-transcode",
     "xsrt/audio-transcode",
     "xwebrtc/audio-transcode",
+    "xmoq/audio-transcode",
 ]
 
 [dev-dependencies]
@@ -51,6 +53,7 @@ futures-util = { workspace = true, features = ["std"] }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+quinn = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { workspace = true, features = ["std"] }
