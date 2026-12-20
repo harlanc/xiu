@@ -60,7 +60,6 @@ impl Service {
     /// Pre-binds all configured TCP/UDP listeners synchronously before spawning workers (Fail-fast).
     pub async fn run(&mut self) -> Result<()> {
         self.cfg.validate()?;
-        xwebrtc::install_default_crypto_provider();
 
         let hub = match &self.cfg.webhooks {
             Some(w) if w.enabled => Hub::with_webhooks(w.to_hub_config()),
@@ -84,11 +83,20 @@ impl Service {
             }
             _ => None,
         };
-        let webrtc_listener = match &self.cfg.webrtc {
+        let webrtc_bound = match &self.cfg.webrtc {
             Some(c) if c.enabled => {
-                Some(TcpListener::bind(c.socket_addr()).await.with_context(|| {
-                    format!("failed to bind WebRTC listener on {}", c.socket_addr())
-                })?)
+                let listener = TcpListener::bind(c.socket_addr()).await.with_context(|| {
+                    format!("failed to bind WebRTC TCP listener on {}", c.socket_addr())
+                })?;
+                let udp_socket = UdpSocket::bind(c.udp_socket_addr())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to bind WebRTC UDP media listener on {}",
+                            c.udp_socket_addr()
+                        )
+                    })?;
+                Some((listener, udp_socket))
             }
             _ => None,
         };
@@ -262,12 +270,15 @@ impl Service {
             }));
         }
 
-        if let (Some(listener), Some(c)) = (webrtc_listener, &self.cfg.webrtc) {
+        if let (Some((listener, udp_socket)), Some(c)) = (webrtc_bound, &self.cfg.webrtc) {
             let hub_rtc = Arc::clone(&hub);
+            let public_ips = c.public_ips.clone();
             let auth = Self::gen_auth(&c.auth, &self.cfg.auth);
             let rx = shutdown_rx.clone();
             self.tasks.push(tokio::spawn(async move {
-                if let Err(err) = WebRTCServer::serve_listener(listener, hub_rtc, auth, rx).await {
+                if let Err(err) =
+                    WebRTCServer::serve(listener, udp_socket, public_ips, hub_rtc, auth, rx).await
+                {
                     log::error!("webrtc server error: {err}");
                 }
             }));

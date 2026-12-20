@@ -1,19 +1,25 @@
-"""Window 4 full WebRTC cross-protocol matrix E2E smoke test.
+"""WebRTC single-UDP-port & cross-protocol matrix E2E smoke test.
 
-Covers all 7 WebRTC conversion routes against the real `xiu` server binary + FFmpeg:
-1. WHIP -> WHEP (zero-transcode SRTP passthrough)
+Covers all WebRTC conversion routes and single-UDP-port multi-stream concurrency
+against the real `xiu` server binary + `whip_whep_probe` + FFmpeg:
+1. WHIP -> WHEP (zero-transcode SRTP passthrough on single UDP port)
 2. WHIP -> RTMP (on-demand Opus -> AAC bridge)
 3. WHIP -> HTTP-FLV (on-demand Opus -> AAC bridge)
 4. WHIP -> HLS (on-demand Opus -> AAC bridge + lazy segmenting)
 5. WHIP -> RTSP over TCP & UDP (on-demand Opus -> AAC bridge)
 6. RTMP (FFmpeg H.264 + AAC) -> WHEP (on-demand AAC -> Opus bridge)
 7. RTSP (FFmpeg H.264 + AAC) -> WHEP (on-demand AAC -> Opus bridge)
+8. Single WebRTC UDP port multiplexing: 2 concurrent WHIP streams x 2 concurrent WHEP players (6 concurrent sessions on 1 UDP port) + /api/streams verification
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import json
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -22,13 +28,43 @@ from rtsp_httpflv_hls_smoke import (
     ROOT,
     XIU,
     decode,
-    free_ports,
     stop,
     wait_for_listener,
     wait_for_playlist,
 )
 
 PROBE = ROOT / "target/debug/examples/whip_whep_probe"
+
+
+def free_ports_tcp_udp(count: int) -> list[int]:
+    """Allocates `count` distinct ports verified free on both TCP and UDP."""
+    ports: set[int] = set()
+    while len(ports) < count:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_sock:
+            tcp_sock.bind(("0.0.0.0", 0))
+            port = tcp_sock.getsockname()[1]
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+                udp_sock.bind(("0.0.0.0", port))
+        except OSError:
+            continue
+        ports.add(port)
+    return sorted(ports)
+
+
+def wait_for_udp_listener(port: int, process: subprocess.Popen):
+    """Waits until `xiu` has bound the shared WebRTC UDP socket on `port`."""
+    for _ in range(80):
+        if process.poll() is not None:
+            raise RuntimeError(f"Xiu exited early with {process.returncode}")
+        for host in ("0.0.0.0", "127.0.0.1"):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind((host, port))
+            except OSError:
+                return
+        time.sleep(0.1)
+    raise RuntimeError(f"WebRTC UDP listener on port {port} did not bind")
 
 
 def generate_h264_fixture(dst: Path):
@@ -91,7 +127,7 @@ def wait_for_whip_connected(proc, log_file: Path):
 
 
 def test_whip_to_all_five_outputs():
-    rtmp_port, rtsp_port, webrtc_port, flv_port, hls_port = free_ports(5)
+    rtmp_port, rtsp_port, webrtc_port, flv_port, hls_port = free_ports_tcp_udp(5)
     with tempfile.TemporaryDirectory(prefix="xiu-whip-matrix-") as folder:
         root = Path(folder)
         h264_path = root / "sample.h264"
@@ -119,6 +155,7 @@ def test_whip_to_all_five_outputs():
             try:
                 for p in (rtmp_port, rtsp_port, webrtc_port, flv_port, hls_port):
                     wait_for_listener(p, server)
+                wait_for_udp_listener(webrtc_port, server)
 
                 whip_url = f"http://127.0.0.1:{webrtc_port}/whip?app=live&stream=whip_test"
                 whip_pub = subprocess.Popen(
@@ -163,7 +200,7 @@ def test_whip_to_all_five_outputs():
 
 
 def test_rtmp_and_rtsp_to_whep():
-    rtmp_port, rtsp_port, webrtc_port = free_ports(3)
+    rtmp_port, rtsp_port, webrtc_port = free_ports_tcp_udp(3)
     with tempfile.TemporaryDirectory(prefix="xiu-to-whep-") as folder:
         root = Path(folder)
         cfg = root / "xiu.toml"
@@ -190,6 +227,7 @@ def test_rtmp_and_rtsp_to_whep():
             try:
                 for p in (rtmp_port, rtsp_port, webrtc_port):
                     wait_for_listener(p, server)
+                wait_for_udp_listener(webrtc_port, server)
 
                 # 6. RTMP (44.1 kHz AAC + H.264) -> WHEP (tests resampling + opus_bridge!)
                 rtmp_push = subprocess.Popen(
@@ -255,7 +293,114 @@ def test_rtmp_and_rtsp_to_whep():
                 stop(server)
 
 
+def test_single_udp_port_concurrent_multi_stream():
+    webrtc_tcp_port, webrtc_udp_port, api_port = free_ports_tcp_udp(3)
+    with tempfile.TemporaryDirectory(prefix="xiu-webrtc-single-udp-") as folder:
+        root = Path(folder)
+        h264_path = root / "sample.h264"
+        generate_h264_fixture(h264_path)
+
+        cfg = root / "xiu.toml"
+        cfg.write_text(
+            f"[webrtc]\nport = {webrtc_tcp_port}\nudp_port = {webrtc_udp_port}\n"
+            f"[api]\nport = {api_port}\n"
+            '[log]\nlevel = "info"\n'
+        )
+
+        whip_a_log_path = root / "whip_a.log"
+        whip_b_log_path = root / "whip_b.log"
+        with (
+            (root / "server.log").open("w+") as srv_log,
+            whip_a_log_path.open("w+") as whip_a_log,
+            whip_b_log_path.open("w+") as whip_b_log,
+        ):
+            server = subprocess.Popen(
+                [str(XIU), "-c", str(cfg)],
+                cwd=root,
+                stdout=srv_log,
+                stderr=subprocess.STDOUT,
+            )
+            whip_pubs: list[subprocess.Popen] = []
+            try:
+                wait_for_listener(webrtc_tcp_port, server)
+                wait_for_listener(api_port, server)
+                wait_for_udp_listener(webrtc_udp_port, server)
+
+                for stream_name, log_fh, log_path in (
+                    ("conc_a", whip_a_log, whip_a_log_path),
+                    ("conc_b", whip_b_log, whip_b_log_path),
+                ):
+                    url = f"http://127.0.0.1:{webrtc_tcp_port}/whip?app=live&stream={stream_name}"
+                    proc = subprocess.Popen(
+                        [str(PROBE), "whip", url, str(h264_path), "30"],
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                    )
+                    whip_pubs.append(proc)
+                    wait_for_whip_connected(proc, log_path)
+
+                time.sleep(0.5)
+
+                # Concurrently pull 4 WHEP sessions (2 per stream) over the single shared UDP port
+                whep_jobs = [
+                    (
+                        f"http://127.0.0.1:{webrtc_tcp_port}/whep?app=live&stream=conc_a",
+                        "Single-UDP concurrent WHEP #1 (live/conc_a)",
+                    ),
+                    (
+                        f"http://127.0.0.1:{webrtc_tcp_port}/whep?app=live&stream=conc_a",
+                        "Single-UDP concurrent WHEP #2 (live/conc_a)",
+                    ),
+                    (
+                        f"http://127.0.0.1:{webrtc_tcp_port}/whep?app=live&stream=conc_b",
+                        "Single-UDP concurrent WHEP #3 (live/conc_b)",
+                    ),
+                    (
+                        f"http://127.0.0.1:{webrtc_tcp_port}/whep?app=live&stream=conc_b",
+                        "Single-UDP concurrent WHEP #4 (live/conc_b)",
+                    ),
+                ]
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(run_whep_probe, url, label, 8, 15)
+                        for url, label in whep_jobs
+                    ]
+                    for fut in futures:
+                        fut.result()
+
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{api_port}/api/streams", timeout=5
+                ) as resp:
+                    payload = json.loads(resp.read().decode())
+                streams = payload["streams"]
+                by_key = {f"{s['app']}/{s['stream']}": s for s in streams}
+                for key in ("live/conc_a", "live/conc_b"):
+                    if key not in by_key:
+                        raise RuntimeError(f"missing active WebRTC stream {key} in /api/streams: {streams}")
+                    snap = by_key[key]
+                    if snap["source_protocol"] != "webrtc" or snap["in_bytes"] <= 0 or snap["out_bytes"] <= 0:
+                        raise RuntimeError(f"unexpected stream metrics for {key}: {snap}")
+                print(
+                    f"Single-UDP-port ({webrtc_udp_port}/udp) 2xWHIP + 4xWHEP concurrent isolation verified!"
+                )
+            except Exception:
+                for label, fh in (
+                    ("server", srv_log),
+                    ("whip_a", whip_a_log),
+                    ("whip_b", whip_b_log),
+                ):
+                    fh.flush()
+                    fh.seek(0)
+                    print(f"=== {label} log ===\n" + fh.read()[-3000:])
+                raise
+            finally:
+                for proc in whip_pubs:
+                    stop(proc)
+                stop(server)
+
+
 if __name__ == "__main__":
     test_whip_to_all_five_outputs()
     test_rtmp_and_rtsp_to_whep()
-    print("Window 4 WebRTC full matrix smoke passed!")
+    test_single_udp_port_concurrent_multi_stream()
+    print("WebRTC single-UDP-port & full cross-protocol matrix smoke passed!")

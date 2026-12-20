@@ -325,16 +325,23 @@ fn srt_config_validation_passphrase_bounds_and_port_conflicts() {
     // Invalid pbkeylen must be rejected at TOML parse time
     assert!(toml::from_str::<Config>("[srt]\nport = 9000\npbkeylen = 128\n").is_err());
 
-    // Port conflicts across enabled listeners (including SRT vs TCP listeners and wildcard IP overlap)
+    // Transport-aware UDP port conflicts (including wildcard vs loopback IP overlap)
     let conflict_srt_webrtc: Config =
         toml::from_str("[webrtc]\nport = 9000\n[srt]\nport = 9000\n").unwrap();
     assert!(conflict_srt_webrtc.validate().is_err());
 
-    let conflict_loopback_vs_wildcard: Config = toml::from_str(
+    let conflict_udp_loopback_vs_wildcard: Config = toml::from_str(
+        "[webrtc]\nbind = \"127.0.0.1\"\nport = 8900\nudp_port = 9000\n[srt]\nbind = \"0.0.0.0\"\nport = 9000\n",
+    )
+    .unwrap();
+    assert!(conflict_udp_loopback_vs_wildcard.validate().is_err());
+
+    // Distinct transport protocols (TCP API vs UDP SRT) on same numeric port must NOT conflict
+    let tcp_vs_udp_ok: Config = toml::from_str(
         "[api]\nbind = \"127.0.0.1\"\nport = 9000\n[srt]\nbind = \"0.0.0.0\"\nport = 9000\n",
     )
     .unwrap();
-    assert!(conflict_loopback_vs_wildcard.validate().is_err());
+    tcp_vs_udp_ok.validate().unwrap();
 
     // Disabled listener on same port must NOT trigger port conflict
     let disabled_no_conflict: Config =
@@ -1575,5 +1582,227 @@ async fn service_moq_end_to_end_web_ui_publish_play_api_snapshot_metrics_and_kic
     drop(held_subs);
     sub_sess.close(0, "done");
     pub_sess.close(0, "done");
+    svc.shutdown().await;
+}
+
+#[test]
+fn webrtc_config_udp_port_public_ips_and_transport_aware_port_conflicts() {
+    let example_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/config/examples/config.toml"
+    );
+    let example_cfg = config::load(example_path).expect("example config.toml must be valid");
+    let rtc_ex = example_cfg
+        .webrtc
+        .as_ref()
+        .expect("[webrtc] present in example");
+    assert!(rtc_ex.enabled);
+    assert_eq!(rtc_ex.port, 8900);
+    assert_eq!(rtc_ex.udp_port, None);
+    assert_eq!(rtc_ex.effective_udp_port(), 8900);
+    assert_eq!(rtc_ex.socket_addr().to_string(), "0.0.0.0:8900");
+    assert_eq!(rtc_ex.udp_socket_addr().to_string(), "0.0.0.0:8900");
+    assert!(rtc_ex.public_ips.is_empty());
+
+    // Explicit split udp_port + 1:1 NAT public_ips + TCP/UDP coexistence on same numeric port
+    let split_cfg: Config = toml::from_str(
+        r#"
+        [webrtc]
+        bind = "0.0.0.0"
+        port = 9000
+        udp_port = 18900
+        public_ips = ["203.0.113.10", "198.51.100.20"]
+
+        [srt]
+        port = 9000
+
+        [httpflv]
+        port = 18900
+        "#,
+    )
+    .unwrap();
+    split_cfg
+        .validate()
+        .expect("WebRTC TCP 9000 + UDP 18900 must coexist with SRT UDP 9000 & HTTP-FLV TCP 18900");
+    let rtc_split = split_cfg.webrtc.as_ref().unwrap();
+    assert_eq!(rtc_split.effective_udp_port(), 18900);
+    assert_eq!(rtc_split.public_ips.len(), 2);
+
+    // Invalid WebRtcConfig fields and TCP / UDP listener collisions must fail validation
+    for bad_toml in [
+        "[webrtc]\nport = 0\n",
+        "[webrtc]\nport = 8900\nudp_port = 0\n",
+        "[webrtc]\nport = 8900\npublic_ips = [\"0.0.0.0\"]\n",
+        "[webrtc]\nport = 8900\npublic_ips = [\"::\"]\n",
+        "[webrtc]\nport = 8900\npublic_ips = [\"224.0.0.1\"]\n",
+        "[webrtc]\nbind = \"0.0.0.0\"\nport = 8900\npublic_ips = [\"2001:db8::1\"]\n",
+        "[webrtc]\nport = 8900\nudp_port = 9000\n[srt]\nport = 9000\n",
+        "[webrtc]\nport = 8900\nudp_port = 4443\n[moq]\nport = 4443\n",
+        "[webrtc]\nport = 8080\nudp_port = 18900\n[httpflv]\nport = 8080\n",
+        "[webrtc]\nport = 4443\nudp_port = 18900\n[moq]\nport = 4443\nweb_ui = true\n",
+    ] {
+        let cfg: Config = toml::from_str(bad_toml).unwrap();
+        assert!(
+            cfg.validate().is_err(),
+            "expected [webrtc] validation failure for:\n{bad_toml}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn service_webrtc_dual_prebind_fail_fast_and_public_ip_candidate_advertisement() {
+    // 1. Same-port [webrtc]: occupied UDP port fails fast synchronously without leaking TCP port
+    let same_port = loop {
+        let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = t.local_addr().unwrap().port();
+        if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+            drop(t);
+            break (p, u);
+        }
+    };
+    let (occ_port, occ_udp) = same_port;
+    let cfg_occ_same_udp: Config = toml::from_str(&format!(
+        "[webrtc]\nbind = \"127.0.0.1\"\nport = {occ_port}\n"
+    ))
+    .unwrap();
+    let mut svc_occ_same_udp = Service::new(cfg_occ_same_udp);
+    assert!(
+        svc_occ_same_udp.run().await.is_err(),
+        "Service::run must fail fast when WebRTC UDP port is already bound"
+    );
+    assert!(
+        TcpListener::bind(("127.0.0.1", occ_port)).await.is_ok(),
+        "WebRTC TCP signaling socket must not leak when UDP pre-bind fails"
+    );
+    drop(occ_udp);
+
+    // 2. Split-port [webrtc]: occupied explicit udp_port fails fast without leaking TCP port
+    let probe_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = probe_tcp.local_addr().unwrap().port();
+    drop(probe_tcp);
+    let occ_split_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = occ_split_udp.local_addr().unwrap().port();
+    let cfg_occ_split_udp: Config = toml::from_str(&format!(
+        "[webrtc]\nbind = \"127.0.0.1\"\nport = {tcp_port}\nudp_port = {udp_port}\n"
+    ))
+    .unwrap();
+    let mut svc_occ_split_udp = Service::new(cfg_occ_split_udp);
+    assert!(svc_occ_split_udp.run().await.is_err());
+    assert!(
+        TcpListener::bind(("127.0.0.1", tcp_port)).await.is_ok(),
+        "WebRTC TCP signaling socket must not leak when split udp_port pre-bind fails"
+    );
+    drop(occ_split_udp);
+
+    // 3. Occupied TCP signaling port fails fast without leaking UDP media port
+    let occ_tcp = TcpListener::bind(("127.0.0.1", tcp_port)).await.unwrap();
+    let cfg_occ_tcp: Config = toml::from_str(&format!(
+        "[webrtc]\nbind = \"127.0.0.1\"\nport = {tcp_port}\nudp_port = {udp_port}\n"
+    ))
+    .unwrap();
+    let mut svc_occ_tcp = Service::new(cfg_occ_tcp);
+    assert!(svc_occ_tcp.run().await.is_err());
+    assert!(
+        UdpSocket::bind(("127.0.0.1", udp_port)).await.is_ok(),
+        "WebRTC UDP media socket must not leak when TCP signaling pre-bind fails"
+    );
+    drop(occ_tcp);
+
+    // 4. Start Service with split udp_port + public_ips and verify instant WHIP 201 SDP candidates
+    let api_port = loop {
+        let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = t.local_addr().unwrap().port();
+        drop(t);
+        if p != tcp_port && p != udp_port {
+            break p;
+        }
+    };
+    let token = "window3-webrtc-token";
+    let cfg_live: Config = toml::from_str(&format!(
+        r#"
+        [webrtc]
+        bind = "127.0.0.1"
+        port = {tcp_port}
+        udp_port = {udp_port}
+        public_ips = ["203.0.113.10"]
+
+        [api]
+        bind = "127.0.0.1"
+        port = {api_port}
+        token = "{token}"
+        "#
+    ))
+    .unwrap();
+    let mut svc = Service::new(cfg_live);
+    svc.run()
+        .await
+        .expect("Service with split-port WebRTC + API must start");
+
+    assert!(
+        UdpSocket::bind(("127.0.0.1", udp_port)).await.is_err(),
+        "WebRTC single UDP media socket must remain actively bound while Service is running"
+    );
+
+    let offer_sdp = concat!(
+        "v=0\r\n",
+        "o=- 42 2 IN IP4 127.0.0.1\r\n",
+        "s=-\r\n",
+        "t=0 0\r\n",
+        "a=group:BUNDLE 0 1\r\n",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:0\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:app1\r\n",
+        "a=ice-pwd:apppassword12345678901234\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:111 opus/48000/2\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n",
+        "c=IN IP4 0.0.0.0\r\n",
+        "a=mid:1\r\n",
+        "a=sendonly\r\n",
+        "a=rtcp-mux\r\n",
+        "a=ice-ufrag:app1\r\n",
+        "a=ice-pwd:apppassword12345678901234\r\n",
+        "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n",
+        "a=setup:actpass\r\n",
+        "a=rtpmap:102 H264/90000\r\n",
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n",
+    );
+    let mut sock = TcpStream::connect(("127.0.0.1", tcp_port)).await.unwrap();
+    let req = format!(
+        "POST /whip?app=live&stream=rtc_cam HTTP/1.1\r\nHost: 127.0.0.1:{tcp_port}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer_sdp}",
+        offer_sdp.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&raw);
+    let (head, answer_sdp) = resp_text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 201"),
+        "expected 201 Created, got: {head}"
+    );
+    assert!(
+        answer_sdp.contains(&format!("127.0.0.1 {udp_port} typ host")),
+        "SDP Answer must advertise loopback Host Candidate on split udp_port {udp_port}:\n{answer_sdp}"
+    );
+    assert!(
+        answer_sdp.contains(&format!("203.0.113.10 {udp_port} typ host")),
+        "SDP Answer must advertise configured public_ips Host Candidate on udp_port {udp_port}:\n{answer_sdp}"
+    );
+
+    let (st_kick, _) = http_request(
+        api_port,
+        "DELETE",
+        "/api/streams/live/rtc_cam",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(st_kick, 200);
+
     svc.shutdown().await;
 }

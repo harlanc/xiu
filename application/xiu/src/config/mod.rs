@@ -144,6 +144,8 @@ impl Config {
                 enabled: true,
                 bind: default_bind_any(),
                 port,
+                udp_port: None,
+                public_ips: Vec::new(),
                 auth: None,
             }),
             srt: srt_port.filter(|&p| p > 0).map(|port| SrtConfig {
@@ -212,59 +214,88 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut bound_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
-        let mut check = |name: &'static str,
-                         enabled: bool,
-                         bind: IpAddr,
-                         port: u16|
+        let mut tcp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
+        let mut udp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(4);
+        let check_port = |proto: &'static str,
+                          listeners: &mut Vec<(&'static str, IpAddr, u16)>,
+                          name: &'static str,
+                          enabled: bool,
+                          bind: IpAddr,
+                          port: u16|
          -> Result<(), ConfigError> {
             if enabled {
                 if port == 0 {
                     return Err(ConfigError::Invalid(format!("{name}.port must be > 0")));
                 }
-                for &(prev_name, prev_bind, prev_port) in &bound_listeners {
+                for &(prev_name, prev_bind, prev_port) in listeners.iter() {
                     if prev_port == port && ips_overlap(prev_bind, bind) {
                         return Err(ConfigError::Invalid(format!(
-                                "port conflict on port {port} between '{prev_name}' ({prev_bind}:{prev_port}) and '{name}' ({bind}:{port})"
-                            )));
+                            "{proto} port conflict on port {port} between '{prev_name}' ({prev_bind}:{prev_port}) and '{name}' ({bind}:{port})"
+                        )));
                     }
                 }
-                bound_listeners.push((name, bind, port));
+                listeners.push((name, bind, port));
             }
             Ok(())
         };
 
         if let Some(c) = &self.rtmp {
-            check("rtmp", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "rtmp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.rtsp {
-            check("rtsp", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "rtsp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.webrtc {
-            check("webrtc", c.enabled, c.bind, c.port)?;
+            c.validate()?;
+            check_port(
+                "TCP",
+                &mut tcp_listeners,
+                "webrtc",
+                c.enabled,
+                c.bind,
+                c.port,
+            )?;
+            check_port(
+                "UDP",
+                &mut udp_listeners,
+                "webrtc",
+                c.enabled,
+                c.bind,
+                c.effective_udp_port(),
+            )?;
         }
         if let Some(c) = &self.srt {
             c.to_protocol_config()
                 .validate()
                 .map_err(|e| ConfigError::Invalid(format!("srt: {e}")))?;
-            check("srt", c.enabled, c.bind, c.port)?;
+            check_port("UDP", &mut udp_listeners, "srt", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.moq {
             c.validate()?;
-            check("moq", c.enabled, c.bind, c.port)?;
+            check_port("UDP", &mut udp_listeners, "moq", c.enabled, c.bind, c.port)?;
+            if c.web_ui {
+                check_port("TCP", &mut tcp_listeners, "moq", c.enabled, c.bind, c.port)?;
+            }
         }
         if let Some(c) = &self.httpflv {
-            check("httpflv", c.enabled, c.bind, c.port)?;
+            check_port(
+                "TCP",
+                &mut tcp_listeners,
+                "httpflv",
+                c.enabled,
+                c.bind,
+                c.port,
+            )?;
         }
         if let Some(c) = &self.hls {
             c.validate()?;
-            check("hls", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "hls", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.api {
-            check("api", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "api", c.enabled, c.bind, c.port)?;
         }
 
-        if bound_listeners.is_empty() {
+        if tcp_listeners.is_empty() && udp_listeners.is_empty() {
             return Err(ConfigError::Invalid(
                 "at least one listener must be enabled".to_owned(),
             ));
@@ -339,12 +370,49 @@ pub struct WebRtcConfig {
     pub bind: IpAddr,
     #[serde(default = "default_webrtc_port")]
     pub port: u16,
+    pub udp_port: Option<u16>,
+    #[serde(default)]
+    pub public_ips: Vec<IpAddr>,
     pub auth: Option<AuthConfig>,
 }
 
 impl WebRtcConfig {
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
+    }
+
+    pub fn effective_udp_port(&self) -> u16 {
+        self.udp_port.unwrap_or(self.port)
+    }
+
+    pub fn udp_socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.effective_udp_port())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.port == 0 {
+            return Err(ConfigError::Invalid("webrtc.port must be > 0".to_owned()));
+        }
+        if self.udp_port == Some(0) {
+            return Err(ConfigError::Invalid(
+                "webrtc.udp_port must be > 0".to_owned(),
+            ));
+        }
+        for &ip in &self.public_ips {
+            if ip.is_unspecified() || ip.is_multicast() {
+                return Err(ConfigError::Invalid(format!(
+                    "webrtc.public_ips contains invalid host candidate IP: {ip}"
+                )));
+            }
+            if self.bind.is_ipv4() && matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "webrtc.public_ips cannot contain IPv6 address {ip} when webrtc.bind ({}) is IPv4",
+                    self.bind
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

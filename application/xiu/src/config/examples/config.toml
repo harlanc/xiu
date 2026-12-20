@@ -15,7 +15,9 @@ port = 5544
 [webrtc]
 enabled = true
 bind = "0.0.0.0"
-port = 8900
+port = 8900              # HTTP signaling (/whip, /whep) & built-in browser publish/play Web UI (TCP)
+# udp_port = 8900        # Optional single multiplexed WebRTC media UDP port (defaults to `port`, i.e. 8900/udp)
+# public_ips = ["203.0.113.10"] # Optional 1:1 NAT public IP(s) advertised as ICE Host Candidates
 
 [srt]
 enabled = true
