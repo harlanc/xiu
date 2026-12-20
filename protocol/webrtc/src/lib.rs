@@ -1,39 +1,273 @@
 pub mod errors;
-pub mod rtp;
 pub mod session;
+pub mod udp_mux;
 pub mod web_ui;
 pub mod webrtc;
 pub mod whep;
 pub mod whip;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use ::webrtc::api::interceptor_registry::register_default_interceptors;
-use ::webrtc::api::media_engine::{
+use parking_lot::RwLock;
+use rtc::crypto::{RTCCrypto, RTCCryptoProvider, SignatureScheme};
+use rtc::dtls::cipher_suite::CipherSuiteId;
+use rtc::ice::mdns::MulticastDnsMode;
+use rtc::interceptor::Registry;
+use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::media_engine::{
     MediaEngine, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MIME_TYPE_PCMA, MIME_TYPE_PCMU,
 };
-use ::webrtc::api::setting_engine::SettingEngine;
-use ::webrtc::api::{APIBuilder, API};
-use ::webrtc::dtls_transport::dtls_role::DTLSRole;
-use ::webrtc::interceptor::registry::Registry;
-use ::webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use ::webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::{
+    CandidateConfig, CandidateHostConfig, RTCDtlsRole, RTCIceCandidate, RTCIceCandidateInit,
 };
-use ::webrtc::rtp_transceiver::RTCPFeedback;
+use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind,
+};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use xiu_core::media::VideoCodec;
 
 use crate::errors::WebRTCError;
+use crate::udp_mux::{InboundDatagram, SessionMuxHandle, UdpMuxRouter};
 
 pub const MIME_TYPE_AV1: &str = "video/AV1";
 
-/// Explicitly installs the `ring` CryptoProvider for `rustls` 0.23 so WebRTC DTLS never panics
-/// when workspace dependencies unify both `ring` and `aws-lc-rs`.
-pub fn install_default_crypto_provider() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+#[derive(Debug, Clone)]
+pub struct WebRtcServerConfig {
+    pub tcp_addr: SocketAddr,
+    pub udp_addr: SocketAddr,
+    pub public_ips: Vec<IpAddr>,
+}
+
+impl WebRtcServerConfig {
+    pub fn single_port(addr: SocketAddr) -> Self {
+        Self {
+            tcp_addr: addr,
+            udp_addr: addr,
+            public_ips: Vec::new(),
+        }
+    }
+
+    pub fn with_udp_addr(mut self, udp_addr: SocketAddr) -> Self {
+        self.udp_addr = udp_addr;
+        self
+    }
+
+    pub fn with_public_ips(mut self, public_ips: Vec<IpAddr>) -> Self {
+        self.public_ips = public_ips;
+        self
+    }
+}
+
+/// Shared server-wide resources reused across all WHIP/WHEP sessions:
+/// - Single `UdpMuxRouter` bound to the WebRTC UDP media port;
+/// - Pre-generated ECDSA P-256 `RTCCertificate` (eliminating per-session keygen overhead);
+/// - Unified `ring` `RTCCryptoProvider`.
+pub struct SharedWebRtcContext {
+    mux: Arc<UdpMuxRouter>,
+    crypto: Arc<dyn RTCCryptoProvider>,
+    certificate: RwLock<RTCCertificate>,
+}
+
+impl SharedWebRtcContext {
+    pub fn new(udp_socket: Arc<UdpSocket>, public_ips: Vec<IpAddr>) -> io::Result<Arc<Self>> {
+        let crypto = rtc::crypto::default_provider()
+            .map_err(|e| io::Error::other(format!("rtc crypto provider error: {e}")))?;
+        let cert = generate_ecdsa_certificate(crypto.crypto())
+            .map_err(|e| io::Error::other(format!("webrtc ecdsa certificate error: {e}")))?;
+        let mux = UdpMuxRouter::new(udp_socket, public_ips, Arc::clone(&crypto))?;
+        Ok(Arc::new(Self {
+            mux,
+            crypto,
+            certificate: RwLock::new(cert),
+        }))
+    }
+
+    #[inline]
+    pub fn mux(&self) -> &Arc<UdpMuxRouter> {
+        &self.mux
+    }
+
+    pub fn valid_certificate(&self) -> Result<RTCCertificate, WebRTCError> {
+        let now = SystemTime::now();
+        {
+            let guard = self.certificate.read();
+            if guard.expires.duration_since(now).unwrap_or(Duration::ZERO)
+                >= Duration::from_secs(3600)
+            {
+                return Ok(guard.clone());
+            }
+        }
+        let mut guard = self.certificate.write();
+        if guard.expires.duration_since(now).unwrap_or(Duration::ZERO) < Duration::from_secs(3600) {
+            *guard = generate_ecdsa_certificate(self.crypto.crypto())?;
+        }
+        Ok(guard.clone())
+    }
+
+    pub(crate) fn build_peer_connection(
+        &self,
+        offer: &RTCSessionDescription,
+        whep_video_codec: Option<VideoCodec>,
+        now: Instant,
+    ) -> Result<RTCPeerConnection, WebRTCError> {
+        let (mut media_engine, answering_role) =
+            build_media_engine_for_offer(offer, whep_video_codec)?;
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+
+        let setting_engine = SettingEngineBuilder::new()
+            .with_crypto_provider(Arc::clone(&self.crypto))
+            .with_lite(true)
+            .with_include_loopback_candidate(true)
+            .with_answering_dtls_role(answering_role)
+            .with_dtls_cipher_suites(ecdsa_dtls_cipher_suites())
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .build();
+
+        let config = RTCConfigurationBuilder::new()
+            .with_certificates(vec![self.valid_certificate()?])
+            .build();
+
+        Ok(RTCPeerConnectionBuilder::new()
+            .with_configuration(config)
+            .with_media_engine(media_engine)
+            .with_setting_engine(setting_engine)
+            .with_interceptor_registry(registry)
+            .build(now)?)
+    }
+
+    /// Injects local Host Candidates + end-of-gathering sentinel, creates and applies the SDP
+    /// Answer synchronously (`< 1ms`), and registers `(local_ufrag, local_pwd)` in `UdpMuxRouter`
+    /// BEFORE the HTTP `201 Created` response is sent.
+    pub(crate) fn finalize_answer_and_register_mux(
+        &self,
+        pc: &mut RTCPeerConnection,
+        signaling_local_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Result<
+        (
+            RTCSessionDescription,
+            SessionMuxHandle,
+            mpsc::Receiver<InboundDatagram>,
+        ),
+        WebRTCError,
+    > {
+        let candidates = self.mux.host_candidates_for(signaling_local_ip);
+        inject_host_candidates(pc, &candidates)?;
+        let answer = pc.create_answer(None)?;
+        pc.set_local_description(now, answer)?;
+        pc.add_local_candidate(RTCIceCandidateInit::default())?;
+
+        let local_desc = pc
+            .local_description()
+            .ok_or(WebRTCError::MissingLocalDescription)?;
+        let (ufrag, pwd) = extract_ice_credentials(&local_desc)?;
+        let (mux_handle, udp_rx) = self.mux.register_session(ufrag, pwd, candidates)?;
+        Ok((local_desc, mux_handle, udp_rx))
+    }
+}
+
+pub fn generate_ecdsa_certificate(crypto: &dyn RTCCrypto) -> Result<RTCCertificate, WebRTCError> {
+    let params = CertificateParams::new(vec!["xiu.webrtc.local".to_owned()])
+        .map_err(|e| WebRTCError::Rtc(rtc::shared::error::Error::Other(e.to_string())))?;
+    Ok(RTCCertificate::generate(
+        crypto,
+        SignatureScheme::EcdsaP256Sha256,
+        params,
+    )?)
+}
+
+pub fn ecdsa_dtls_cipher_suites() -> Vec<CipherSuiteId> {
+    vec![
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha,
+    ]
+}
+
+pub fn inject_host_candidates(
+    pc: &mut RTCPeerConnection,
+    candidates: &[SocketAddr],
+) -> Result<(), WebRTCError> {
+    for &addr in candidates {
+        let host = CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "udp".to_owned(),
+                address: addr.ip().to_string(),
+                port: addr.port(),
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?;
+        let init = RTCIceCandidate::from(&host).to_json()?;
+        pc.add_local_candidate(init)?;
+    }
+    pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    Ok(())
+}
+
+pub fn extract_ice_credentials(
+    desc: &RTCSessionDescription,
+) -> Result<(String, String), WebRTCError> {
+    let parsed = desc.unmarshal()?;
+    let mut ufrag = None;
+    let mut pwd = None;
+
+    for attr in &parsed.attributes {
+        if ufrag.is_none() && attr.key.eq_ignore_ascii_case("ice-ufrag") {
+            ufrag = attr
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        } else if pwd.is_none() && attr.key.eq_ignore_ascii_case("ice-pwd") {
+            pwd = attr
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    for md in &parsed.media_descriptions {
+        for attr in &md.attributes {
+            if ufrag.is_none() && attr.key.eq_ignore_ascii_case("ice-ufrag") {
+                ufrag = attr
+                    .value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            } else if pwd.is_none() && attr.key.eq_ignore_ascii_case("ice-pwd") {
+                pwd = attr
+                    .value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        if ufrag.is_some() && pwd.is_some() {
+            break;
+        }
+    }
+
+    match (ufrag, pwd) {
+        (Some(u), Some(p)) => Ok((u, p)),
+        _ => Err(WebRTCError::MissingLocalDescription),
+    }
 }
 
 const SUPPORTED_H264_PROFILES: &[(u8, &str)] = &[
@@ -108,37 +342,18 @@ const SUPPORTED_H264_PROFILES: &[(u8, &str)] = &[
     ),
 ];
 
-const DYNAMIC_H264_FALLBACK_PTS: &[u8] = &[96, 97, 98, 99, 100, 101, 112, 113, 114, 115, 117, 122, 124];
+const DYNAMIC_FALLBACK_PTS: &[u8] = &[96, 97, 98, 99, 100, 101, 112, 113, 114, 115, 117, 122, 124];
 
-/// Builds a `webrtc-rs` API configured for WHIP/WHEP compatibility:
-/// - Enables loopback (`127.0.0.1`) host ICE candidates for local OBS / browser workflows.
-/// - Sets RFC 5763 answering DTLS role (`passive` unless remote explicitly offered `passive`).
-/// - Registers only codecs xiu actually handles (H.264, H.265/HEVC, Opus, PCMU, PCMA) so browser
-///   offers listing VP8/VP9/AV1 ahead of H.264 negotiate H.264/H.265 instead of unsupported codecs.
-/// - Dynamically registers any custom H.264 `fmtp` lines present in the incoming SDP offer so
-///   browser / OBS encoders are never rejected with `m=video 0`.
-pub(crate) fn build_webrtc_api(offer: &RTCSessionDescription) -> Result<API, WebRTCError> {
-    build_webrtc_api_with_hint(offer, None)
-}
-
-pub(crate) fn build_webrtc_api_for_whep(
-    offer: &RTCSessionDescription,
-    video_codec: Option<VideoCodec>,
-) -> Result<API, WebRTCError> {
-    build_webrtc_api_with_hint(offer, video_codec)
-}
-
-fn build_webrtc_api_with_hint(
+fn build_media_engine_for_offer(
     offer: &RTCSessionDescription,
     whep_video_codec: Option<VideoCodec>,
-) -> Result<API, WebRTCError> {
-    install_default_crypto_provider();
-
+) -> Result<(MediaEngine, RTCDtlsRole), WebRTCError> {
     let mut media_engine = MediaEngine::default();
+    let mut used_pts: HashSet<u8> = HashSet::new();
 
-    for codec in [
+    media_engine.register_codec(
         RTCRtpCodecParameters {
-            capability: RTCRtpCodecCapability {
+            rtp_codec: RTCRtpCodec {
                 mime_type: MIME_TYPE_OPUS.to_owned(),
                 clock_rate: 48_000,
                 channels: 2,
@@ -146,32 +361,28 @@ fn build_webrtc_api_with_hint(
                 rtcp_feedback: Vec::new(),
             },
             payload_type: 111,
-            ..Default::default()
         },
-        RTCRtpCodecParameters {
-            capability: RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_PCMU.to_owned(),
-                clock_rate: 8_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: Vec::new(),
-            },
-            payload_type: 0,
-            ..Default::default()
-        },
-        RTCRtpCodecParameters {
-            capability: RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_PCMA.to_owned(),
-                clock_rate: 8_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: Vec::new(),
-            },
-            payload_type: 8,
-            ..Default::default()
-        },
-    ] {
-        media_engine.register_codec(codec, RTPCodecType::Audio)?;
+        RtpCodecKind::Audio,
+    )?;
+    used_pts.insert(111);
+
+    if whep_video_codec.is_none() {
+        for (pt, mime) in [(0u8, MIME_TYPE_PCMU), (8u8, MIME_TYPE_PCMA)] {
+            media_engine.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: mime.to_owned(),
+                        clock_rate: 8_000,
+                        channels: 0,
+                        sdp_fmtp_line: String::new(),
+                        rtcp_feedback: Vec::new(),
+                    },
+                    payload_type: pt,
+                },
+                RtpCodecKind::Audio,
+            )?;
+            used_pts.insert(pt);
+        }
     }
 
     let video_rtcp_feedback = vec![
@@ -193,59 +404,76 @@ fn build_webrtc_api_with_hint(
         },
     ];
 
-    for &(pt, fmtp) in SUPPORTED_H264_PROFILES {
-        media_engine.register_codec(
-            RTCRtpCodecParameters {
-                capability: RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_H264.to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: fmtp.to_owned(),
-                    rtcp_feedback: video_rtcp_feedback.clone(),
+    let register_h264 = matches!(whep_video_codec, None | Some(VideoCodec::H264));
+    let register_hevc = matches!(whep_video_codec, None | Some(VideoCodec::H265));
+
+    if register_h264 {
+        for &(pt, fmtp) in SUPPORTED_H264_PROFILES {
+            media_engine.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: video_rtcp_feedback.clone(),
+                    },
+                    payload_type: pt,
                 },
-                payload_type: pt,
-                ..Default::default()
-            },
-            RTPCodecType::Video,
-        )?;
+                RtpCodecKind::Video,
+            )?;
+            used_pts.insert(pt);
+        }
     }
 
-    media_engine.register_codec(
-        RTCRtpCodecParameters {
-            capability: RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_HEVC.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: video_rtcp_feedback.clone(),
+    if register_hevc {
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_HEVC.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: video_rtcp_feedback.clone(),
+                },
+                payload_type: 126,
             },
-            payload_type: 126,
-            ..Default::default()
-        },
-        RTPCodecType::Video,
-    )?;
+            RtpCodecKind::Video,
+        )?;
+        used_pts.insert(126);
+    }
 
-    let mut answering_role = DTLSRole::Server;
-    if let Ok(parsed) = offer.unmarshal() {
-        let mut seen_fmtps: HashSet<String> = SUPPORTED_H264_PROFILES
+    let mut answering_role = RTCDtlsRole::Server;
+    let parsed_opt = offer.unmarshal().ok();
+
+    if let Some(parsed) = parsed_opt {
+        for attr in &parsed.attributes {
+            if attr.key == "setup" && attr.value.as_deref() == Some("passive") {
+                answering_role = RTCDtlsRole::Client;
+            }
+        }
+
+        let mut seen_h264_fmtps: HashSet<String> = SUPPORTED_H264_PROFILES
             .iter()
             .map(|(_, f)| (*f).to_ascii_lowercase())
             .collect();
-        let mut next_pt_idx = 0usize;
+        let mut seen_hevc_fmtps: HashSet<String> = HashSet::from([String::new()]);
 
         for md in &parsed.media_descriptions {
             for attr in &md.attributes {
                 if attr.key == "setup" && attr.value.as_deref() == Some("passive") {
-                    answering_role = DTLSRole::Client;
+                    answering_role = RTCDtlsRole::Client;
                 }
             }
             if !md.media_name.media.eq_ignore_ascii_case("video") {
                 continue;
             }
-            let mut pt_to_codec: std::collections::HashMap<&str, String> =
-                std::collections::HashMap::new();
+
+            let mut pt_to_codec: HashMap<&str, String> = HashMap::new();
             let mut h264_pts: HashSet<&str> = HashSet::new();
+            let mut hevc_pts: HashSet<&str> = HashSet::new();
             let mut av1_pts: Vec<(u8, String)> = Vec::new();
+
             for attr in &md.attributes {
                 if attr.key.eq_ignore_ascii_case("rtpmap") {
                     if let Some(val) = &attr.value {
@@ -254,6 +482,10 @@ fn build_webrtc_api_with_hint(
                             pt_to_codec.insert(pt.trim(), codec_lower.clone());
                             if codec_lower.starts_with("h264/") {
                                 h264_pts.insert(pt.trim());
+                            } else if codec_lower.starts_with("h265/")
+                                || codec_lower.starts_with("hevc/")
+                            {
+                                hevc_pts.insert(pt.trim());
                             } else if codec_lower.starts_with("av1/") {
                                 if let Ok(pt_num) = pt.trim().parse::<u8>() {
                                     av1_pts.push((pt_num, String::new()));
@@ -263,56 +495,7 @@ fn build_webrtc_api_with_hint(
                     }
                 }
             }
-            for attr in &md.attributes {
-                if !attr.key.eq_ignore_ascii_case("fmtp") {
-                    continue;
-                }
-                let Some(val) = &attr.value else {
-                    continue;
-                };
-                let Some((pt, fmtp_line)) = val.split_once(char::is_whitespace) else {
-                    continue;
-                };
-                if let Ok(pt_num) = pt.trim().parse::<u8>() {
-                    for (apt, afmtp) in &mut av1_pts {
-                        if *apt == pt_num {
-                            *afmtp = fmtp_line.trim().to_owned();
-                        }
-                    }
-                }
-                if !h264_pts.contains(pt.trim()) {
-                    continue;
-                }
-                let fmtp_trimmed = fmtp_line.trim();
-                let key = fmtp_trimmed.to_ascii_lowercase();
-                if !fmtp_trimmed.is_empty()
-                    && seen_fmtps.insert(key)
-                    && next_pt_idx < DYNAMIC_H264_FALLBACK_PTS.len()
-                {
-                    let dyn_pt = DYNAMIC_H264_FALLBACK_PTS[next_pt_idx];
-                    next_pt_idx += 1;
-                    media_engine.register_codec(
-                        RTCRtpCodecParameters {
-                            capability: RTCRtpCodecCapability {
-                                mime_type: MIME_TYPE_H264.to_owned(),
-                                clock_rate: 90_000,
-                                channels: 0,
-                                sdp_fmtp_line: fmtp_trimmed.to_owned(),
-                                rtcp_feedback: video_rtcp_feedback.clone(),
-                            },
-                            payload_type: dyn_pt,
-                            ..Default::default()
-                        },
-                        RTPCodecType::Video,
-                    )?;
-                }
-            }
 
-            // Decide whether to register AV1 on this PeerConnection:
-            // - WHEP: register whenever the source stream is AV1;
-            // - WHIP: register only when AV1 is explicitly the #1 preferred video codec in the offer
-            //   (e.g. OBS AV1 WHIP or `setCodecPreferences([AV1])`) OR when neither H.264 nor H.265 is offered,
-            //   preserving H.264 negotiation for default Chrome multi-codec offers (`[VP8, VP9, AV1, H264]`).
             let ordered_primary_codecs: Vec<&str> = md
                 .media_name
                 .formats
@@ -333,14 +516,88 @@ fn build_webrtc_api_with_hint(
                 Some(_) => false,
                 None => !av1_pts.is_empty() && (first_is_av1 || !has_h264_or_hevc),
             };
+
+            if enable_av1 {
+                for &(pt_num, _) in &av1_pts {
+                    used_pts.insert(pt_num);
+                }
+            }
+
+            for attr in &md.attributes {
+                if !attr.key.eq_ignore_ascii_case("fmtp") {
+                    continue;
+                }
+                let Some(val) = &attr.value else {
+                    continue;
+                };
+                let Some((pt, fmtp_line)) = val.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let fmtp_trimmed = fmtp_line.trim();
+                if let Ok(pt_num) = pt.trim().parse::<u8>() {
+                    for (apt, afmtp) in &mut av1_pts {
+                        if *apt == pt_num {
+                            *afmtp = fmtp_trimmed.to_owned();
+                        }
+                    }
+                }
+                if register_h264 && h264_pts.contains(pt.trim()) && !fmtp_trimmed.is_empty() {
+                    let key = fmtp_trimmed.to_ascii_lowercase();
+                    if seen_h264_fmtps.insert(key) {
+                        if let Some(&dyn_pt) =
+                            DYNAMIC_FALLBACK_PTS.iter().find(|p| !used_pts.contains(p))
+                        {
+                            used_pts.insert(dyn_pt);
+                            media_engine.register_codec(
+                                RTCRtpCodecParameters {
+                                    rtp_codec: RTCRtpCodec {
+                                        mime_type: MIME_TYPE_H264.to_owned(),
+                                        clock_rate: 90_000,
+                                        channels: 0,
+                                        sdp_fmtp_line: fmtp_trimmed.to_owned(),
+                                        rtcp_feedback: video_rtcp_feedback.clone(),
+                                    },
+                                    payload_type: dyn_pt,
+                                },
+                                RtpCodecKind::Video,
+                            )?;
+                        }
+                    }
+                } else if register_hevc && hevc_pts.contains(pt.trim()) && !fmtp_trimmed.is_empty()
+                {
+                    let key = fmtp_trimmed.to_ascii_lowercase();
+                    if seen_hevc_fmtps.insert(key) {
+                        if let Some(&dyn_pt) =
+                            DYNAMIC_FALLBACK_PTS.iter().find(|p| !used_pts.contains(p))
+                        {
+                            used_pts.insert(dyn_pt);
+                            media_engine.register_codec(
+                                RTCRtpCodecParameters {
+                                    rtp_codec: RTCRtpCodec {
+                                        mime_type: MIME_TYPE_HEVC.to_owned(),
+                                        clock_rate: 90_000,
+                                        channels: 0,
+                                        sdp_fmtp_line: fmtp_trimmed.to_owned(),
+                                        rtcp_feedback: video_rtcp_feedback.clone(),
+                                    },
+                                    payload_type: dyn_pt,
+                                },
+                                RtpCodecKind::Video,
+                            )?;
+                        }
+                    }
+                }
+            }
+
             if enable_av1 {
                 if av1_pts.is_empty() {
-                    av1_pts.push((45, String::new()));
+                    let fallback_pt = if used_pts.contains(&45) { 49 } else { 45 };
+                    av1_pts.push((fallback_pt, String::new()));
                 }
                 for (pt_num, fmtp_str) in av1_pts {
                     media_engine.register_codec(
                         RTCRtpCodecParameters {
-                            capability: RTCRtpCodecCapability {
+                            rtp_codec: RTCRtpCodec {
                                 mime_type: MIME_TYPE_AV1.to_owned(),
                                 clock_rate: 90_000,
                                 channels: 0,
@@ -348,23 +605,13 @@ fn build_webrtc_api_with_hint(
                                 rtcp_feedback: video_rtcp_feedback.clone(),
                             },
                             payload_type: pt_num,
-                            ..Default::default()
                         },
-                        RTPCodecType::Video,
+                        RtpCodecKind::Video,
                     )?;
                 }
             }
         }
     }
 
-    let mut setting_engine = SettingEngine::default();
-    setting_engine.set_include_loopback_candidate(true);
-    let _ = setting_engine.set_answering_dtls_role(answering_role);
-
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
-    Ok(APIBuilder::new()
-        .with_media_engine(media_engine)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(setting_engine)
-        .build())
+    Ok((media_engine, answering_role))
 }
