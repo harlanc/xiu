@@ -11,5 +11,5 @@ edition = "2021"
 [dependencies]
 byteorder = { workspace = true }
 bytes = { workspace = true }
-log = { workspace = true }
 rand = { workspace = true }
+tracing = { workspace = true }

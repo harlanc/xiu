@@ -16,7 +16,6 @@ audio-transcode = ["xiu-codec/audio-transcode"]
 base64 = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
-log = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 rtc = { workspace = true }
@@ -31,6 +30,7 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
 ] }
+tracing = { workspace = true }
 
 commonlib = { workspace = true }
 xiu-codec = { workspace = true }

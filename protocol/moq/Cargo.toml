@@ -22,7 +22,6 @@ commonlib = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true }
 http = { workspace = true }
-log = { workspace = true }
 parking_lot = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
@@ -35,6 +34,7 @@ smallvec = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
 url = { workspace = true }
 
 xiu-codec = { workspace = true }
@@ -43,4 +43,4 @@ xiu-core = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-env_logger = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -5,8 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use commonlib::auth::{Auth, SecretCarrier};
+use commonlib::trace::TraceId;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, Notify};
+use tracing::Instrument;
 use xiu_core::hub::{Hub, HubError};
 use xiu_core::ring::LagPolicy;
 
@@ -91,7 +93,7 @@ impl SrtServer {
     ) -> Result<(), SrtError> {
         config.validate()?;
         let local_addr = socket.local_addr()?;
-        log::info!("SRT server listening on srt://{local_addr}");
+        tracing::info!("SRT server listening on srt://{local_addr}");
 
         let socket = Arc::new(socket);
         let listener_sockid = random_socket_id(0);
@@ -147,7 +149,7 @@ impl SrtServer {
                 Ok(v) => v,
                 Err(err) => {
                     // Transient UDP ICMP errors on loopback/WAN must not crash the shared listener.
-                    log::debug!("SRT recv_from transient error: {err}");
+                    tracing::debug!("SRT recv_from transient error: {err}");
                     continue;
                 }
             };
@@ -302,37 +304,97 @@ fn spawn_admitted_session(
     closed_sock_tx: mpsc::UnboundedSender<u32>,
     admission_tx: mpsc::UnboundedSender<AdmissionEvent>,
 ) {
-    tokio::spawn(async move {
-        let peer_addr = verified.peer_addr;
-        let peer_str = peer_addr.to_string();
-        let caller_sockid = verified.req_info.socket_id;
-        let stream_key = verified.stream_id.key.clone();
-        let mode = verified.stream_id.mode;
+    let peer_addr = verified.peer_addr;
+    let caller_sockid = verified.req_info.socket_id;
+    let stream_key = verified.stream_id.key.clone();
+    let session_span = tracing::info_span!(
+        "session",
+        trace_id = %TraceId::next(),
+        proto = "srt",
+        peer = %peer_addr,
+        sockid = %caller_sockid,
+        stream = %stream_key,
+        gen = tracing::field::Empty,
+    );
 
-        match mode {
-            SrtStreamMode::Publish => {
-                let pub_res = hub
-                    .publish(
-                        stream_key.clone(),
-                        "srt",
-                        config.ring_capacity,
-                        Some(&peer_str),
-                    )
-                    .await;
+    tokio::spawn(
+        async move {
+            let peer_str = peer_addr.to_string();
+            let mode = verified.stream_id.mode;
 
-                let guard = match pub_res {
-                    Ok(g) => g,
-                    Err(err) => {
-                        let reason = match err {
-                            HubError::AlreadyPublished(_) => ServerRejectReason::Conflict,
-                            HubError::AdmissionDenied(_) => ServerRejectReason::Forbidden,
-                        };
+            match mode {
+                SrtStreamMode::Publish => {
+                    let pub_res = hub
+                        .publish(
+                            stream_key.clone(),
+                            "srt",
+                            config.ring_capacity,
+                            Some(&peer_str),
+                        )
+                        .await;
+
+                    let guard = match pub_res {
+                        Ok(g) => g,
+                        Err(err) => {
+                            let reason = match err {
+                                HubError::AlreadyPublished(_) => ServerRejectReason::Conflict,
+                                HubError::AdmissionDenied(_) => ServerRejectReason::Forbidden,
+                            };
+                            let ts_us = server_epoch.elapsed().as_micros() as u32;
+                            let rej = hs_listener.build_rejection(
+                                &verified.req_info,
+                                peer_addr,
+                                ts_us,
+                                reason.into(),
+                            );
+                            let _ = socket.send_to(&rej.to_bytes(), peer_addr).await;
+                            let _ = admission_tx.send(AdmissionEvent::Rejected {
+                                peer_addr,
+                                caller_sockid,
+                                local_sockid,
+                            });
+                            return;
+                        }
+                    };
+                    tracing::Span::current().record("gen", guard.stream.generation);
+
+                    let ts_us = server_epoch.elapsed().as_micros() as u32;
+                    let (conc_rsp, session) = verified.accept(local_sockid, ts_us);
+                    let rsp_bytes = conc_rsp.to_bytes();
+                    let _ = socket.send_to(&rsp_bytes, peer_addr).await;
+                    let _ = admission_tx.send(AdmissionEvent::Accepted {
+                        peer_addr,
+                        caller_sockid,
+                        local_sockid,
+                        rsp_bytes,
+                    });
+
+                    let conn = SrtConnection::spawn(
+                        socket,
+                        session,
+                        config.passphrase.clone(),
+                        inbound_rx,
+                        close_notify,
+                        Some(closed_sock_tx),
+                    );
+                    if let Err(err) = SrtPublisher::run(conn, guard).await {
+                        tracing::debug!("SRT publisher {stream_key} ({peer_addr}) finished: {err}");
+                    }
+                }
+                SrtStreamMode::Play => {
+                    let policy = LagPolicy::LiveSmooth {
+                        initial_gops: config.initial_gops.max(1),
+                    };
+                    let Some((stream, reader)) = hub
+                        .subscribe_or_pull(&stream_key, policy, PULL_SUBSCRIBE_WAIT)
+                        .await
+                    else {
                         let ts_us = server_epoch.elapsed().as_micros() as u32;
                         let rej = hs_listener.build_rejection(
                             &verified.req_info,
                             peer_addr,
                             ts_us,
-                            reason.into(),
+                            ServerRejectReason::NotFound.into(),
                         );
                         let _ = socket.send_to(&rej.to_bytes(), peer_addr).await;
                         let _ = admission_tx.send(AdmissionEvent::Rejected {
@@ -341,90 +403,45 @@ fn spawn_admitted_session(
                             local_sockid,
                         });
                         return;
-                    }
-                };
+                    };
+                    tracing::Span::current().record("gen", stream.generation);
 
-                let ts_us = server_epoch.elapsed().as_micros() as u32;
-                let (conc_rsp, session) = verified.accept(local_sockid, ts_us);
-                let rsp_bytes = conc_rsp.to_bytes();
-                let _ = socket.send_to(&rsp_bytes, peer_addr).await;
-                let _ = admission_tx.send(AdmissionEvent::Accepted {
-                    peer_addr,
-                    caller_sockid,
-                    local_sockid,
-                    rsp_bytes,
-                });
-
-                let conn = SrtConnection::spawn(
-                    socket,
-                    session,
-                    config.passphrase.clone(),
-                    inbound_rx,
-                    close_notify,
-                    Some(closed_sock_tx),
-                );
-                if let Err(err) = SrtPublisher::run(conn, guard).await {
-                    log::debug!("SRT publisher {stream_key} ({peer_addr}) finished: {err}");
-                }
-            }
-            SrtStreamMode::Play => {
-                let policy = LagPolicy::LiveSmooth {
-                    initial_gops: config.initial_gops.max(1),
-                };
-                let Some((stream, reader)) = hub
-                    .subscribe_or_pull(&stream_key, policy, PULL_SUBSCRIBE_WAIT)
-                    .await
-                else {
-                    let ts_us = server_epoch.elapsed().as_micros() as u32;
-                    let rej = hs_listener.build_rejection(
-                        &verified.req_info,
-                        peer_addr,
-                        ts_us,
-                        ServerRejectReason::NotFound.into(),
+                    let reader = stream.upgrade_aac_reader(
+                        reader,
+                        policy,
+                        xiu_codec::transcode::opus_to_aac_bridge,
                     );
-                    let _ = socket.send_to(&rej.to_bytes(), peer_addr).await;
-                    let _ = admission_tx.send(AdmissionEvent::Rejected {
+
+                    let ts_us = server_epoch.elapsed().as_micros() as u32;
+                    let (conc_rsp, session) = verified.accept(local_sockid, ts_us);
+                    let rsp_bytes = conc_rsp.to_bytes();
+                    let _ = socket.send_to(&rsp_bytes, peer_addr).await;
+                    let _ = admission_tx.send(AdmissionEvent::Accepted {
                         peer_addr,
                         caller_sockid,
                         local_sockid,
+                        rsp_bytes,
                     });
-                    return;
-                };
 
-                let reader = stream.upgrade_aac_reader(
-                    reader,
-                    policy,
-                    xiu_codec::transcode::opus_to_aac_bridge,
-                );
+                    let conn = SrtConnection::spawn(
+                        socket,
+                        session,
+                        config.passphrase.clone(),
+                        inbound_rx,
+                        close_notify,
+                        Some(closed_sock_tx),
+                    );
 
-                let ts_us = server_epoch.elapsed().as_micros() as u32;
-                let (conc_rsp, session) = verified.accept(local_sockid, ts_us);
-                let rsp_bytes = conc_rsp.to_bytes();
-                let _ = socket.send_to(&rsp_bytes, peer_addr).await;
-                let _ = admission_tx.send(AdmissionEvent::Accepted {
-                    peer_addr,
-                    caller_sockid,
-                    local_sockid,
-                    rsp_bytes,
-                });
-
-                let conn = SrtConnection::spawn(
-                    socket,
-                    session,
-                    config.passphrase.clone(),
-                    inbound_rx,
-                    close_notify,
-                    Some(closed_sock_tx),
-                );
-
-                hub.notify_play(&stream_key, "srt", Some(&peer_str));
-                if let Err(err) = SrtPlayer::run(conn, stream, reader).await {
-                    log::debug!("SRT player {stream_key} ({peer_addr}) finished: {err}");
+                    hub.notify_play(&stream_key, "srt", Some(&peer_str));
+                    if let Err(err) = SrtPlayer::run(conn, stream, reader).await {
+                        tracing::debug!("SRT player {stream_key} ({peer_addr}) finished: {err}");
+                    }
+                    hub.notify_stop(&stream_key, "srt", Some(&peer_str));
                 }
-                hub.notify_stop(&stream_key, "srt", Some(&peer_str));
             }
         }
-    });
+        .instrument(session_span),
+    );
 }
 
 fn apply_admission_event(

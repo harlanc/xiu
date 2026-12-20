@@ -27,6 +27,7 @@ use rtc::stun::message::{is_stun_message, Message as StunMessage, BINDING_REQUES
 use smallvec::SmallVec;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
+use tracing::Instrument;
 
 const SESSION_CHANNEL_CAPACITY: usize = 512;
 const MAX_STUN_CHECKS_PER_SEC: u32 = 512;
@@ -113,11 +114,16 @@ impl UdpMuxRouter {
             closed: AtomicBool::new(false),
             close_notify: Arc::clone(&close_notify),
         });
-        tokio::spawn(Self::recv_pump(
-            Arc::downgrade(&router),
-            socket,
-            close_notify,
-        ));
+        let listener_span = tracing::info_span!(
+            parent: None,
+            "listener",
+            proto = "webrtc_udp",
+            bind = %bind_addr,
+        );
+        tokio::spawn(
+            Self::recv_pump(Arc::downgrade(&router), socket, close_notify)
+                .instrument(listener_span),
+        );
         Ok(router)
     }
 
@@ -287,7 +293,7 @@ impl UdpMuxRouter {
                     continue;
                 }
                 Err(err) => {
-                    log::warn!("webrtc udp mux socket recv failed: {err}");
+                    tracing::warn!("webrtc udp mux socket recv failed: {err}");
                     this.close();
                     break;
                 }

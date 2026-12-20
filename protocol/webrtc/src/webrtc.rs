@@ -77,7 +77,7 @@ impl WebRTCServer {
         let udp_local = udp_socket.local_addr()?;
         let ctx = SharedWebRtcContext::new(Arc::new(udp_socket), public_ips)?;
 
-        log::info!(
+        tracing::info!(
             "WebRTC server listening on http://{} (single UDP media port: {}, UI: /<app>/<stream>[/publish], signaling: /whip, /whep)",
             tcp_local,
             udp_local
@@ -99,7 +99,7 @@ impl WebRTCServer {
                 if let Err(err) =
                     handle_http_connection(tcp_stream, remote_addr, hub, ctx, sessions, auth).await
                 {
-                    log::debug!("webrtc http session ({remote_addr}) closed: {err}");
+                    tracing::debug!("webrtc http session ({remote_addr}) closed: {err}");
                 }
             });
         }

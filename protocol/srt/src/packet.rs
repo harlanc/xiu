@@ -1259,7 +1259,7 @@ impl HandshakeControlInfo {
                             }
                         }
                         other => {
-                            log::debug!("ignoring optional SRT handshake extension type={other} len={ext_len}");
+                            tracing::debug!("ignoring optional SRT handshake extension type={other} len={ext_len}");
                         }
                     }
                 }

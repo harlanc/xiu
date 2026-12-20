@@ -140,6 +140,7 @@ impl RtspClientSession {
                     .hub
                     .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
                     .ok_or_else(|| SessionError::protocol("source stream not found in Hub"))?;
+                tracing::Span::current().record("gen", stream.generation);
 
                 let mut catalog = stream.ring.tracks.load_full();
                 if catalog.video.is_none() && catalog.audio.is_none() {
@@ -417,7 +418,8 @@ impl RtspClientSession {
             guard.stream.ring.set_audio_config(acfg);
         }
 
-        log::info!("transceiver run success, identifier: RTSP - stream_name: {key}");
+        tracing::Span::current().record("gen", guard.stream.generation);
+        tracing::info!("transceiver run success, identifier: RTSP - stream_name: {key}");
         self.publisher = Some(guard);
         Ok(())
     }

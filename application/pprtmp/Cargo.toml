@@ -11,9 +11,9 @@ edition = "2021"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-env_logger = { workspace = true }
-log = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 rtmp = { workspace = true, default-features = true }
 xiu-core = { workspace = true }

@@ -1584,3 +1584,383 @@ async fn web_ui_serves_whep_player_and_whip_publisher_routes() {
     let (st, _) = http_get(addr, "/a/b/c/d").await;
     assert_eq!(st, 404);
 }
+
+#[test]
+fn whip_post_media_session_patch_and_delete_share_same_trace_id() {
+    use std::cell::RefCell;
+    use std::fmt;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::OnceLock;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Debug, Default)]
+    struct SpanSnapshot {
+        name: &'static str,
+        fields: HashMap<String, String>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedEvent {
+        message: String,
+        span: Option<SpanSnapshot>,
+    }
+
+    struct MapVisitor<'a>(&'a mut HashMap<String, String>);
+
+    impl Visit for MapVisitor<'_> {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0.insert(
+                field.name().to_owned(),
+                format!("{value:?}").trim_matches('"').to_owned(),
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct ThreadCaptureState {
+        spans: parking_lot::Mutex<HashMap<u64, SpanSnapshot>>,
+        events: parking_lot::Mutex<Vec<CapturedEvent>>,
+    }
+
+    thread_local! {
+        static THREAD_CAPTURE: RefCell<Option<Arc<ThreadCaptureState>>> = const { RefCell::new(None) };
+        static SPAN_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct ScopedRoutingSubscriber {
+        next_id: AtomicU64,
+    }
+
+    impl Subscriber for ScopedRoutingSubscriber {
+        fn register_callsite(
+            &self,
+            _metadata: &'static Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            THREAD_CAPTURE.with(|c| c.borrow().is_some())
+        }
+
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            THREAD_CAPTURE.with(|c| {
+                if let Some(state) = c.borrow().as_ref() {
+                    let mut fields = HashMap::new();
+                    attrs.record(&mut MapVisitor(&mut fields));
+                    state.spans.lock().insert(
+                        id,
+                        SpanSnapshot {
+                            name: attrs.metadata().name(),
+                            fields,
+                        },
+                    );
+                }
+            });
+            Id::from_u64(id)
+        }
+
+        fn record(&self, span: &Id, values: &Record<'_>) {
+            THREAD_CAPTURE.with(|c| {
+                if let Some(state) = c.borrow().as_ref() {
+                    if let Some(entry) = state.spans.lock().get_mut(&span.into_u64()) {
+                        values.record(&mut MapVisitor(&mut entry.fields));
+                    }
+                }
+            });
+        }
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            THREAD_CAPTURE.with(|c| {
+                if let Some(state) = c.borrow().as_ref() {
+                    let mut ev_fields = HashMap::new();
+                    event.record(&mut MapVisitor(&mut ev_fields));
+                    let message = ev_fields.remove("message").unwrap_or_default();
+                    let active_span_id = SPAN_STACK.with(|s| s.borrow().last().copied());
+                    let span = active_span_id.and_then(|id| state.spans.lock().get(&id).cloned());
+                    state.events.lock().push(CapturedEvent { message, span });
+                }
+            });
+        }
+
+        fn enter(&self, span: &Id) {
+            SPAN_STACK.with(|s| s.borrow_mut().push(span.into_u64()));
+        }
+
+        fn exit(&self, span: &Id) {
+            SPAN_STACK.with(|s| {
+                let mut stack = s.borrow_mut();
+                if let Some(pos) = stack.iter().rposition(|&x| x == span.into_u64()) {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+
+    static GLOBAL_INIT: OnceLock<()> = OnceLock::new();
+    GLOBAL_INIT.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(ScopedRoutingSubscriber {
+            next_id: AtomicU64::new(1),
+        });
+        tracing::callsite::rebuild_interest_cache();
+    });
+
+    struct ThreadCaptureGuard;
+    impl Drop for ThreadCaptureGuard {
+        fn drop(&mut self) {
+            THREAD_CAPTURE.with(|c| *c.borrow_mut() = None);
+            SPAN_STACK.with(|s| s.borrow_mut().clear());
+        }
+    }
+
+    async fn raw_http_req(
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, HashMap<String, String>, String) {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        sock.write_all(req.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (hdrs, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let mut lines = hdrs.lines();
+        let status: u16 = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut map = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        (status, map, resp_body.to_owned())
+    }
+
+    let sub_ref = Arc::new(ThreadCaptureState::default());
+    THREAD_CAPTURE.with(|c| *c.borrow_mut() = Some(Arc::clone(&sub_ref)));
+    let _capture_guard = ThreadCaptureGuard;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let hub = Hub::new();
+        let addr = spawn_test_webrtc_server(Arc::clone(&hub)).await;
+
+        // Build a real WHIP SDP offer with local UDP candidate
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_local = client_udp.local_addr().unwrap();
+        let mut pc = build_test_client_pc(false);
+        let v_track = MediaStreamTrack::new(
+            "trace-whip".to_owned(),
+            "video".to_owned(),
+            "video".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(0x1234_5678),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        );
+        pc.add_track(v_track).unwrap();
+        inject_host_candidates(&mut pc, &[client_local]).unwrap();
+        let offer = pc.create_offer(None).unwrap();
+        pc.set_local_description(Instant::now(), offer).unwrap();
+        pc.add_local_candidate(RTCIceCandidateInit::default())
+            .unwrap();
+        let offer_sdp = pc.local_description().unwrap().sdp;
+
+        // 1. POST /whip with explicit upstream X-Trace-Id -> 201 Created echoes X-Trace-Id
+        let expected_tid = "whip-e2e_trace.2026";
+        let (status, post_hdrs, answer_sdp) = raw_http_req(
+            addr,
+            "POST",
+            "/whip?app=live&stream=trace_corr",
+            &[
+                ("Content-Type", "application/sdp"),
+                ("X-Trace-Id", expected_tid),
+            ],
+            &offer_sdp,
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(
+            post_hdrs.get("x-trace-id").map(String::as_str),
+            Some(expected_tid)
+        );
+        let location = post_hdrs.get("location").unwrap().clone();
+
+        // 2. Drive real ICE + DTLS handshake so spawned `run_whip_session` logs state transitions
+        pc.set_remote_description(
+            Instant::now(),
+            RTCSessionDescription::answer(answer_sdp).unwrap(),
+        )
+        .unwrap();
+        let mut slab = BytesMut::with_capacity(16 * 1024);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        while !connected && Instant::now() < deadline {
+            flush_client_pc(&mut pc, &client_udp).await;
+            while let Some(ev) = pc.poll_event() {
+                if let RTCPeerConnectionEvent::OnConnectionStateChangeEvent(
+                    RTCPeerConnectionState::Connected,
+                ) = ev
+                {
+                    connected = true;
+                }
+            }
+            while pc.poll_read().is_some() {}
+            if connected {
+                break;
+            }
+            if slab.capacity() - slab.len() < 2048 {
+                slab.reserve(16 * 1024);
+            }
+            let wait_to = pc
+                .poll_timeout()
+                .unwrap_or(Instant::now() + Duration::from_millis(50))
+                .min(Instant::now() + Duration::from_millis(50));
+            if wait_to <= Instant::now() {
+                let _ = pc.handle_timeout(Instant::now());
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                Ok((n, peer_addr)) = client_udp.recv_buf_from(&mut slab) => {
+                    let pkt = slab.split_to(n);
+                    let _ = pc.handle_read(TaggedBytesMut {
+                        now: Instant::now(),
+                        transport: TransportContext {
+                            local_addr: client_local,
+                            peer_addr,
+                            ecn: None,
+                            transport_protocol: TransportProtocol::UDP,
+                        },
+                        message: pkt,
+                    });
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_to)) => {
+                    let _ = pc.handle_timeout(Instant::now());
+                }
+            }
+        }
+        assert!(connected, "WHIP DTLS/ICE handshake must reach Connected");
+        // Yield so `run_whip_session` finishes processing its own `Connected` event
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 3. PATCH Trickle ICE (without passing X-Trace-Id!) -> must reuse SessionHandle's trace_id
+        let patch_body = "a=mid:0\r\na=candidate:malformed_candidate\r\n";
+        let (patch_status, patch_hdrs, _) = raw_http_req(
+            addr,
+            "PATCH",
+            &location,
+            &[("Content-Type", "application/trickle-ice-sdpfrag")],
+            patch_body,
+        )
+        .await;
+        assert_eq!(patch_status, 204);
+        assert_eq!(
+            patch_hdrs.get("x-trace-id").map(String::as_str),
+            Some(expected_tid)
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4. DELETE session (without passing X-Trace-Id!) -> must reuse SessionHandle's trace_id
+        let (del_status, del_hdrs, _) = raw_http_req(addr, "DELETE", &location, &[], "").await;
+        assert_eq!(del_status, 200);
+        assert_eq!(
+            del_hdrs.get("x-trace-id").map(String::as_str),
+            Some(expected_tid)
+        );
+
+        // 5. Also verify invalid external X-Trace-Id (injection chars) falls back to 16-hex ID
+        let (fb_status, fb_hdrs, _) = raw_http_req(
+            addr,
+            "POST",
+            "/whip?app=live&stream=trace_fallback",
+            &[
+                ("Content-Type", "application/sdp"),
+                ("X-Trace-Id", "bad;injected space\"quote"),
+            ],
+            &offer_sdp,
+        )
+        .await;
+        assert_eq!(fb_status, 201);
+        let fb_tid = fb_hdrs.get("x-trace-id").expect("missing X-Trace-Id");
+        assert_eq!(fb_tid.len(), 16);
+        assert!(fb_tid
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let fb_loc = fb_hdrs.get("location").unwrap().clone();
+        let _ = raw_http_req(addr, "DELETE", &fb_loc, &[], "").await;
+    });
+
+    let events = sub_ref.events.lock();
+    let assert_has_session_event = |needle: &str| {
+        let matched = events.iter().find(|ev| {
+            ev.message.contains(needle)
+                && ev.span.as_ref().is_some_and(|sp| {
+                    sp.name == "session"
+                        && sp.fields.get("trace_id").map(String::as_str)
+                            == Some("whip-e2e_trace.2026")
+                        && sp.fields.get("proto").map(String::as_str) == Some("whip")
+                        && sp.fields.get("stream").map(String::as_str) == Some("live/trace_corr")
+                        && sp.fields.get("gen").is_some_and(|g| !g.is_empty())
+                })
+        });
+        assert!(
+            matched.is_some(),
+            "expected event containing {needle:?} under session span with trace_id=whip-e2e_trace.2026, captured events: {events:#?}"
+        );
+    };
+
+    // Verify all 4 lifecycle phases share the exact same session trace_id, proto, stream, and recorded gen!
+    assert_has_session_event("whip publish active for stream: live/trace_corr");
+    assert_has_session_event("whip peer connection state (live/trace_corr):");
+    assert_has_session_event("webrtc trickle ice patch received");
+    assert_has_session_event("webrtc trickle ice candidate ignored");
+    assert_has_session_event("webrtc session closed by client DELETE");
+}

@@ -80,7 +80,7 @@ impl Unmarshal for RtspRange {
                 }
             }
             _ => {
-                log::info!("{} not parsed..", kv[0]);
+                tracing::info!("{} not parsed..", kv[0]);
             }
         }
 

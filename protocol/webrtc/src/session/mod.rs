@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use commonlib::auth::{Auth, SecretCarrier};
+use commonlib::trace::{extract_or_next_trace_id, SpanTraceId};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rand::RngExt;
@@ -13,14 +14,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 
 use xiu_core::hub::{Hub, HubError};
 use xiu_core::media::StreamKey;
 
 use crate::errors::WebRTCError;
 use crate::web_ui::{render_publish_html, render_watch_html};
-use crate::whep::start_whep;
-use crate::whip::start_whip;
+use crate::whep::start_whep_with_trace;
+use crate::whip::start_whip_with_trace;
 use crate::SharedWebRtcContext;
 
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,11 +37,47 @@ pub enum SessionControl {
 #[derive(Clone)]
 pub struct SessionHandle {
     cmd_tx: mpsc::Sender<SessionControl>,
+    trace_id: SpanTraceId,
+    proto: &'static str,
+    stream: StreamKey,
+    generation: u64,
 }
 
 impl SessionHandle {
-    pub(crate) fn new(cmd_tx: mpsc::Sender<SessionControl>) -> Self {
-        Self { cmd_tx }
+    pub(crate) fn new(
+        cmd_tx: mpsc::Sender<SessionControl>,
+        trace_id: SpanTraceId,
+        proto: &'static str,
+        stream: StreamKey,
+        generation: u64,
+    ) -> Self {
+        Self {
+            cmd_tx,
+            trace_id,
+            proto,
+            stream,
+            generation,
+        }
+    }
+
+    #[inline]
+    pub fn trace_id(&self) -> SpanTraceId {
+        self.trace_id
+    }
+
+    #[inline]
+    pub fn proto(&self) -> &'static str {
+        self.proto
+    }
+
+    #[inline]
+    pub fn stream(&self) -> &StreamKey {
+        &self.stream
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub async fn add_remote_candidates(&self, candidates: Vec<RTCIceCandidateInit>) {
@@ -82,6 +120,7 @@ struct ParsedSignalingRequest {
     query: Option<String>,
     query_pairs: HashMap<String, String>,
     auth_header: Option<String>,
+    trace_header: Option<String>,
     body: String,
 }
 
@@ -118,17 +157,35 @@ pub async fn handle_http_connection(
                     .await?;
                 return Ok(());
             };
-            let candidates = parse_trickle_ice_candidates(&req.body);
-            handle.add_remote_candidates(candidates).await;
-            let etag = format!("\"{sid}\"");
-            write_http_response(
-                &mut write_half,
-                StatusCode::NO_CONTENT,
-                &[("ETag", etag.as_str())],
-                "",
-            )
-            .await?;
-            return Ok(());
+            let patch_span = tracing::info_span!(
+                "session",
+                trace_id = %handle.trace_id(),
+                proto = handle.proto(),
+                peer = %remote_addr,
+                stream = %handle.stream(),
+                gen = handle.generation(),
+            );
+            return async {
+                let candidates = parse_trickle_ice_candidates(&req.body);
+                tracing::debug!(
+                    count = candidates.len(),
+                    "webrtc trickle ice patch received"
+                );
+                handle.add_remote_candidates(candidates).await;
+                let etag = format!("\"{sid}\"");
+                write_http_response(
+                    &mut write_half,
+                    StatusCode::NO_CONTENT,
+                    &[
+                        ("ETag", etag.as_str()),
+                        ("X-Trace-Id", handle.trace_id().as_str()),
+                    ],
+                    "",
+                )
+                .await
+            }
+            .instrument(patch_span)
+            .await;
         }
         write_http_response(&mut write_half, StatusCode::NO_CONTENT, &[], "").await?;
         return Ok(());
@@ -138,7 +195,27 @@ pub async fn handle_http_connection(
         if let Some(sid) = extract_session_id(&req) {
             let removed = sessions.lock().remove(&sid);
             if let Some(handle) = removed {
-                handle.close().await;
+                let delete_span = tracing::info_span!(
+                    "session",
+                    trace_id = %handle.trace_id(),
+                    proto = handle.proto(),
+                    peer = %remote_addr,
+                    stream = %handle.stream(),
+                    gen = handle.generation(),
+                );
+                return async {
+                    tracing::info!("webrtc session closed by client DELETE");
+                    handle.close().await;
+                    write_http_response(
+                        &mut write_half,
+                        StatusCode::OK,
+                        &[("X-Trace-Id", handle.trace_id().as_str())],
+                        "",
+                    )
+                    .await
+                }
+                .instrument(delete_span)
+                .await;
             }
         }
         write_http_response(&mut write_half, StatusCode::OK, &[], "").await?;
@@ -198,6 +275,16 @@ pub async fn handle_http_connection(
         }
     };
 
+    let trace_id = extract_or_next_trace_id(req.trace_header.as_deref());
+    let session_span = tracing::info_span!(
+        "session",
+        trace_id = %trace_id,
+        proto = endpoint.as_str(),
+        peer = %remote_addr,
+        stream = %key,
+        gen = tracing::field::Empty,
+    );
+
     let session_id = format!("{:032x}", rand::rng().random::<u128>());
     let location = format!(
         "/{}?app={}&stream={}&session_id={}",
@@ -214,79 +301,91 @@ pub async fn handle_http_connection(
         sessions_cleanup.lock().remove(&sid_cleanup);
     };
 
-    let sdp_result = match endpoint {
-        EndpointKind::Whip => start_whip(
-            &hub,
-            &ctx,
-            key,
-            offer,
-            signaling_local_ip,
-            Some(&remote_str),
-            on_closed,
-        )
-        .await
-        .map(|(answer, handle)| {
-            sessions.lock().insert(session_id.clone(), handle);
-            answer.sdp
-        }),
-        EndpointKind::Whep => start_whep(
-            &hub,
-            &ctx,
-            key,
-            offer,
-            signaling_local_ip,
-            Some(remote_str),
-            on_closed,
-        )
-        .await
-        .map(|(answer, handle)| {
-            sessions.lock().insert(session_id.clone(), handle);
-            answer.sdp
-        }),
-    };
+    let inner_span = session_span.clone();
+    async {
+        let sdp_result = match endpoint {
+            EndpointKind::Whip => start_whip_with_trace(
+                &hub,
+                &ctx,
+                key,
+                offer,
+                signaling_local_ip,
+                Some(&remote_str),
+                trace_id,
+                inner_span,
+                on_closed,
+            )
+            .await
+            .map(|(answer, handle)| {
+                sessions.lock().insert(session_id.clone(), handle);
+                answer.sdp
+            }),
+            EndpointKind::Whep => start_whep_with_trace(
+                &hub,
+                &ctx,
+                key,
+                offer,
+                signaling_local_ip,
+                Some(remote_str),
+                trace_id,
+                inner_span,
+                on_closed,
+            )
+            .await
+            .map(|(answer, handle)| {
+                sessions.lock().insert(session_id.clone(), handle);
+                answer.sdp
+            }),
+        };
 
-    match sdp_result {
-        Ok(answer_sdp) => {
-            let etag = format!("\"{session_id}\"");
-            let headers = [
-                ("Content-Type", "application/sdp"),
-                ("Location", location.as_str()),
-                ("ETag", etag.as_str()),
-            ];
-            write_http_response(&mut write_half, StatusCode::CREATED, &headers, &answer_sdp)
+        match sdp_result {
+            Ok(answer_sdp) => {
+                let etag = format!("\"{session_id}\"");
+                let headers = [
+                    ("Content-Type", "application/sdp"),
+                    ("Location", location.as_str()),
+                    ("ETag", etag.as_str()),
+                    ("X-Trace-Id", trace_id.as_str()),
+                ];
+                write_http_response(&mut write_half, StatusCode::CREATED, &headers, &answer_sdp)
+                    .await?;
+            }
+            Err(WebRTCError::StreamNotFound) => {
+                write_http_response(&mut write_half, StatusCode::NOT_FOUND, &[], "not found")
+                    .await?;
+            }
+            Err(WebRTCError::Hub(HubError::AlreadyPublished(_))) => {
+                write_http_response(
+                    &mut write_half,
+                    StatusCode::CONFLICT,
+                    &[],
+                    "already published",
+                )
                 .await?;
+            }
+            Err(WebRTCError::Hub(HubError::AdmissionDenied(_))) => {
+                write_http_response(&mut write_half, StatusCode::FORBIDDEN, &[], "forbidden")
+                    .await?;
+            }
+            Err(WebRTCError::BadRequest(msg)) => {
+                write_http_response(&mut write_half, StatusCode::BAD_REQUEST, &[], msg).await?;
+            }
+            Err(err) => {
+                tracing::error!("webrtc {} error: {err}", endpoint.as_str());
+                write_http_response(
+                    &mut write_half,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &[],
+                    "webrtc error",
+                )
+                .await?;
+            }
         }
-        Err(WebRTCError::StreamNotFound) => {
-            write_http_response(&mut write_half, StatusCode::NOT_FOUND, &[], "not found").await?;
-        }
-        Err(WebRTCError::Hub(HubError::AlreadyPublished(_))) => {
-            write_http_response(
-                &mut write_half,
-                StatusCode::CONFLICT,
-                &[],
-                "already published",
-            )
-            .await?;
-        }
-        Err(WebRTCError::Hub(HubError::AdmissionDenied(_))) => {
-            write_http_response(&mut write_half, StatusCode::FORBIDDEN, &[], "forbidden").await?;
-        }
-        Err(WebRTCError::BadRequest(msg)) => {
-            write_http_response(&mut write_half, StatusCode::BAD_REQUEST, &[], msg).await?;
-        }
-        Err(err) => {
-            log::error!("webrtc {} error: {err}", endpoint.as_str());
-            write_http_response(
-                &mut write_half,
-                StatusCode::SERVICE_UNAVAILABLE,
-                &[],
-                "webrtc error",
-            )
-            .await?;
-        }
-    }
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(session_span)
+    .await
 }
 
 fn resolve_endpoint_and_stream(
@@ -527,6 +626,8 @@ async fn read_http_request(
 
         let mut content_length = 0usize;
         let mut auth_header = None;
+        let mut trace_id_header = None;
+        let mut request_id_header = None;
         let mut expect_continue = false;
         for line in lines {
             if line.is_empty() {
@@ -541,6 +642,10 @@ async fn read_http_request(
                         .map_err(|_| WebRTCError::BadRequest("invalid content-length"))?;
                 } else if k.eq_ignore_ascii_case("authorization") {
                     auth_header = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("x-trace-id") {
+                    trace_id_header = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("x-request-id") {
+                    request_id_header = Some(v.to_owned());
                 } else if k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")
                 {
                     expect_continue = true;
@@ -588,6 +693,7 @@ async fn read_http_request(
             query: raw_query,
             query_pairs,
             auth_header,
+            trace_header: trace_id_header.or(request_id_header),
             body,
         })
     };
@@ -605,7 +711,7 @@ async fn write_http_response(
 ) -> Result<(), WebRTCError> {
     let reason = status.canonical_reason().unwrap_or("OK");
     let mut resp = format!(
-        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, if-match\r\nAccess-Control-Expose-Headers: Location, ETag\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, if-match, x-trace-id, x-request-id\r\nAccess-Control-Expose-Headers: Location, ETag, X-Trace-Id\r\nContent-Length: {}\r\nConnection: close\r\n",
         status.as_u16(),
         reason,
         body.len()

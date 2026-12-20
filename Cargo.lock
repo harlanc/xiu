@@ -826,8 +826,8 @@ version = "0.4.0"
 dependencies = [
  "byteorder",
  "bytes",
- "log",
  "rand 0.10.5",
+ "tracing",
 ]
 
 [[package]]
@@ -1266,29 +1266,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "env_filter"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a1c3cc8e57274ec99de65301228b537f1e4eedc1b8e0f9411c6caac8ae7308f"
-dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2daee4ea451f429a58296525ddf28b45a3b64f1acf6587e2067437bb11e218d"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff",
- "log",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1574,7 +1551,6 @@ dependencies = [
  "http-body-util",
  "hyper 1.8.1",
  "hyper-util",
- "log",
  "rcgen 0.13.2",
  "rustls 0.23.37",
  "rustls-pki-types",
@@ -1582,6 +1558,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-util",
+ "tracing",
  "xfmp4",
  "xiu-codec",
  "xiu-core",
@@ -1657,12 +1634,12 @@ name = "http-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "env_logger",
- "log",
  "serde",
  "serde_derive",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1977,30 +1954,6 @@ name = "itoa"
 version = "1.0.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
-
-[[package]]
-name = "jiff"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3e3d65f018c6ae946ab16e80944b97096ed73c35b221d1c478a6c81d8f57940"
-dependencies = [
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-static"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a17c2b211d863c7fde02cbea8a3c1a439b98e109286554f2860bdded7ff83818"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "jni"
@@ -2384,21 +2337,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
 
 [[package]]
-name = "portable-atomic"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
-
-[[package]]
-name = "portable-atomic-util"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9db96d7fa8782dd8c15ce32ffe8680bbd1e978a43bf51a34d39483540495f5"
-dependencies = [
- "portable-atomic",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,10 +2357,10 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
- "env_logger",
- "log",
  "rtmp",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "xiu-core",
 ]
 
@@ -2643,18 +2581,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.11.0",
-]
-
-[[package]]
-name = "regex"
-version = "1.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e10754a14b9137dd7b1e3e5b0493cc9171fdd105e0ab477f51b72e7f3ac0e276"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]
@@ -4633,11 +4559,11 @@ dependencies = [
  "bytes",
  "bytesio",
  "indexmap",
- "log",
  "serde",
  "serde_json",
  "smallvec",
  "tokio",
+ "tracing",
  "xiu-codec",
  "xiu-core",
 ]
@@ -4733,11 +4659,9 @@ dependencies = [
  "bytes",
  "clap",
  "commonlib",
- "env_logger",
  "futures-util",
  "hex",
  "http 1.4.0",
- "log",
  "parking_lot",
  "quinn",
  "rcgen 0.13.2",
@@ -4750,6 +4674,8 @@ dependencies = [
  "socket2 0.6.2",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "xiu-codec",
  "xiu-core",
@@ -4792,10 +4718,10 @@ dependencies = [
  "http 1.4.0",
  "indexmap",
  "lazy_static",
- "log",
  "rand 0.10.5",
  "smallvec",
  "tokio",
+ "tracing",
  "xiu-codec",
  "xiu-core",
  "xrtp",
@@ -4813,13 +4739,13 @@ dependencies = [
  "ctr",
  "hmac",
  "httpflv",
- "log",
  "rand 0.10.5",
  "serde",
  "sha1",
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
  "xiu-codec",
  "xiu-core",
  "xmpegts",
@@ -4835,13 +4761,13 @@ dependencies = [
  "commonlib",
  "fdk-aac",
  "http 1.4.0",
- "log",
  "parking_lot",
  "rand 0.10.5",
  "rtc",
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
  "xiu-codec",
  "xiu-core",
  "xrtp",

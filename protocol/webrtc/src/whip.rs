@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::Bytes;
+use commonlib::trace::{SpanTraceId, TraceId};
 use rtc::media_stream::MediaStreamTrackId;
 use rtc::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
@@ -20,6 +21,7 @@ use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use smallvec::SmallVec;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 
 use xiu_codec::h264::parse_sps_dimensions;
 use xiu_core::hub::{Hub, PublisherGuard};
@@ -144,6 +146,44 @@ pub async fn start_whip(
     remote_addr: Option<&str>,
     on_closed: impl FnOnce() + Send + 'static,
 ) -> Result<(RTCSessionDescription, SessionHandle), WebRTCError> {
+    let trace_id = SpanTraceId::from(TraceId::next());
+    let peer = remote_addr.unwrap_or("-");
+    let session_span = tracing::info_span!(
+        "session",
+        trace_id = %trace_id,
+        proto = "whip",
+        peer = %peer,
+        stream = %key,
+        gen = tracing::field::Empty,
+    );
+    let inner_span = session_span.clone();
+    start_whip_with_trace(
+        hub,
+        ctx,
+        key,
+        offer,
+        signaling_local_ip,
+        remote_addr,
+        trace_id,
+        inner_span,
+        on_closed,
+    )
+    .instrument(session_span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_whip_with_trace(
+    hub: &Arc<Hub>,
+    ctx: &Arc<SharedWebRtcContext>,
+    key: StreamKey,
+    offer: RTCSessionDescription,
+    signaling_local_ip: Option<IpAddr>,
+    remote_addr: Option<&str>,
+    trace_id: SpanTraceId,
+    session_span: tracing::Span,
+    on_closed: impl FnOnce() + Send + 'static,
+) -> Result<(RTCSessionDescription, SessionHandle), WebRTCError> {
     let summary = inspect_whip_offer(&offer)?;
     if summary.media_kinds.is_empty() {
         return Err(WebRTCError::BadRequest(
@@ -154,6 +194,8 @@ pub async fn start_whip(
     let guard = hub
         .publish(key.clone(), "webrtc", DEFAULT_RING_CAPACITY, remote_addr)
         .await?;
+    let generation = guard.stream.generation;
+    session_span.record("gen", generation);
 
     if let Some((sps, pps)) = &summary.sprop_sps_pps {
         let (width, height) = parse_sps_dimensions(sps);
@@ -179,19 +221,25 @@ pub async fn start_whip(
         ctx.finalize_answer_and_register_mux(&mut pc, signaling_local_ip, now)?;
 
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
-    log::info!("whip publish active for stream: {key}");
+    tracing::info!("whip publish active for stream: {key}");
 
-    tokio::spawn(run_whip_session(
-        pc,
-        mux_handle,
-        udp_rx,
-        cmd_rx,
-        guard,
-        summary.sprop_sps_pps,
-        on_closed,
-    ));
+    tokio::spawn(
+        run_whip_session(
+            pc,
+            mux_handle,
+            udp_rx,
+            cmd_rx,
+            guard,
+            summary.sprop_sps_pps,
+            on_closed,
+        )
+        .instrument(session_span),
+    );
 
-    Ok((local_desc, SessionHandle::new(cmd_tx)))
+    Ok((
+        local_desc,
+        SessionHandle::new(cmd_tx, trace_id, "whip", key, generation),
+    ))
 }
 
 enum WhipTrackDepacketizer {
@@ -263,7 +311,7 @@ async fn run_whip_session(
         while let Some(event) = pc.poll_event() {
             match event {
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                    log::debug!("whip peer connection state ({}): {state}", stream.key);
+                    tracing::debug!("whip peer connection state ({}): {state}", stream.key);
                     match state {
                         RTCPeerConnectionState::Connected => {
                             connected = true;
@@ -356,7 +404,7 @@ async fn run_whip_session(
                                 });
                                 WhipTrackDepacketizer::Audio(RawAudioRtpDepacketizer::new(ac, rate))
                             } else {
-                                log::warn!(
+                                tracing::warn!(
                                     "whip ignoring unsupported track mime: {}",
                                     codec.mime_type
                                 );
@@ -378,7 +426,7 @@ async fn run_whip_session(
 
         let now = Instant::now();
         if !connected && now >= connect_deadline {
-            log::debug!("whip handshake timed out for stream: {}", stream.key);
+            tracing::debug!("whip handshake timed out for stream: {}", stream.key);
             break 'session;
         }
         if connected && now >= next_pli_at {
@@ -418,7 +466,7 @@ async fn run_whip_session(
                     Some(SessionControl::AddRemoteCandidates(cands)) => {
                         for c in cands {
                             if let Err(err) = pc.add_remote_candidate(c) {
-                                log::debug!("webrtc trickle ice candidate ignored: {err}");
+                                tracing::debug!("webrtc trickle ice candidate ignored: {err}");
                             }
                         }
                     }
@@ -446,7 +494,7 @@ async fn run_whip_session(
                     if matches!(err, RtcError::ErrConnectionClosed) {
                         break 'session;
                     }
-                    log::trace!("whip handle_read ignored packet error: {err}");
+                    tracing::trace!("whip handle_read ignored packet error: {err}");
                 }
             }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline)) => {

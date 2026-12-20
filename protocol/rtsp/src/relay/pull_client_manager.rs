@@ -2,12 +2,14 @@ use super::errors::RelayError;
 use crate::rtsp_transport::ProtocolType;
 use crate::session::client_session::RtspClientSession;
 use crate::session::define::ClientSessionType;
+use commonlib::trace::TraceId;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 use xiu_core::media::StreamKey;
 
@@ -77,48 +79,59 @@ impl RtspPullClientManager {
             }
         }
 
+        let job_span = tracing::info_span!(
+            parent: None,
+            "stream_job",
+            trace_id = %TraceId::next(),
+            job = "rtsp_pull",
+            stream = %key,
+            gen = tracing::field::Empty,
+        );
         let hub = Arc::clone(&self.hub);
-        tokio::spawn(async move {
-            while is_running.load(Ordering::Acquire) {
-                match RtspClientSession::with_shutdown(
-                    server_address.clone(),
-                    canonical_path.clone(),
-                    ProtocolType::TCP,
-                    Arc::clone(&hub),
-                    ClientSessionType::Pull,
-                    Arc::clone(&is_running),
-                    Arc::clone(&stop_notify),
-                )
-                .await
-                {
-                    Ok(mut session) => {
-                        if let Err(err) = session.run().await {
+        tokio::spawn(
+            async move {
+                while is_running.load(Ordering::Acquire) {
+                    match RtspClientSession::with_shutdown(
+                        server_address.clone(),
+                        canonical_path.clone(),
+                        ProtocolType::TCP,
+                        Arc::clone(&hub),
+                        ClientSessionType::Pull,
+                        Arc::clone(&is_running),
+                        Arc::clone(&stop_notify),
+                    )
+                    .await
+                    {
+                        Ok(mut session) => {
+                            if let Err(err) = session.run().await {
+                                if is_running.load(Ordering::Acquire) {
+                                    tracing::info!(
+                                        "rtsp pull relay '{id}' disconnected ({err}), retrying..."
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
                             if is_running.load(Ordering::Acquire) {
-                                log::info!(
-                                    "rtsp pull relay '{id}' disconnected ({err}), retrying..."
+                                tracing::debug!(
+                                    "rtsp pull relay '{id}' connect failed ({err}), retrying..."
                                 );
                             }
                         }
                     }
-                    Err(err) => {
-                        if is_running.load(Ordering::Acquire) {
-                            log::debug!(
-                                "rtsp pull relay '{id}' connect failed ({err}), retrying..."
-                            );
-                        }
+
+                    if !is_running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => {}
                     }
                 }
-
-                if !is_running.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::select! {
-                    _ = stop_notify.notified() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
-                }
+                tracing::info!("rtsp pull relay '{id}' stopped");
             }
-            log::info!("rtsp pull relay '{id}' stopped");
-        });
+            .instrument(job_span),
+        );
 
         Ok(())
     }

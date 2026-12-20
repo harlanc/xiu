@@ -1,10 +1,12 @@
 use super::session::server_session::RtspServerSession;
 use commonlib::auth::Auth;
+use commonlib::trace::TraceId;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 
 pub struct RtspServer {
@@ -44,24 +46,35 @@ impl RtspServer {
         auth: Option<Auth>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), Error> {
-        log::info!("Rtsp server listening on tcp://{}", listener.local_addr()?);
+        tracing::info!("Rtsp server listening on tcp://{}", listener.local_addr()?);
 
         loop {
-            let (tcp_stream, _) = tokio::select! {
+            let (tcp_stream, peer_addr) = tokio::select! {
                 biased;
                 _ = wait_shutdown(&mut shutdown) => break,
                 res = listener.accept() => res?,
             };
+            let session_span = tracing::info_span!(
+                "session",
+                trace_id = %TraceId::next(),
+                proto = "rtsp",
+                peer = %peer_addr,
+                stream = tracing::field::Empty,
+                gen = tracing::field::Empty,
+            );
             let mut session = RtspServerSession::new(tcp_stream, Arc::clone(&hub), auth.clone());
-            tokio::spawn(async move {
-                if let Err(err) = session.run().await {
-                    let session_id = session.session_id.as_deref().unwrap_or("none");
-                    log::info!(
-                        "session run exit: session id: {session_id} session type: {} , err: {err}",
-                        session.session_type,
-                    );
+            tokio::spawn(
+                async move {
+                    if let Err(err) = session.run().await {
+                        let session_id = session.session_id.as_deref().unwrap_or("none");
+                        tracing::info!(
+                            "session run exit: session id: {session_id} session type: {} , err: {err}",
+                            session.session_type,
+                        );
+                    }
                 }
-            });
+                .instrument(session_span),
+            );
         }
         Ok(())
     }

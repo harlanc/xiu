@@ -1,5 +1,6 @@
 use aws_sdk_s3::Client as S3Client;
 use bytes::{Bytes, BytesMut};
+use commonlib::trace::TraceId;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{watch, Notify};
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 use xiu_core::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, Rational, StreamKey, VideoCodec,
@@ -250,24 +252,27 @@ impl HlsManager {
     fn spawn_eager_watcher(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         let mut publish_rx = self.hub.watch_publish();
-        tokio::spawn(async move {
-            for stream in mgr.hub.list_streams() {
-                let _ = mgr.ensure_session(&stream.key, false).await;
-            }
-            loop {
-                match publish_rx.recv().await {
-                    Ok(key) => {
-                        let _ = mgr.ensure_session(&key, false).await;
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        for stream in mgr.hub.list_streams() {
-                            let _ = mgr.ensure_session(&stream.key, false).await;
+        tokio::spawn(
+            async move {
+                for stream in mgr.hub.list_streams() {
+                    let _ = mgr.ensure_session(&stream.key, false).await;
+                }
+                loop {
+                    match publish_rx.recv().await {
+                        Ok(key) => {
+                            let _ = mgr.ensure_session(&key, false).await;
                         }
+                        Err(RecvError::Lagged(_)) => {
+                            for stream in mgr.hub.list_streams() {
+                                let _ = mgr.ensure_session(&stream.key, false).await;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
                     }
-                    Err(RecvError::Closed) => break,
                 }
             }
-        });
+            .instrument(tracing::Span::none()),
+        );
     }
 
     /// Acquires an active `Fmp4` / `LowLatency` session handle, lazily starting one when
@@ -527,13 +532,25 @@ impl HlsManager {
             (tx_opt, s)
         };
 
+        let generation = stream.generation;
+        let mux_span = tracing::info_span!(
+            parent: None,
+            "stream_job",
+            trace_id = %TraceId::next(),
+            job = "hls_mux",
+            stream = %key,
+            gen = generation,
+        );
         let mgr = Arc::clone(self);
         let key_cloned = key.clone();
         let state_bg = Arc::clone(&state);
-        tokio::spawn(async move {
-            mgr.run_segmenter_session(key_cloned, reader, state_bg, watch_tx)
-                .await;
-        });
+        tokio::spawn(
+            async move {
+                mgr.run_segmenter_session(key_cloned, reader, state_bg, watch_tx)
+                    .await;
+            }
+            .instrument(mux_span),
+        );
 
         Some(state)
     }
@@ -556,7 +573,7 @@ impl HlsManager {
                 monotonic_ms,
             );
             if let Err(err) = segmenter.run(reader, self.config.mode).await {
-                log::warn!("hls fmp4 segmenter error for {key}: {err}");
+                tracing::warn!("hls fmp4 segmenter error for {key}: {err}");
             }
             segmenter.finish().await;
         } else {
@@ -570,12 +587,12 @@ impl HlsManager {
             match seg_res {
                 Ok(mut segmenter) => {
                     if let Err(err) = segmenter.run(reader, self.config.mode).await {
-                        log::warn!("hls segmenter error for {key}: {err}");
+                        tracing::warn!("hls segmenter error for {key}: {err}");
                     }
                     let _ = segmenter.finish().await;
                 }
                 Err(err) => {
-                    log::error!("failed to init hls segmenter for {key}: {err}");
+                    tracing::error!("failed to init hls segmenter for {key}: {err}");
                 }
             }
         }
@@ -683,7 +700,7 @@ impl StreamSegmenter {
                             self.state.control.last_access_ms.load(Ordering::Relaxed)
                         );
                         if idle_ms >= idle_timeout_secs.max(1) * 1_000 {
-                            log::info!("hls on-demand session idle ({idle_ms}ms) for {}, hibernating", self.key);
+                            tracing::info!("hls on-demand session idle ({idle_ms}ms) for {}, hibernating", self.key);
                             break;
                         }
                     }

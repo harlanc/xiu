@@ -1,12 +1,14 @@
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::Response,
     Router,
 };
 use bytes::Bytes;
 use commonlib::auth::{Auth, SecretCarrier};
+use commonlib::trace::extract_or_next_trace_id;
 use futures_util::stream;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -25,6 +27,7 @@ use std::{
 use tokio::{fs::File, net::TcpListener, task::JoinSet};
 pub use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{BytesCodec, FramedRead};
+use tracing::Instrument;
 use xiu_core::media::StreamKey;
 
 use crate::{
@@ -340,6 +343,27 @@ async fn response_file(hls_path: &HlsPath, root_dir: &Path) -> Response<Body> {
     response_not_found()
 }
 
+async fn trace_hls_request(req: Request<Body>, next: Next) -> Response<Body> {
+    let raw_trace = req
+        .headers()
+        .get("x-trace-id")
+        .or_else(|| req.headers().get("x-request-id"))
+        .and_then(|v| v.to_str().ok());
+    let trace_id = extract_or_next_trace_id(raw_trace);
+    let span = tracing::info_span!(
+        "session",
+        trace_id = %trace_id,
+        proto = "hls",
+        method = %req.method(),
+        uri = %req.uri(),
+    );
+    let mut resp = next.run(req).instrument(span).await;
+    if let Ok(val) = HeaderValue::from_str(trace_id.as_str()) {
+        resp.headers_mut().insert("x-trace-id", val);
+    }
+    resp
+}
+
 async fn handle_connection(
     State(state): State<HlsHttpState>,
     req: Request<Body>,
@@ -550,10 +574,13 @@ pub async fn serve_listener_with_tls(
         auth,
         root_dir,
     };
-    let app = Router::new().fallback(handle_connection).with_state(state);
+    let app = Router::new()
+        .fallback(handle_connection)
+        .layer(middleware::from_fn(trace_hls_request))
+        .with_state(state);
 
     let Some(acceptor) = tls_acceptor else {
-        log::info!("Hls server listening on http://{local_addr}");
+        tracing::info!("Hls server listening on http://{local_addr}");
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 wait_shutdown(&mut shutdown).await;
@@ -562,7 +589,7 @@ pub async fn serve_listener_with_tls(
         return Ok(());
     };
 
-    log::info!("Hls server listening on https://{local_addr} (ALPN: h2, http/1.1)");
+    tracing::info!("Hls server listening on https://{local_addr} (ALPN: h2, http/1.1)");
     let mut conn_tasks = JoinSet::new();
 
     loop {
@@ -573,7 +600,7 @@ pub async fn serve_listener_with_tls(
                 let (tcp_stream, _) = match accept_res {
                     Ok(pair) => pair,
                     Err(err) => {
-                        log::warn!("hls tls listener accept error: {err}");
+                        tracing::warn!("hls tls listener accept error: {err}");
                         continue;
                     }
                 };
@@ -582,29 +609,32 @@ pub async fn serve_listener_with_tls(
                 let app = app.clone();
                 let mut conn_shutdown = shutdown.clone();
 
-                conn_tasks.spawn(async move {
-                    let Ok(Ok(tls_stream)) = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        acceptor.accept(tcp_stream),
-                    )
-                    .await
-                    else {
-                        return;
-                    };
+                conn_tasks.spawn(
+                    async move {
+                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            acceptor.accept(tcp_stream),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
 
-                    let io = TokioIo::new(tls_stream);
-                    let builder = AutoConnBuilder::new(TokioExecutor::new());
-                    let conn = builder.serve_connection(io, TowerToHyperService::new(app));
-                    tokio::pin!(conn);
+                        let io = TokioIo::new(tls_stream);
+                        let builder = AutoConnBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(io, TowerToHyperService::new(app));
+                        tokio::pin!(conn);
 
-                    tokio::select! {
-                        _ = conn.as_mut() => {}
-                        _ = wait_shutdown(&mut conn_shutdown) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = wait_shutdown(&mut conn_shutdown) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                            }
                         }
                     }
-                });
+                    .instrument(tracing::Span::current()),
+                );
             }
             _ = wait_shutdown(&mut shutdown) => {
                 break;

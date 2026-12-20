@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use commonlib::trace::{SpanTraceId, TraceId};
 use rand::RngExt;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::{
@@ -22,6 +23,7 @@ use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use smallvec::SmallVec;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 
 use xiu_codec::transcode::aac_to_opus_bridge;
 use xiu_core::hub::{Hub, Stream};
@@ -53,6 +55,44 @@ pub async fn start_whep(
     remote_addr: Option<String>,
     on_closed: impl FnOnce() + Send + 'static,
 ) -> Result<(RTCSessionDescription, SessionHandle), WebRTCError> {
+    let trace_id = SpanTraceId::from(TraceId::next());
+    let peer = remote_addr.as_deref().unwrap_or("-");
+    let session_span = tracing::info_span!(
+        "session",
+        trace_id = %trace_id,
+        proto = "whep",
+        peer = %peer,
+        stream = %key,
+        gen = tracing::field::Empty,
+    );
+    let inner_span = session_span.clone();
+    start_whep_with_trace(
+        hub,
+        ctx,
+        key,
+        offer,
+        signaling_local_ip,
+        remote_addr,
+        trace_id,
+        inner_span,
+        on_closed,
+    )
+    .instrument(session_span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_whep_with_trace(
+    hub: &Arc<Hub>,
+    ctx: &Arc<SharedWebRtcContext>,
+    key: StreamKey,
+    offer: RTCSessionDescription,
+    signaling_local_ip: Option<IpAddr>,
+    remote_addr: Option<String>,
+    trace_id: SpanTraceId,
+    session_span: tracing::Span,
+    on_closed: impl FnOnce() + Send + 'static,
+) -> Result<(RTCSessionDescription, SessionHandle), WebRTCError> {
     let parsed_offer = offer.unmarshal()?;
     let wants_video = parsed_offer.media_descriptions.iter().any(|m| {
         m.media_name.media.eq_ignore_ascii_case("video")
@@ -76,6 +116,8 @@ pub async fn start_whep(
         )
         .await
         .ok_or(WebRTCError::StreamNotFound)?;
+    let generation = stream.generation;
+    session_span.record("gen", generation);
 
     let mut catalog = stream.ring.tracks.load_full();
     if wants_video && catalog.video.is_none() && stream.ring.in_frames.load(Ordering::Relaxed) < 25
@@ -202,23 +244,30 @@ pub async fn start_whep(
 
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let hub_bg = Arc::clone(hub);
+    let handle_key = key.clone();
 
-    tokio::spawn(run_whep_session(
-        pc,
-        mux_handle,
-        udp_rx,
-        cmd_rx,
-        hub_bg,
-        stream,
-        key,
-        remote_addr,
-        lease_reader,
-        video_sender,
-        audio_sender,
-        on_closed,
-    ));
+    tokio::spawn(
+        run_whep_session(
+            pc,
+            mux_handle,
+            udp_rx,
+            cmd_rx,
+            hub_bg,
+            stream,
+            key,
+            remote_addr,
+            lease_reader,
+            video_sender,
+            audio_sender,
+            on_closed,
+        )
+        .instrument(session_span),
+    );
 
-    Ok((local_desc, SessionHandle::new(cmd_tx)))
+    Ok((
+        local_desc,
+        SessionHandle::new(cmd_tx, trace_id, "whep", handle_key, generation),
+    ))
 }
 
 enum WhepVideoPacker {
@@ -335,7 +384,7 @@ async fn run_whep_session(
 
         while let Some(event) = pc.poll_event() {
             if let RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) = event {
-                log::debug!("whep peer connection state ({key}): {state}");
+                tracing::debug!("whep peer connection state ({key}): {state}");
                 match state {
                     RTCPeerConnectionState::Connected => {
                         if !connected {
@@ -367,7 +416,7 @@ async fn run_whep_session(
 
         let now = Instant::now();
         if !connected && now >= connect_deadline {
-            log::debug!("whep handshake timed out for stream: {key}");
+            tracing::debug!("whep handshake timed out for stream: {key}");
             break 'session;
         }
 
@@ -393,7 +442,7 @@ async fn run_whep_session(
                     Some(SessionControl::AddRemoteCandidates(cands)) => {
                         for c in cands {
                             if let Err(err) = pc.add_remote_candidate(c) {
-                                log::debug!("webrtc trickle ice candidate ignored: {err}");
+                                tracing::debug!("webrtc trickle ice candidate ignored: {err}");
                             }
                         }
                     }
@@ -421,7 +470,7 @@ async fn run_whep_session(
                     if matches!(err, RtcError::ErrConnectionClosed) {
                         break 'session;
                     }
-                    log::trace!("whep handle_read ignored packet error: {err}");
+                    tracing::trace!("whep handle_read ignored packet error: {err}");
                 }
             }
             batch = async { active_reader.as_mut().unwrap().next_batch(32).await }, if active_reader.is_some() => {

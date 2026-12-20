@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
+use tracing::Instrument;
 
 use crate::crypto::KeySize;
 use crate::errors::SrtError;
@@ -74,26 +75,29 @@ impl SrtConnection {
         let driver_done_bg = Arc::clone(&driver_done);
         let done_notify_bg = Arc::clone(&done_notify);
 
-        tokio::spawn(async move {
-            run_connection_driver(
-                socket,
-                session,
-                passphrase,
-                start_time,
-                inbound_rx,
-                outbound_data_rx,
-                app_data_tx,
-                closed_bg,
-                close_notify_bg,
-            )
-            .await;
+        tokio::spawn(
+            async move {
+                run_connection_driver(
+                    socket,
+                    session,
+                    passphrase,
+                    start_time,
+                    inbound_rx,
+                    outbound_data_rx,
+                    app_data_tx,
+                    closed_bg,
+                    close_notify_bg,
+                )
+                .await;
 
-            if let Some(tx) = cleanup_tx {
-                let _ = tx.send(local_socket_id);
+                if let Some(tx) = cleanup_tx {
+                    let _ = tx.send(local_socket_id);
+                }
+                driver_done_bg.store(true, Ordering::Release);
+                done_notify_bg.notify_waiters();
             }
-            driver_done_bg.store(true, Ordering::Release);
-            done_notify_bg.notify_waiters();
-        });
+            .instrument(tracing::Span::current()),
+        );
 
         Self {
             peer_addr,
@@ -258,39 +262,42 @@ impl SrtConnection {
         let sock_reader = Arc::clone(&socket);
         let done_reader = Arc::clone(&conn.driver_done);
         let done_notify_reader = Arc::clone(&conn.done_notify);
-        tokio::spawn(async move {
-            let mut rx_buf = vec![0u8; 2048];
-            loop {
-                let notified = done_notify_reader.notified();
-                if done_reader.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = notified => break,
-                    res = sock_reader.recv_from(&mut rx_buf) => {
-                        let Ok((n, src)) = res else {
-                            break;
-                        };
-                        if src != remote_addr {
-                            continue;
-                        }
-                        let Ok(dest_id) = SrtPacket::peek_dest_sockid(&rx_buf[..n]) else {
-                            continue;
-                        };
-                        if dest_id != local_sockid {
-                            continue;
-                        }
-                        let raw = Bytes::copy_from_slice(&rx_buf[..n]);
-                        if let Ok(pkt) = SrtPacket::parse_with_addr_family(&raw, Some(src.is_ipv6())) {
-                            if inbound_tx.send((Instant::now(), pkt)).await.is_err() {
+        tokio::spawn(
+            async move {
+                let mut rx_buf = vec![0u8; 2048];
+                loop {
+                    let notified = done_notify_reader.notified();
+                    if done_reader.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = notified => break,
+                        res = sock_reader.recv_from(&mut rx_buf) => {
+                            let Ok((n, src)) = res else {
                                 break;
+                            };
+                            if src != remote_addr {
+                                continue;
+                            }
+                            let Ok(dest_id) = SrtPacket::peek_dest_sockid(&rx_buf[..n]) else {
+                                continue;
+                            };
+                            if dest_id != local_sockid {
+                                continue;
+                            }
+                            let raw = Bytes::copy_from_slice(&rx_buf[..n]);
+                            if let Ok(pkt) = SrtPacket::parse_with_addr_family(&raw, Some(src.is_ipv6())) {
+                                if inbound_tx.send((Instant::now(), pkt)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
-        });
+            .instrument(tracing::Span::current()),
+        );
 
         Ok(conn)
     }
@@ -380,7 +387,7 @@ async fn run_connection_driver(
         let now_ts_us = now.saturating_duration_since(start_time).as_micros() as u32;
 
         if now.saturating_duration_since(last_peer_activity) >= PEER_IDLE_TIMEOUT {
-            log::debug!(
+            tracing::debug!(
                 "SRT peer {} (sockid={}) timed out after {:?}",
                 peer_addr,
                 session.local_socket_id,

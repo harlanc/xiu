@@ -80,7 +80,7 @@ impl Unmarshal for H264Fmtp {
         let mut h264_fmtp = H264Fmtp::default();
         let eles: Vec<&str> = raw_data.trim().splitn(2, ' ').collect();
         if eles.len() < 2 {
-            log::warn!("H264FmtpSdp parse err: {}", raw_data);
+            tracing::warn!("H264FmtpSdp parse err: {}", raw_data);
             return None;
         }
         if let Ok(payload_type) = eles[0].parse::<u16>() {
@@ -144,7 +144,7 @@ impl Unmarshal for H265Fmtp {
         let mut h265_fmtp = H265Fmtp::default();
         let eles: Vec<&str> = raw_data.trim().splitn(2, ' ').collect();
         if eles.len() < 2 {
-            log::warn!("H265FmtpSdp parse err: {}", raw_data);
+            tracing::warn!("H265FmtpSdp parse err: {}", raw_data);
             return None;
         }
         if let Ok(payload_type) = eles[0].parse::<u16>() {
@@ -228,7 +228,7 @@ impl Unmarshal for Mpeg4Fmtp {
         let mut mpeg4_fmtp = Mpeg4Fmtp::default();
         let eles: Vec<&str> = raw_data.trim().splitn(2, ' ').collect();
         if eles.len() < 2 {
-            log::warn!("Mpeg4FmtpSdp parse err: {}", raw_data);
+            tracing::warn!("Mpeg4FmtpSdp parse err: {}", raw_data);
             return None;
         }
         if let Ok(payload_type) = eles[0].parse::<u16>() {
