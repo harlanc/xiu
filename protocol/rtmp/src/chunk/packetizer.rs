@@ -45,7 +45,7 @@ impl<'a, W: AsyncWrite + Unpin> ChunkPacketizer<'a, W> {
             let pre_msg_header = &mut pre_header.message_header;
 
             if cur_msg_header.timestamp < pre_msg_header.timestamp {
-                log::warn!(
+                tracing::warn!(
                     "Chunk stream id: {}, the current timestamp:{} is smaller than pre chunk timestamp: {}",
                     chunk_info.basic_header.chunk_stream_id,
                     cur_msg_header.timestamp,
@@ -110,7 +110,7 @@ impl<'a, W: AsyncWrite + Unpin> ChunkPacketizer<'a, W> {
             }
             1 | 2 => {
                 if message_header.timestamp_delta >= 0xFFFFFF {
-                    log::warn!(
+                    tracing::warn!(
                         "Now use extended timestamp for format {}, the value is: {}",
                         basic_header.format,
                         message_header.timestamp_delta

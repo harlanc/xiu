@@ -17,14 +17,15 @@ aws-credential-types = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
-log = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["full"] }
 toml = "1.0.3"
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 commonlib = { workspace = true }
-env_logger_extend = { workspace = true }
 hls = { workspace = true }
 httpflv = { workspace = true }
 rtmp = { workspace = true }

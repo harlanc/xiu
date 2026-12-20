@@ -150,7 +150,7 @@ impl Service {
         let api_listener = match &self.cfg.api {
             Some(c) if c.enabled => {
                 if !c.bind.is_loopback() && c.token.as_deref().unwrap_or("").is_empty() {
-                    log::warn!(
+                    tracing::warn!(
                         "management API is bound to non-loopback address {} without a bearer token!",
                         c.socket_addr()
                     );
@@ -181,7 +181,7 @@ impl Service {
                 )
                 .await
                 {
-                    log::error!("httpflv server error: {err}");
+                    tracing::error!("httpflv server error: {err}");
                 }
             }));
         }
@@ -196,7 +196,7 @@ impl Service {
                     hls_server::serve_listener_with_tls(listener, manager, auth, tls_acceptor, rx)
                         .await
                 {
-                    log::error!("hls server error: {err}");
+                    tracing::error!("hls server error: {err}");
                 }
             }));
         }
@@ -213,7 +213,7 @@ impl Service {
                     tokio::select! {
                         res = push_client.run() => {
                             if let Err(err) = res {
-                                log::error!("rtmp push client error: {err}");
+                                tracing::error!("rtmp push client error: {err}");
                             }
                         }
                         _ = wait_shutdown(&mut rx) => {}
@@ -224,7 +224,7 @@ impl Service {
             if let Some(pull_ep) = &c.pull {
                 if pull_ep.enabled {
                     let address = format!("{}:{}", pull_ep.address, pull_ep.port);
-                    log::info!("start rtmp pull client from address: {address}");
+                    tracing::info!("start rtmp pull client from address: {address}");
                     let (pull_tx, pull_rx) = mpsc::channel(64);
                     hub.set_pull_trigger(pull_tx);
                     let mut pull_client = PullClient::new(address, Arc::clone(&hub), pull_rx);
@@ -233,7 +233,7 @@ impl Service {
                         tokio::select! {
                             res = pull_client.run() => {
                                 if let Err(err) = res {
-                                    log::error!("rtmp pull client error: {err}");
+                                    tracing::error!("rtmp pull client error: {err}");
                                 }
                             }
                             _ = wait_shutdown(&mut rx) => {}
@@ -252,7 +252,7 @@ impl Service {
                     RtmpServer::serve_listener(listener, hub_rtmp, initial_gops, ring_cap, auth, rx)
                         .await
                 {
-                    log::error!("rtmp server error: {err}");
+                    tracing::error!("rtmp server error: {err}");
                 }
             }));
         }
@@ -265,7 +265,7 @@ impl Service {
                 if let Err(err) =
                     RtspServer::serve_listener_with_shutdown(listener, hub_rtsp, auth, rx).await
                 {
-                    log::error!("rtsp server error: {err}");
+                    tracing::error!("rtsp server error: {err}");
                 }
             }));
         }
@@ -279,7 +279,7 @@ impl Service {
                 if let Err(err) =
                     WebRTCServer::serve(listener, udp_socket, public_ips, hub_rtc, auth, rx).await
                 {
-                    log::error!("webrtc server error: {err}");
+                    tracing::error!("webrtc server error: {err}");
                 }
             }));
         }
@@ -292,7 +292,7 @@ impl Service {
             self.tasks.push(tokio::spawn(async move {
                 if let Err(err) = SrtServer::serve_socket(socket, srt_cfg, hub_srt, auth, rx).await
                 {
-                    log::error!("srt server error: {err}");
+                    tracing::error!("srt server error: {err}");
                 }
             }));
         }
@@ -301,7 +301,7 @@ impl Service {
             let rx = shutdown_rx.clone();
             self.tasks.push(tokio::spawn(async move {
                 if let Err(err) = server.serve_with_shutdown(rx).await {
-                    log::error!("moq server error: {err}");
+                    tracing::error!("moq server error: {err}");
                 }
             }));
         }
@@ -321,7 +321,7 @@ impl Service {
             let rx = shutdown_rx.clone();
             self.tasks.push(tokio::spawn(async move {
                 if let Err(err) = api::serve_listener(listener, state, rx).await {
-                    log::error!("management api server error: {err}");
+                    tracing::error!("management api server error: {err}");
                 }
             }));
         }
@@ -333,7 +333,7 @@ impl Service {
     }
 
     pub async fn shutdown(&mut self) {
-        log::info!("shutting down xiu services gracefully...");
+        tracing::info!("shutting down xiu services gracefully...");
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }

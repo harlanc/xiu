@@ -21,13 +21,13 @@ chrono = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 indexmap = { workspace = true }
-log = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["alloc", "raw_value", "std"] }
 sha2 = "0.10"
 smallvec = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
 
 bytesio = { workspace = true }
 commonlib = { workspace = true }

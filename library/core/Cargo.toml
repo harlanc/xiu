@@ -13,8 +13,8 @@ edition = "2021"
 [dependencies]
 arc-swap = "1.8.2"
 bytes = { workspace = true }
+commonlib = { workspace = true }
 dashmap = { workspace = true }
-log = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { version = "0.13", features = ["json"] }
 serde = { workspace = true, features = ["derive"] }
@@ -27,6 +27,7 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
 ] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util", "time", "sync"] }

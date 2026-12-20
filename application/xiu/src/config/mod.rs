@@ -93,6 +93,22 @@ fn default_log_level() -> String {
     String::from("info")
 }
 
+fn default_log_rotate() -> String {
+    String::from("day")
+}
+
+fn default_log_path() -> String {
+    String::from("./logs")
+}
+
+fn default_log_max_files() -> usize {
+    7
+}
+
+fn default_log_prefix() -> String {
+    String::from("xiu")
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -208,7 +224,7 @@ impl Config {
             auth: AuthSecretConfig::default(),
             log: Some(LogConfig {
                 level: log_level,
-                file: None,
+                ..LogConfig::default()
             }),
         }
     }
@@ -293,6 +309,9 @@ impl Config {
         }
         if let Some(c) = &self.api {
             check_port("TCP", &mut tcp_listeners, "api", c.enabled, c.bind, c.port)?;
+        }
+        if let Some(log_cfg) = &self.log {
+            log_cfg.validate()?;
         }
 
         if tcp_listeners.is_empty() && udp_listeners.is_empty() {
@@ -789,12 +808,88 @@ pub struct S3Config {
     pub prefix: Option<String>,
 }
 
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub format: LogFormat,
+    #[serde(default = "default_true")]
+    pub console: bool,
     pub file: Option<LogFile>,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            filter: None,
+            format: LogFormat::Text,
+            console: true,
+            file: None,
+        }
+    }
+}
+
+impl LogConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let directive = match &self.filter {
+            Some(f) => {
+                let trimmed = f.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.filter must not be empty when set".to_owned(),
+                    ));
+                }
+                trimmed
+            }
+            None => {
+                let trimmed = self.level.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.level must not be empty".to_owned(),
+                    ));
+                }
+                trimmed
+            }
+        };
+        tracing_subscriber::EnvFilter::try_new(directive)
+            .map_err(|e| ConfigError::Invalid(format!("invalid log filter '{directive}': {e}")))?;
+
+        if let Some(file) = &self.file {
+            match file.rotate.trim() {
+                "day" | "hour" | "minute" | "never" => {}
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "invalid log.file.rotate '{other}', expected day|hour|minute|never"
+                    )));
+                }
+            }
+            if file.enabled {
+                if file.path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.file.path must not be empty when enabled".to_owned(),
+                    ));
+                }
+                if file.prefix.trim().is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.file.prefix must not be empty when enabled".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -802,8 +897,14 @@ pub struct LogConfig {
 pub struct LogFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_log_rotate")]
     pub rotate: String,
+    #[serde(default = "default_log_path")]
     pub path: String,
+    #[serde(default = "default_log_max_files")]
+    pub max_files: usize,
+    #[serde(default = "default_log_prefix")]
+    pub prefix: String,
 }
 
 pub fn load(cfg_path: &str) -> Result<Config, ConfigError> {

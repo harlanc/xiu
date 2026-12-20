@@ -1,10 +1,12 @@
 use super::session::server_session;
 use commonlib::auth::Auth;
+use commonlib::trace::TraceId;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 
 pub struct RtmpServer {
@@ -60,15 +62,24 @@ impl RtmpServer {
         auth: Option<Auth>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), Error> {
-        log::info!("Rtmp server listening on tcp://{}", listener.local_addr()?);
+        tracing::info!("Rtmp server listening on tcp://{}", listener.local_addr()?);
 
         loop {
-            let (tcp_stream, _) = tokio::select! {
+            let (tcp_stream, peer_addr) = tokio::select! {
                 biased;
                 _ = wait_shutdown(&mut shutdown) => break,
                 res = listener.accept() => res?,
             };
 
+            let session_span = tracing::info_span!(
+                parent: None,
+                "session",
+                trace_id = %TraceId::next(),
+                proto = "rtmp",
+                peer = %peer_addr,
+                stream = tracing::field::Empty,
+                gen = tracing::field::Empty,
+            );
             let mut session = server_session::ServerSession::with_shutdown(
                 tcp_stream,
                 Arc::clone(&hub),
@@ -77,16 +88,19 @@ impl RtmpServer {
                 auth.clone(),
                 Some(shutdown.clone()),
             );
-            tokio::spawn(async move {
-                if let Err(err) = session.run().await {
-                    log::info!(
-                        "rtmp server session closed: app_name: {}, stream_name: {}, err: {}",
-                        session.app_name,
-                        session.stream_name,
-                        err
-                    );
+            tokio::spawn(
+                async move {
+                    if let Err(err) = session.run().await {
+                        tracing::info!(
+                            "rtmp server session closed: app_name: {}, stream_name: {}, err: {}",
+                            session.app_name,
+                            session.stream_name,
+                            err
+                        );
+                    }
                 }
-            });
+                .instrument(session_span),
+            );
         }
         Ok(())
     }

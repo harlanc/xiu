@@ -18,7 +18,6 @@ members = [
   "library/container/fmp4",
   "library/container/mpegts",
   "library/codec",
-  "library/logger",
   "library/common",
 ]
 
@@ -31,7 +30,6 @@ license = "MIT"
 # Internal workspace crates (single source of truth for version + path)
 bytesio = { version = "0.4.0", path = "library/bytesio" }
 commonlib = { version = "0.2.0", path = "library/common" }
-env_logger_extend = { version = "0.2.0", path = "library/logger" }
 hls = { version = "0.6.2", path = "protocol/hls", default-features = false }
 httpflv = { version = "0.5.2", path = "protocol/httpflv", default-features = false }
 rtmp = { version = "0.7.2", path = "protocol/rtmp", default-features = false }
@@ -91,6 +89,9 @@ thiserror = "2"
 tokio = { version = "1.49.0", default-features = false }
 tokio-rustls = { version = "0.26.4", default-features = false }
 tokio-util = "0.7.18"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json", "chrono", "registry", "tracing-log"] }
 url = "2.5.8"
 
 [profile.release]

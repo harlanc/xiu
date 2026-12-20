@@ -69,7 +69,7 @@ impl Unmarshal for Uri {
         } else if url.starts_with("/whip") || url.starts_with("/whep") {
             uri.schema = Schema::WEBRTC;
         } else {
-            log::warn!("cannot judge the schema: {}", url);
+            tracing::warn!("cannot judge the schema: {}", url);
             uri.schema = Schema::UNKNOWN;
         }
 
@@ -93,11 +93,11 @@ impl Unmarshal for Uri {
 
                             path_with_query
                         } else {
-                            log::error!("cannot find split '/' for host:port and path?query.");
+                            tracing::error!("cannot find split '/' for host:port and path?query.");
                             return None;
                         }
                     } else {
-                        log::error!("cannot find RTSP prefix.");
+                        tracing::error!("cannot find RTSP prefix.");
                         return None;
                     };
                 rtsp_path_with_query
@@ -200,7 +200,7 @@ impl Unmarshal for HttpRequest {
                             }
                         }
                     } else {
-                        log::error!("cannot get a Uri.");
+                        tracing::error!("cannot get a Uri.");
                         return None;
                     }
                 }
@@ -231,7 +231,7 @@ impl Unmarshal for HttpRequest {
         } else {
             return None;
         };
-        log::trace!(
+        tracing::trace!(
             "header_end_idx is: {} {}",
             header_end_idx,
             request_data.len()

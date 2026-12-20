@@ -81,4 +81,14 @@ key = ""
 password = ""
 
 [log]
-level = "info"
+level = "info"           # trace | debug | info | warn | error
+# filter = "info,rtmp=debug" # Optional fine-grained EnvFilter directive (RUST_LOG env overrides)
+format = "text"          # "text" (default) | "json" (structured JSON with flattened active span fields)
+console = true           # Output to stdout (can remain enabled alongside [log.file])
+
+[log.file]
+enabled = false
+rotate = "day"           # "day" | "hour" | "minute" | "never"
+path = "./logs"
+max_files = 7            # Retain latest N rotated log files (0 disables cleanup)
+prefix = "xiu"           # File pattern: <prefix>.YYYY-MM-DD.log

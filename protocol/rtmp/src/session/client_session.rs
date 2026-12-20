@@ -540,6 +540,7 @@ impl ClientSession {
                         self.remote_addr,
                     )
                     .await?;
+                    tracing::Span::current().record("gen", publisher.stream().generation);
                     self.publisher = Some(publisher);
                 }
                 "NetConnection.Connect.ReconnectRequest" => {

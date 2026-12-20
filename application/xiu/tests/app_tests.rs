@@ -1806,3 +1806,633 @@ async fn service_webrtc_dual_prebind_fail_fast_and_public_ip_candidate_advertise
 
     svc.shutdown().await;
 }
+
+#[derive(Clone, Default)]
+struct SharedMemWriter {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+struct MemGuard(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for MemGuard {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedMemWriter {
+    type Writer = MemGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        MemGuard(Arc::clone(&self.buf))
+    }
+}
+
+impl SharedMemWriter {
+    fn take_string(&self) -> String {
+        let mut guard = self.buf.lock().unwrap();
+        let out = String::from_utf8_lossy(&guard).into_owned();
+        guard.clear();
+        out
+    }
+}
+
+async fn http_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let payload = body.unwrap_or("");
+    let mut hdrs = String::new();
+    if let Some(t) = token {
+        hdrs.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        hdrs.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() {
+        hdrs.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdrs}Connection: close\r\n\r\n{payload}"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut parsed_headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            parsed_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        }
+    }
+    (status, parsed_headers, resp_body.to_owned())
+}
+
+#[test]
+fn log_config_backward_compatibility_and_validation() {
+    // 1. Legacy [log] + [log.file] without new fields must stay 100% backward-compatible
+    let legacy: Config = toml::from_str(
+        r#"
+        [rtmp]
+        port = 19355
+
+        [log]
+        level = "debug"
+
+        [log.file]
+        enabled = true
+        rotate = "hour"
+        path = "./logs"
+        "#,
+    )
+    .unwrap();
+    legacy.validate().unwrap();
+    let log_cfg = legacy.log.unwrap();
+    assert_eq!(log_cfg.level, "debug");
+    assert!(log_cfg.filter.is_none());
+    assert_eq!(log_cfg.format, xiu::config::LogFormat::Text);
+    assert!(log_cfg.console);
+    let file_cfg = log_cfg.file.unwrap();
+    assert!(file_cfg.enabled);
+    assert_eq!(file_cfg.rotate, "hour");
+    assert_eq!(file_cfg.max_files, 7);
+    assert_eq!(file_cfg.prefix, "xiu");
+
+    // 2. Extended [log] with JSON format, fine-grained filter, and "never" rotation
+    let extended: Config = toml::from_str(
+        r#"
+        [rtmp]
+        port = 19356
+
+        [log]
+        level = "info"
+        filter = "info,rtmp=debug,[{stream=\"live/test\"}]=trace"
+        format = "json"
+        console = false
+
+        [log.file]
+        enabled = true
+        rotate = "never"
+        path = "/tmp/xiu-logs"
+        max_files = 0
+        prefix = "xiu-edge"
+        "#,
+    )
+    .unwrap();
+    extended.validate().unwrap();
+    let ext_log = extended.log.unwrap();
+    assert_eq!(ext_log.format, xiu::config::LogFormat::Json);
+    assert!(!ext_log.console);
+    assert_eq!(ext_log.file.as_ref().unwrap().max_files, 0);
+
+    // 3. Invalid rotate mode, format, or broken EnvFilter syntax must be rejected
+    assert!(
+        toml::from_str::<Config>("[rtmp]\nport = 1935\n[log]\nformat = \"xml\"\n").is_err(),
+        "unsupported log.format must fail TOML deserialization"
+    );
+    let bad_rotate: Config = toml::from_str(
+        "[rtmp]\nport = 1935\n[log.file]\nenabled = true\nrotate = \"weekly\"\npath = \"./logs\"\n",
+    )
+    .unwrap();
+    assert!(bad_rotate.validate().is_err());
+
+    let bad_filter: Config =
+        toml::from_str("[rtmp]\nport = 1935\n[log]\nfilter = \"info,[{stream=\"\n").unwrap();
+    assert!(bad_filter.validate().is_err());
+}
+
+#[test]
+fn tracing_cross_spawn_propagation_dynamic_record_json_and_hot_reload() {
+    use commonlib::trace::TraceId;
+    use tracing::Instrument;
+    use xiu::config::LogFormat;
+
+    let writer = SharedMemWriter::default();
+    let (sub, reload_handle) =
+        xiu::logger::build_writer_subscriber("info", LogFormat::Json, false, writer.clone())
+            .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let expected_tid = TraceId::next();
+
+    tracing::subscriber::with_default(sub, || {
+        rt.block_on(async {
+            // Find an unused closed port so Hub's async webhook worker deterministically logs a warn!
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let hub = xiu_core::hub::Hub::with_webhooks(xiu_core::hub::WebhookConfig {
+                on_play: Some(format!("http://127.0.0.1:{closed_port}/on_play")),
+                timeout_ms: 200,
+                ..Default::default()
+            });
+
+            let key = StreamKey::new("live", "demo").unwrap();
+            let pub_guard = hub
+                .publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+                .await
+                .unwrap();
+            let gen = pub_guard.stream.generation;
+            pub_guard
+                .stream
+                .ring
+                .set_audio_config(AudioCodecConfig::Opus {
+                    sample_rate: 48_000,
+                    channels: 2,
+                });
+
+            let session_span = tracing::info_span!(
+                parent: None,
+                "session",
+                trace_id = %expected_tid,
+                proto = "rtmp",
+                peer = "127.0.0.1:54321",
+                stream = tracing::field::Empty,
+                gen = tracing::field::Empty,
+            );
+
+            // Level-1 -> Level-2 nested tokio::spawn + dynamic Span::record + Hub webhook + detached audio_bridge
+            let hub_clone = Arc::clone(&hub);
+            let stream_arc = Arc::clone(&pub_guard.stream);
+            let key_clone = key.clone();
+            tokio::spawn(
+                async move {
+                    let cur = tracing::Span::current();
+                    cur.record("stream", tracing::field::display(&key_clone));
+                    cur.record("gen", gen);
+
+                    // Debug must be filtered out while directive is "info"
+                    tracing::debug!("debug_before_reload");
+
+                    // Trigger shared audio_bridge from inside viewer's session span;
+                    // bridge must get its OWN independent stream_job trace_id (not expected_tid!)
+                    let base_reader = stream_arc
+                        .ring
+                        .subscribe(xiu_core::ring::LagPolicy::LiveSmooth { initial_gops: 1 });
+                    let mut bridged_reader = stream_arc.upgrade_aac_reader(
+                        base_reader,
+                        xiu_core::ring::LagPolicy::LiveSmooth { initial_gops: 1 },
+                        |_sr, _ch| {
+                            Some((
+                                Bytes::from_static(&[0x11, 0x90]),
+                                48_000,
+                                2,
+                                |_pts: i64,
+                                 _data: &[u8],
+                                 out: &mut xiu_core::hub::BridgeAudioFrames| {
+                                    tracing::info!("bridge_step_executed");
+                                    out.push((0, Bytes::from_static(&[0xAA, 0xBB])));
+                                },
+                            ))
+                        },
+                    );
+                    stream_arc.ring.push(Arc::new(MediaFrame {
+                        dts_us: 0,
+                        pts_us: 0,
+                        payload: FramePayload::Audio {
+                            codec: xiu_core::media::AudioCodec::Opus,
+                            data: Bytes::from_static(&[0x01, 0x02]),
+                        },
+                    }));
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), bridged_reader.next_batch(8))
+                            .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), bridged_reader.next_batch(8))
+                            .await;
+
+                    let nested = tokio::spawn(
+                        async move {
+                            tracing::info!("nested_child_event");
+                            hub_clone.notify_play(&key_clone, "rtmp", Some("127.0.0.1:54321"));
+                        }
+                        .instrument(tracing::Span::current()),
+                    );
+                    nested.await.unwrap();
+                }
+                .instrument(session_span.clone()),
+            )
+            .await
+            .unwrap();
+
+            // Wait briefly for the background webhook worker to fail connecting to closed_port and log warn!
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let current_logs = writer.buf.lock().unwrap().clone();
+                if String::from_utf8_lossy(&current_logs).contains("webhook post failed") {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for async webhook warning log"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Hot-reload filter to enable debug ONLY for stream="live/demo" (including already-active spans!)
+            let targeted_filter =
+                xiu::logger::HotFilter::try_new("info,[{stream=\"live/demo\"}]=debug").unwrap();
+            reload_handle.reload(targeted_filter).unwrap();
+
+            let other_span = tracing::info_span!(
+                parent: None,
+                "session",
+                trace_id = %TraceId::next(),
+                proto = "rtmp",
+                peer = "127.0.0.1:55555",
+                stream = "live/other",
+                gen = 99u64,
+            );
+            async {
+                tracing::debug!("debug_other_stream_must_stay_muted");
+            }
+            .instrument(other_span)
+            .await;
+
+            async {
+                tracing::debug!("debug_target_stream_after_reload");
+            }
+            .instrument(session_span)
+            .await;
+
+            drop(pub_guard);
+        });
+    });
+
+    let output = writer.take_string();
+    assert!(
+        !output.contains("\x1b["),
+        "JSON output must contain zero ANSI codes"
+    );
+    assert!(!output.contains("debug_before_reload"));
+    assert!(!output.contains("debug_other_stream_must_stay_muted"));
+
+    let mut saw_nested = false;
+    let mut saw_webhook = false;
+    let mut saw_bridge = false;
+    let mut saw_targeted_debug = false;
+
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("invalid JSON log line: {e}: {line}"));
+        let msg = v["message"].as_str().unwrap_or("");
+        let span = &v["span"];
+        match msg {
+            "nested_child_event" => {
+                saw_nested = true;
+                assert_eq!(span["name"], "session");
+                assert_eq!(span["trace_id"], expected_tid.as_str());
+                assert_eq!(span["proto"], "rtmp");
+                assert_eq!(span["stream"], "live/demo");
+                assert_eq!(span["gen"], 1);
+            }
+            m if m.starts_with("webhook post failed") => {
+                saw_webhook = true;
+                assert_eq!(
+                    span["trace_id"],
+                    expected_tid.as_str(),
+                    "Hub background webhook worker must inherit caller session trace_id"
+                );
+                assert_eq!(span["stream"], "live/demo");
+            }
+            "bridge_step_executed" => {
+                saw_bridge = true;
+                assert_eq!(span["name"], "stream_job");
+                assert_eq!(span["job"], "audio_bridge");
+                assert_eq!(span["stream"], "live/demo");
+                assert_eq!(span["gen"], 1);
+                let bridge_tid = span["trace_id"].as_str().unwrap();
+                assert_ne!(
+                    bridge_tid,
+                    expected_tid.as_str(),
+                    "shared audio_bridge stream_job must not inherit first viewer's trace_id"
+                );
+                assert_eq!(bridge_tid.len(), 16);
+            }
+            "debug_target_stream_after_reload" => {
+                saw_targeted_debug = true;
+                assert_eq!(span["trace_id"], expected_tid.as_str());
+                assert_eq!(span["stream"], "live/demo");
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        saw_nested,
+        "missing nested_child_event in JSON logs:\n{output}"
+    );
+    assert!(
+        saw_webhook,
+        "missing webhook post failed in JSON logs:\n{output}"
+    );
+    assert!(
+        saw_bridge,
+        "missing bridge_step_executed in JSON logs:\n{output}"
+    );
+    assert!(
+        saw_targeted_debug,
+        "missing debug_target_stream_after_reload after reload:\n{output}"
+    );
+}
+
+#[test]
+fn non_blocking_file_appender_zero_ansi_and_rtmp_httpflv_trace_e2e() {
+    let dir = TempDir::new("nonblocking-log");
+    let file_cfg = xiu::config::LogFile {
+        enabled: true,
+        rotate: String::from("never"),
+        path: dir.path().to_string_lossy().into_owned(),
+        max_files: 3,
+        prefix: String::from("xiu-sample"),
+    };
+
+    let (nb_writer, file_guard) = xiu::logger::build_non_blocking_file(&file_cfg).unwrap();
+    let (sub, _reload) = xiu::logger::build_writer_subscriber(
+        "debug",
+        xiu::config::LogFormat::Text,
+        false,
+        nb_writer,
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    tracing::subscriber::with_default(sub, || {
+        rt.block_on(async {
+            let hub = xiu_core::hub::Hub::new();
+            let flv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let flv_port = flv_listener.local_addr().unwrap().port();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let auth = Some(commonlib::auth::Auth::new(
+                String::new(),
+                String::from("topsecret"),
+                None,
+                commonlib::auth::AuthAlgorithm::Simple,
+                commonlib::auth::AuthType::Pull,
+            ));
+
+            let hub_srv = Arc::clone(&hub);
+            let srv_task = tokio::spawn(async move {
+                let _ = httpflv::server::serve_listener_with_options(
+                    flv_listener,
+                    hub_srv,
+                    auth,
+                    false,
+                    shutdown_rx,
+                )
+                .await;
+            });
+
+            // 1. Valid X-Trace-Id header -> auth rejection logs inside session span with custom trace_id & dynamic stream
+            let mut c1 = TcpStream::connect(("127.0.0.1", flv_port)).await.unwrap();
+            c1.write_all(
+                format!(
+                    "GET /live/missing_one.flv HTTP/1.1\r\nHost: 127.0.0.1:{flv_port}\r\nX-Trace-Id: upstream-trace_001\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut resp1 = Vec::new();
+            c1.read_to_end(&mut resp1).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 401"));
+
+            // 2. Malicious X-Trace-Id header with ANSI escape -> sanitized to 16-hex fallback TraceId
+            let mut c2 = TcpStream::connect(("127.0.0.1", flv_port)).await.unwrap();
+            c2.write_all(
+                format!(
+                    "GET /live/bad_hdr.flv HTTP/1.1\r\nHost: 127.0.0.1:{flv_port}\r\nX-Trace-Id: evil;inject\x1b[31m\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut resp2 = Vec::new();
+            c2.read_to_end(&mut resp2).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 401"));
+
+            let _ = shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        });
+    });
+
+    // Dropping WorkerGuard must flush all background queued log bytes synchronously
+    drop(file_guard);
+
+    let log_path = dir.path().join("xiu-sample.log");
+    let disk_text = std::fs::read_to_string(&log_path)
+        .expect("RollingFileAppender must create and flush xiu-sample.log on WorkerGuard drop");
+    assert!(!disk_text.is_empty(), "flushed log file must not be empty");
+    assert!(
+        !disk_text.contains('\x1b'),
+        "file log output must contain zero ANSI escape sequences:\n{disk_text}"
+    );
+    assert!(
+        disk_text.contains("Httpflv server listening"),
+        "expected HTTP-FLV startup log in file:\n{disk_text}"
+    );
+    assert!(
+        disk_text.contains("upstream-trace_001") && disk_text.contains("live/missing_one"),
+        "expected validated X-Trace-Id and recorded stream key in flushed file:\n{disk_text}"
+    );
+    assert!(
+        disk_text.contains("live/bad_hdr") && !disk_text.contains("evil;inject"),
+        "untrusted X-Trace-Id characters must be replaced by internal TraceId:\n{disk_text}"
+    );
+}
+
+#[tokio::test]
+async fn api_log_hot_reload_validation_and_x_trace_id_echo() {
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let token = "log-admin-secret";
+    let hub = xiu_core::hub::Hub::new();
+    let rtsp_pulls =
+        xrtsp::relay::pull_client_manager::RtspPullClientManager::new(Arc::clone(&hub));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = xiu::api::ApiState {
+        hub,
+        rtsp_pulls,
+        token: Some(Arc::from(token)),
+    };
+    let srv_task = tokio::spawn(async move {
+        let _ = xiu::api::serve_listener(api_listener, state, shutdown_rx).await;
+    });
+
+    // 1. Unauthenticated access to /api/log must return 401 and still echo sanitized x-trace-id
+    let (st_unauth, hdrs_unauth, _) = http_request_with_headers(
+        api_port,
+        "GET",
+        "/api/log",
+        None,
+        &[("X-Trace-Id", "audit-unauth-01")],
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, 401);
+    assert_eq!(
+        hdrs_unauth
+            .iter()
+            .find(|(k, _)| k == "x-trace-id")
+            .map(|(_, v)| v.as_str()),
+        Some("audit-unauth-01")
+    );
+
+    // 2. Untrusted X-Trace-Id must be sanitized to 16-hex internal TraceId in response header
+    let (st_sanitized, hdrs_sanitized, _) = http_request_with_headers(
+        api_port,
+        "GET",
+        "/api/log",
+        Some(token),
+        &[("X-Trace-Id", "bad value;with spaces!")],
+        None,
+    )
+    .await;
+    assert_eq!(st_sanitized, 200);
+    let echoed_tid = hdrs_sanitized
+        .iter()
+        .find(|(k, _)| k == "x-trace-id")
+        .map(|(_, v)| v.as_str())
+        .expect("x-trace-id header must be present");
+    assert_eq!(echoed_tid.len(), 16);
+    assert!(echoed_tid
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    // 3. Valid PUT /api/log updates active filter immediately
+    let new_directive = "info,[{stream=\"live/hot_debug\"}]=debug";
+    let put_body = serde_json::json!({ "filter": new_directive }).to_string();
+    let (st_put, hdrs_put, body_put) = http_request_with_headers(
+        api_port,
+        "PUT",
+        "/api/log",
+        Some(token),
+        &[("X-Trace-Id", "ops-hot-reload.1")],
+        Some(&put_body),
+    )
+    .await;
+    assert_eq!(st_put, 200);
+    assert_eq!(
+        hdrs_put
+            .iter()
+            .find(|(k, _)| k == "x-trace-id")
+            .map(|(_, v)| v.as_str()),
+        Some("ops-hot-reload.1")
+    );
+    let put_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
+    assert_eq!(put_json["filter"], new_directive);
+
+    let (st_get, _, body_get) =
+        http_request_with_headers(api_port, "GET", "/api/log", Some(token), &[], None).await;
+    assert_eq!(st_get, 200);
+    let get_json: serde_json::Value = serde_json::from_str(&body_get).unwrap();
+    assert_eq!(get_json["filter"], new_directive);
+
+    // 4. Invalid EnvFilter syntax or empty directive must return 400 Bad Request without corrupting current filter
+    for invalid in ["", "   ", "info,[{stream="] {
+        let bad_body = serde_json::json!({ "filter": invalid }).to_string();
+        let (st_bad, _, _) = http_request_with_headers(
+            api_port,
+            "PUT",
+            "/api/log",
+            Some(token),
+            &[],
+            Some(&bad_body),
+        )
+        .await;
+        assert_eq!(
+            st_bad, 400,
+            "invalid filter {invalid:?} must be rejected with 400"
+        );
+    }
+
+    let (_, _, body_after_bad) =
+        http_request_with_headers(api_port, "GET", "/api/log", Some(token), &[], None).await;
+    let after_json: serde_json::Value = serde_json::from_str(&body_after_bad).unwrap();
+    assert_eq!(after_json["filter"], new_directive);
+
+    // Restore default "info" filter cleanly
+    let reset_body = serde_json::json!({ "filter": "info" }).to_string();
+    let (st_reset, _, _) = http_request_with_headers(
+        api_port,
+        "PUT",
+        "/api/log",
+        Some(token),
+        &[],
+        Some(&reset_body),
+    )
+    .await;
+    assert_eq!(st_reset, 200);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+}

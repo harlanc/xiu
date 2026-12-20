@@ -551,6 +551,9 @@ impl ServerSession {
 
         (self.stream_name, self.query) =
             RtmpUrlParser::parse_stream_name_with_query(&raw_stream_name);
+        if let Ok(k) = StreamKey::new(&self.app_name, &self.stream_name) {
+            tracing::Span::current().record("stream", tracing::field::display(&k));
+        }
 
         if let Some(auth) = &self.auth {
             auth.authenticate(
@@ -588,6 +591,7 @@ impl ServerSession {
                 value: SessionErrorValue::NoMediaDataReceived,
             });
         };
+        tracing::Span::current().record("gen", stream.generation);
         let ring_reader = if self.client_caps.to_mux_preference().enhanced_opus {
             ring_reader
         } else {
@@ -674,6 +678,10 @@ impl ServerSession {
             }
         }
 
+        if let Ok(k) = StreamKey::new(&self.app_name, &self.stream_name) {
+            tracing::Span::current().record("stream", tracing::field::display(&k));
+        }
+
         if let Some(auth) = &self.auth {
             auth.authenticate(
                 &self.stream_name,
@@ -706,6 +714,9 @@ impl ServerSession {
             self.remote_addr,
         )
         .await?;
+        let cur_span = tracing::Span::current();
+        cur_span.record("stream", tracing::field::display(&publisher.stream().key));
+        cur_span.record("gen", publisher.stream().generation);
         self.publisher = Some(publisher);
 
         EventMessagesWriter::new(&mut self.writer)
