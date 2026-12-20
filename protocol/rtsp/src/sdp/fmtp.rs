@@ -30,10 +30,19 @@ pub struct Mpeg4Fmtp {
     pub index_delta_length: u16,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Av1Fmtp {
+    pub payload_type: u16,
+    pub profile: Option<u8>,
+    pub level_idx: Option<u8>,
+    pub tier: Option<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Fmtp {
     H264(H264Fmtp),
     H265(H265Fmtp),
+    Av1(Av1Fmtp),
     Mpeg4(Mpeg4Fmtp),
 }
 
@@ -42,6 +51,7 @@ impl Fmtp {
         match codec.to_ascii_lowercase().as_str() {
             "h264" => H264Fmtp::unmarshal(raw_data).map(Fmtp::H264),
             "h265" | "hevc" => H265Fmtp::unmarshal(raw_data).map(Fmtp::H265),
+            "av1" => Av1Fmtp::unmarshal(raw_data).map(Fmtp::Av1),
             "mpeg4-generic" => Mpeg4Fmtp::unmarshal(raw_data).map(Fmtp::Mpeg4),
             _ => None,
         }
@@ -51,6 +61,7 @@ impl Fmtp {
         match self {
             Fmtp::H264(h264fmtp) => h264fmtp.marshal(),
             Fmtp::H265(h265fmtp) => h265fmtp.marshal(),
+            Fmtp::Av1(av1fmtp) => av1fmtp.marshal(),
             Fmtp::Mpeg4(mpeg4fmtp) => mpeg4fmtp.marshal(),
         }
     }
@@ -164,6 +175,51 @@ impl Marshal for H265Fmtp {
             "{} sprop-vps={}; sprop-sps={}; sprop-pps={}\r\n",
             self.payload_type, vps_str, sps_str, pps_str
         )
+    }
+}
+
+impl Unmarshal for Av1Fmtp {
+    fn unmarshal(raw_data: &str) -> Option<Self> {
+        let mut av1_fmtp = Av1Fmtp::default();
+        let eles: Vec<&str> = raw_data.trim().splitn(2, ' ').collect();
+        if eles.is_empty() {
+            return None;
+        }
+        av1_fmtp.payload_type = eles[0].parse::<u16>().ok()?;
+        if let Some(params) = eles.get(1) {
+            for parameter in params.split(';') {
+                let Some((k, v)) = parameter.trim().split_once('=') else {
+                    continue;
+                };
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "profile" => av1_fmtp.profile = v.trim().parse::<u8>().ok(),
+                    "level-idx" => av1_fmtp.level_idx = v.trim().parse::<u8>().ok(),
+                    "tier" => av1_fmtp.tier = v.trim().parse::<u8>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        Some(av1_fmtp)
+    }
+}
+
+impl Marshal for Av1Fmtp {
+    fn marshal(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if let Some(profile) = self.profile {
+            parts.push(format!("profile={profile}"));
+        }
+        if let Some(level_idx) = self.level_idx {
+            parts.push(format!("level-idx={level_idx}"));
+        }
+        if let Some(tier) = self.tier {
+            parts.push(format!("tier={tier}"));
+        }
+        if parts.is_empty() {
+            format!("{} profile=0\r\n", self.payload_type)
+        } else {
+            format!("{} {}\r\n", self.payload_type, parts.join(";"))
+        }
     }
 }
 

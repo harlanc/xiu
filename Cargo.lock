@@ -803,9 +803,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.11.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "bytes-utils"
@@ -824,7 +824,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "log",
- "rand 0.10.0",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -2315,9 +2315,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.182"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6800badb6cb2082ffd7b6a67e6125bb39f18782f793520caee8cb8846be06112"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "litemap"
@@ -2393,6 +2393,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2444,8 +2453,21 @@ dependencies = [
  "bitflags 1.3.2",
  "cfg-if",
  "libc",
- "memoffset",
+ "memoffset 0.7.1",
  "pin-utils",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.11.0",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset 0.9.1",
 ]
 
 [[package]]
@@ -2867,9 +2889,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.0"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc266eb313df6c5c09c1c7b1fbe2510961e5bcd3add930c1e31f7ed9da0feff8"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.0",
  "getrandom 0.4.1",
@@ -3083,6 +3105,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc-rtcp"
+version = "0.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca4d923992e9a7f15aa1f15fd5528d2169826a06d1f3367fc6d685634e6889f"
+dependencies = [
+ "bytes",
+ "rtc-shared",
+]
+
+[[package]]
+name = "rtc-rtp"
+version = "0.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e4148122f544f7834671c1f26cb62bc9cf802db0f225917be8891d05feb38c3"
+dependencies = [
+ "bytes",
+ "memchr",
+ "rand 0.10.5",
+ "rtc-shared",
+ "serde",
+]
+
+[[package]]
+name = "rtc-shared"
+version = "0.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eae9f91b1d59a3242caa1ff297364bd19c52ef411160cda04a37d8a254a0fb9"
+dependencies = [
+ "bitflags 1.3.2",
+ "bytes",
+ "nix 0.31.3",
+ "rand 0.10.5",
+ "serde",
+ "substring",
+ "thiserror 2.0.18",
+ "url",
+ "winapi",
+]
+
+[[package]]
 name = "rtcp"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3106,7 +3168,7 @@ dependencies = [
  "hmac",
  "indexmap",
  "log",
- "rand 0.10.0",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2",
@@ -4402,7 +4464,7 @@ dependencies = [
  "ipnet",
  "lazy_static",
  "log",
- "nix",
+ "nix 0.26.4",
  "portable-atomic",
  "rand 0.9.2",
  "thiserror 1.0.69",
@@ -5010,14 +5072,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrtp"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "rtc-rtcp",
+ "rtc-rtp",
+ "rtc-shared",
+ "smallvec",
+ "thiserror 2.0.18",
+ "xiu-codec",
+ "xiu-core",
+]
+
+[[package]]
 name = "xrtsp"
 version = "0.4.0"
 dependencies = [
- "async-trait",
  "base64",
- "byteorder",
  "bytes",
- "bytesio",
  "chrono",
  "commonlib",
  "dashmap",
@@ -5026,12 +5100,12 @@ dependencies = [
  "indexmap",
  "lazy_static",
  "log",
- "rand 0.10.0",
- "serde_json",
+ "rand 0.10.5",
  "smallvec",
  "tokio",
  "xiu-codec",
  "xiu-core",
+ "xrtp",
 ]
 
 [[package]]
@@ -5047,7 +5121,7 @@ dependencies = [
  "hmac",
  "httpflv",
  "log",
- "rand 0.10.0",
+ "rand 0.10.5",
  "serde",
  "sha1",
  "smallvec",
@@ -5070,7 +5144,7 @@ dependencies = [
  "http 1.4.0",
  "log",
  "parking_lot",
- "rand 0.10.0",
+ "rand 0.10.5",
  "rustls 0.23.37",
  "smallvec",
  "tokio",

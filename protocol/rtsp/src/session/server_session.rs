@@ -1,12 +1,10 @@
 use super::define::{self, rtsp_method_name};
 use super::errors::SessionError;
 use super::{
-    get_header_ci, push_unpacked_items, read_wire_frame, write_interleaved_packet, write_rtsp_text,
-    RtspWireFrame, UdpInboundPacket, RTSP_IO_TIMEOUT,
+    get_header_ci, read_wire_frame, write_interleaved_packet, write_rtsp_text, RtspWireFrame,
+    UdpInboundPacket, RTSP_IO_TIMEOUT,
 };
 use crate::global_trait::{Marshal, Unmarshal};
-use crate::rtp::utils::UnpackedItem;
-use crate::rtp::{RtpPacket, RtpPiece};
 use crate::rtsp_range::RtspRange;
 use crate::rtsp_track::{bind_udp_pair, RtspTrack, TrackType};
 use crate::rtsp_transport::{ProtocolType, RtspTransport};
@@ -32,6 +30,7 @@ use xiu_core::hub::{Hub, HubError, PublisherGuard, Stream};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{FramePayload, Rational, StreamKey};
 use xiu_core::ring::{LagPolicy, ReadBatch, RingReader, DEFAULT_RING_CAPACITY};
+use xrtp::{parse_rtp_packet, push_unpacked_to_ring, RtpPiece, UnpackedItem};
 
 const MAX_MERGED_WRITE_BYTES: usize = 32 * 1024;
 
@@ -142,7 +141,7 @@ impl RtspServerSession {
         for track in self.tracks.values_mut() {
             unpacked.clear();
             track.rtp_channel.flush_unpacker(unpacked);
-            push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+            push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
         }
     }
 
@@ -158,7 +157,7 @@ impl RtspServerSession {
                 continue;
             };
             if channel_id == interleaved[0] {
-                let pkt = match RtpPacket::parse(payload) {
+                let pkt = match parse_rtp_packet(payload) {
                     Ok(p) => p,
                     Err(err) => {
                         log::debug!("skip malformed tcp rtp packet: {err}");
@@ -167,9 +166,9 @@ impl RtspServerSession {
                 };
                 unpacked.clear();
                 track.rtp_channel.unpack_packet(&pkt, unpacked)?;
-                track.rtcp_channel.on_rtp(pkt);
+                track.rtcp_channel.on_rtp(&pkt);
                 if let Some(pub_guard) = &self.publisher {
-                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                    push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
                 }
                 break;
             } else if channel_id == interleaved[1] {
@@ -202,7 +201,7 @@ impl RtspServerSession {
                 }
             }
         } else {
-            let pkt = match RtpPacket::parse(pkt_in.data) {
+            let pkt = match parse_rtp_packet(pkt_in.data) {
                 Ok(p) => p,
                 Err(err) => {
                     log::debug!("skip malformed udp rtp packet: {err}");
@@ -214,9 +213,9 @@ impl RtspServerSession {
                 log::debug!("udp unpack error: {err}");
                 return Ok(());
             }
-            track.rtcp_channel.on_rtp(pkt);
+            track.rtcp_channel.on_rtp(&pkt);
             if let Some(pub_guard) = &self.publisher {
-                push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
             }
         }
         Ok(())

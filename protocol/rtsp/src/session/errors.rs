@@ -1,11 +1,10 @@
-use crate::rtp::errors::{PackerError, UnPackerError};
-use bytesio::bytes_errors::{BytesReadError, BytesWriteError};
 use commonlib::errors::AuthError;
 use std::fmt;
 use std::io::Error;
 use std::str::Utf8Error;
 use xiu_core::hub::HubError;
 use xiu_core::media::StreamKeyError;
+use xrtp::RtpError;
 
 #[derive(Debug)]
 pub struct SessionError {
@@ -14,11 +13,8 @@ pub struct SessionError {
 
 #[derive(Debug)]
 pub enum SessionErrorValue {
-    BytesReadError(BytesReadError),
-    BytesWriteError(BytesWriteError),
     Utf8Error(Utf8Error),
-    UnPackerError(UnPackerError),
-    PackerError(PackerError),
+    RtpError(RtpError),
     AuthError(AuthError),
     IOError(Error),
     RtspResponseStatusError,
@@ -30,11 +26,8 @@ pub enum SessionErrorValue {
 impl fmt::Display for SessionErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
-            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
             Self::Utf8Error(e) => write!(f, "Utf8Error: {e}"),
-            Self::UnPackerError(e) => write!(f, "UnPackerError: {e}"),
-            Self::PackerError(e) => write!(f, "pack error: {e}"),
+            Self::RtpError(e) => write!(f, "rtp error: {e}"),
             Self::AuthError(e) => write!(f, "auth err: {e}"),
             Self::IOError(e) => write!(f, "io error: {e}"),
             Self::RtspResponseStatusError => f.write_str("RTSP response status error"),
@@ -53,22 +46,6 @@ impl SessionError {
     }
 }
 
-impl From<BytesReadError> for SessionError {
-    fn from(error: BytesReadError) -> Self {
-        Self {
-            value: SessionErrorValue::BytesReadError(error),
-        }
-    }
-}
-
-impl From<BytesWriteError> for SessionError {
-    fn from(error: BytesWriteError) -> Self {
-        Self {
-            value: SessionErrorValue::BytesWriteError(error),
-        }
-    }
-}
-
 impl From<Utf8Error> for SessionError {
     fn from(error: Utf8Error) -> Self {
         Self {
@@ -77,18 +54,10 @@ impl From<Utf8Error> for SessionError {
     }
 }
 
-impl From<PackerError> for SessionError {
-    fn from(error: PackerError) -> Self {
+impl From<RtpError> for SessionError {
+    fn from(error: RtpError) -> Self {
         Self {
-            value: SessionErrorValue::PackerError(error),
-        }
-    }
-}
-
-impl From<UnPackerError> for SessionError {
-    fn from(error: UnPackerError) -> Self {
-        Self {
-            value: SessionErrorValue::UnPackerError(error),
+            value: SessionErrorValue::RtpError(error),
         }
     }
 }

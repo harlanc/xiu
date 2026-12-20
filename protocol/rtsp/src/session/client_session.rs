@@ -2,12 +2,10 @@ use super::define::{rtsp_method_name, ClientSessionType, USER_AGENT};
 use super::errors::{SessionError, SessionErrorValue};
 use super::server_session::{send_track_pieces, spawn_udp_drain, spawn_udp_reader};
 use super::{
-    get_header_ci, push_unpacked_items, read_wire_frame, write_interleaved_packet, write_rtsp_text,
-    RtspWireFrame, UdpInboundPacket, RTSP_IO_TIMEOUT,
+    get_header_ci, read_wire_frame, write_interleaved_packet, write_rtsp_text, RtspWireFrame,
+    UdpInboundPacket, RTSP_IO_TIMEOUT,
 };
 use crate::global_trait::{Marshal, Unmarshal};
-use crate::rtp::utils::UnpackedItem;
-use crate::rtp::{RtpPacket, RtpPiece};
 use crate::rtsp_track::{bind_udp_pair, RtspTrack, TrackType};
 use crate::rtsp_transport::{CastType, ProtocolType, RtspTransport};
 use crate::sdp::Sdp;
@@ -30,6 +28,7 @@ use xiu_core::hub::{Hub, PublisherGuard};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{FramePayload, Rational, StreamKey};
 use xiu_core::ring::{LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
+use xrtp::{parse_rtp_packet, push_unpacked_to_ring, RtpPiece, UnpackedItem};
 
 pub struct RtspClientSession {
     address: String,
@@ -303,14 +302,14 @@ impl RtspClientSession {
                 continue;
             };
             if channel_id == interleaved[0] {
-                let Ok(pkt) = RtpPacket::parse(payload) else {
+                let Ok(pkt) = parse_rtp_packet(payload) else {
                     return Ok(());
                 };
                 unpacked.clear();
                 track.rtp_channel.unpack_packet(&pkt, unpacked)?;
-                track.rtcp_channel.on_rtp(pkt);
+                track.rtcp_channel.on_rtp(&pkt);
                 if let Some(pub_guard) = &self.publisher {
-                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                    push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
                 }
                 break;
             } else if channel_id == interleaved[1] {
@@ -341,12 +340,12 @@ impl RtspClientSession {
                     let _ = sock.send_to(&rr, target).await;
                 }
             }
-        } else if let Ok(pkt) = RtpPacket::parse(pkt_in.data) {
+        } else if let Ok(pkt) = parse_rtp_packet(pkt_in.data) {
             unpacked.clear();
             if track.rtp_channel.unpack_packet(&pkt, unpacked).is_ok() {
-                track.rtcp_channel.on_rtp(pkt);
+                track.rtcp_channel.on_rtp(&pkt);
                 if let Some(pub_guard) = &self.publisher {
-                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                    push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
                 }
             }
         }

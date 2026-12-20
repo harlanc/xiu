@@ -9,9 +9,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use xiu_core::ring::GopRingBuffer;
 
-use crate::rtp::utils::UnpackedItem;
 use crate::rtsp_track::TrackType;
 use errors::SessionError;
 
@@ -126,15 +124,4 @@ pub async fn write_interleaved_packet(
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "rtsp rtcp write timeout"))??;
     Ok(())
-}
-
-#[inline]
-pub fn push_unpacked_items(ring: &GopRingBuffer, items: impl IntoIterator<Item = UnpackedItem>) {
-    for item in items {
-        match item {
-            UnpackedItem::VideoConfig(cfg) => ring.set_video_config(cfg),
-            UnpackedItem::AudioConfig(cfg) => ring.set_audio_config(cfg),
-            UnpackedItem::Frame(frame) => ring.push(std::sync::Arc::new(frame)),
-        }
-    }
 }

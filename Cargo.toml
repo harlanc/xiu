@@ -5,6 +5,7 @@ members = [
   "protocol/rtmp",
   "protocol/httpflv",
   "protocol/hls",
+  "protocol/rtp",
   "protocol/rtsp",
   "protocol/webrtc",
   "protocol/srt",
@@ -40,6 +41,7 @@ xiu-codec = { version = "0.2.0", path = "library/codec", default-features = fals
 xiu-core = { version = "0.2.0", path = "library/core" }
 xmpegts = { version = "0.3.2", path = "library/container/mpegts" }
 xmoq = { version = "0.1.0", path = "protocol/moq", default-features = false }
+xrtp = { version = "0.1.0", path = "protocol/rtp" }
 xrtsp = { version = "0.4.0", path = "protocol/rtsp", default-features = false }
 xsrt = { version = "0.2.2", path = "protocol/srt", default-features = false }
 xwebrtc = { version = "0.5.0", path = "protocol/webrtc", default-features = false }
@@ -73,6 +75,9 @@ parking_lot = "0.12.5"
 quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"
 rcgen = "0.13.2"
+rtc-rtcp = "0.21.4"
+rtc-rtp = "0.21.4"
+rtc-shared = { version = "0.21.4", default-features = false, features = ["marshal"] }
 rustls = { version = "0.23", default-features = false }
 rustls-pki-types = "1.14.0"
 serde = "1.0.228"
