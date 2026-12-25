@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.8.1](https://github.com/harlanc/xiu/compare/rtmp-v0.8.0...rtmp-v0.8.1) - 2026-12-25
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.8.0](https://github.com/harlanc/xiu/compare/rtmp-v0.7.2...rtmp-v0.8.0) - 2026-12-25
 
 ### Added

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.4](https://github.com/harlanc/xiu/compare/xflv-v0.5.3...xflv-v0.5.4) - 2026-12-25
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.5.3](https://github.com/harlanc/xiu/compare/xflv-v0.5.2...xflv-v0.5.3) - 2026-12-25
 
 ### Other

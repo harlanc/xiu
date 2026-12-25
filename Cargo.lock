@@ -1529,7 +1529,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hls"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -1645,7 +1645,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "httpflv"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "commonlib",
@@ -2342,7 +2342,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pprtmp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "xflv"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "bytes",
  "indexmap",
@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "xiu"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -4668,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "xmpegts"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
 ]
@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "xsrt"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "bitflags 2.11.0",

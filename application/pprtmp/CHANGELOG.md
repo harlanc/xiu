@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.4](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.3...pprtmp-v0.2.4) - 2026-12-25
+
+### Other
+
+- updated the following local packages: rtmp
+
 ## [0.2.3](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.2...pprtmp-v0.2.3) - 2026-12-25
 
 ### Other

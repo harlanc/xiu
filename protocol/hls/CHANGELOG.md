@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.4](https://github.com/harlanc/xiu/compare/hls-v0.6.3...hls-v0.6.4) - 2026-12-25
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.6.3](https://github.com/harlanc/xiu/compare/hls-v0.6.2...hls-v0.6.3) - 2026-12-25
 
 ### Other
