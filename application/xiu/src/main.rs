@@ -1,9 +1,9 @@
 use anyhow::{bail, Result};
 use clap::{value_parser, Arg, Command};
-use env_logger_extend::logger::{Logger, Rotate};
-use std::{env, str::FromStr};
+use std::env;
 use xiu::{
-    config::{self, Config},
+    config::{self, Config, LogConfig},
+    logger,
     service::Service,
 };
 
@@ -140,26 +140,14 @@ async fn main() -> Result<()> {
         )
     };
 
-    let logger = if let Some(log_cfg) = &config.log {
-        let (rotate, path) = match &log_cfg.file {
-            Some(f) if f.enabled => {
-                let r = Rotate::from_str(&f.rotate)
-                    .map_err(|_| anyhow::anyhow!("invalid log rotate mode: {}", f.rotate))?;
-                (Some(r), Some(f.path.clone()))
-            }
-            _ => (None, None),
-        };
-        Logger::new(&log_cfg.level, rotate, path)?
-    } else {
-        Logger::new(&String::from("info"), None, None)?
-    };
+    let default_log = LogConfig::default();
+    let _log_guard = logger::init(config.log.as_ref().unwrap_or(&default_log))?;
 
     let mut service = Service::new(config);
     service.run().await?;
 
     wait_for_shutdown_signal().await;
     service.shutdown().await;
-    logger.stop();
     Ok(())
 }
 

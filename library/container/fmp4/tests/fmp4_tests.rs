@@ -13,7 +13,9 @@ fn decode_hex(hex: &str) -> Vec<u8> {
     let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     assert_eq!(clean.len() % 2, 0);
     clean
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let s = std::str::from_utf8(pair).unwrap();
             u8::from_str_radix(s, 16).unwrap()
@@ -143,8 +145,18 @@ fn h264_bframe_negative_cts_and_aac_multipart_structure_and_ffprobe() {
     assert_eq!(init_boxes.len(), 2);
     assert_eq!(&init_boxes[0].fourcc, b"ftyp");
     assert_eq!(&init_boxes[0].payload[0..4], b"mp42");
-    assert!(init_boxes[0].payload.chunks_exact(4).any(|c| c == b"cmfc"));
-    assert!(init_boxes[0].payload.chunks_exact(4).any(|c| c == b"hlsf"));
+    assert!(init_boxes[0]
+        .payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| c == b"cmfc"));
+    assert!(init_boxes[0]
+        .payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| c == b"hlsf"));
     assert_eq!(&init_boxes[1].fourcc, b"moov");
     let moov_children = iter_boxes(init_boxes[1].payload);
     let _ = find_box(&moov_children, b"mvhd");
@@ -572,7 +584,10 @@ fn av1_av1c_and_aac_cmaf_structure_and_ffprobe() {
     let seq_payload: &[u8] = &[
         0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x06, 0x80, 0x40,
     ];
-    let mut seq_obu = vec![(xiu_codec::av1::OBU_SEQUENCE_HEADER << 3) | 0x02, seq_payload.len() as u8];
+    let mut seq_obu = vec![
+        (xiu_codec::av1::OBU_SEQUENCE_HEADER << 3) | 0x02,
+        seq_payload.len() as u8,
+    ];
     seq_obu.extend_from_slice(seq_payload);
     let (av1c, norm_seq, w, h) = xiu_codec::av1::build_av1c_from_seq_header(&seq_obu).unwrap();
     assert_eq!((w, h), (1920, 1080));
@@ -601,16 +616,22 @@ fn av1_av1c_and_aac_cmaf_structure_and_ffprobe() {
 
     let init_boxes = iter_boxes(&init);
     let moov_children = iter_boxes(init_boxes[1].payload);
-    let v_trak = moov_children
-        .iter()
-        .find(|b| &b.fourcc == b"trak")
-        .unwrap();
+    let v_trak = moov_children.iter().find(|b| &b.fourcc == b"trak").unwrap();
     // Verify `av01` Sample Entry and `av1C` box bytes appear inside `stsd`
     assert!(v_trak.payload.windows(4).any(|w| w == b"av01"));
     assert!(v_trak.payload.windows(4).any(|w| w == b"av1C"));
-    assert!(v_trak.payload.windows(av1c.len()).any(|w| w == av1c.as_ref()));
+    assert!(v_trak
+        .payload
+        .windows(av1c.len())
+        .any(|w| w == av1c.as_ref()));
 
-    let kf_obu = Bytes::from_static(&[(xiu_codec::av1::OBU_FRAME << 3) | 0x02, 0x03, 0x10, 0x00, 0x00]);
+    let kf_obu = Bytes::from_static(&[
+        (xiu_codec::av1::OBU_FRAME << 3) | 0x02,
+        0x03,
+        0x10,
+        0x00,
+        0x00,
+    ]);
     let sample_data = xiu_codec::av1::pack_av1_isobmff_sample(&[norm_seq, kf_obu]).unwrap();
     let v_samples = [Fmp4Sample {
         duration: 3_000,

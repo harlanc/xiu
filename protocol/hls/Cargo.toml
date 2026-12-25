@@ -18,18 +18,17 @@ audio-transcode = ["xiu-codec/audio-transcode"]
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 axum = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "service"] }
-log = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { workspace = true, features = ["std"] }
 smallvec = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
 
 commonlib = { workspace = true }
 xfmp4 = { workspace = true }

@@ -1,16 +1,19 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaVersion {
     Schema0,
     Schema1,
     Unknown,
 }
-#[derive(PartialEq, Eq)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientHandshakeState {
     WriteC0C1,
     ReadS0S1S2,
     WriteC2,
     Finish,
 }
-#[derive(Copy, Clone)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerHandshakeState {
     ReadC0C1,
     WriteS0S1S2,

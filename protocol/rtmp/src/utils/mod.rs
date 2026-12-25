@@ -1,3 +1,4 @@
+pub(crate) mod buf;
 pub mod errors;
 pub mod print;
 

@@ -3,14 +3,16 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
+use commonlib::trace::SpanTraceId;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tracing::Instrument;
 use xiu_core::hub::{Hub, HubStats, StreamSnapshot};
 use xiu_core::media::StreamKey;
 use xrtsp::relay::errors::RelayError;
@@ -56,6 +58,11 @@ struct ErrorBody {
     error: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct LogFilterPayload {
+    filter: String,
+}
+
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
@@ -85,6 +92,30 @@ pub fn redact_endpoint(raw: &str) -> String {
         return format!("***@{host_part}");
     }
     without_query
+}
+
+async fn trace_request(req: Request<Body>, next: Next) -> Response {
+    let raw_tid = req
+        .headers()
+        .get("x-trace-id")
+        .or_else(|| req.headers().get("x-request-id"))
+        .and_then(|v| v.to_str().ok());
+    let tid = SpanTraceId::from_header_or_next(raw_tid);
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path().to_owned();
+    let span = tracing::info_span!(
+        parent: None,
+        "session",
+        trace_id = %tid,
+        proto = "api",
+        method = %method,
+        path = %path,
+    );
+    let mut resp = next.run(req).instrument(span).await;
+    if let Ok(val) = HeaderValue::from_str(tid.as_str()) {
+        resp.headers_mut().insert("x-trace-id", val);
+    }
+    resp
 }
 
 async fn bearer_auth(State(state): State<ApiState>, req: Request<Body>, next: Next) -> Response {
@@ -152,6 +183,7 @@ async fn kick_stream(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     if state.hub.kick(&key) {
+        tracing::info!(stream = %key, "stream kicked via management api");
         (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -193,16 +225,19 @@ async fn start_rtsp_pull(
         .rtsp_pulls
         .start_pull(req.id.clone(), key.to_string(), req.server_address)
     {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "id": req.id.trim(),
-                "app": key.app(),
-                "stream": key.stream(),
-                "status": "started",
-            })),
-        )
-            .into_response(),
+        Ok(()) => {
+            tracing::info!(relay_id = %req.id.trim(), stream = %key, "rtsp pull relay started via management api");
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "id": req.id.trim(),
+                    "app": key.app(),
+                    "stream": key.stream(),
+                    "status": "started",
+                })),
+            )
+                .into_response()
+        }
         Err(RelayError::AlreadyExists(id)) => {
             json_error(StatusCode::CONFLICT, format!("relay '{id}' already exists"))
         }
@@ -212,6 +247,7 @@ async fn start_rtsp_pull(
 
 async fn stop_rtsp_pull(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
     if state.rtsp_pulls.stop_pull(&id) {
+        tracing::info!(relay_id = %id, "rtsp pull relay stopped via management api");
         (
             StatusCode::OK,
             Json(serde_json::json!({ "stopped": true, "id": id })),
@@ -219,6 +255,25 @@ async fn stop_rtsp_pull(State(state): State<ApiState>, Path(id): Path<String>) -
             .into_response()
     } else {
         json_error(StatusCode::NOT_FOUND, "relay not found")
+    }
+}
+
+async fn get_log_filter() -> Json<LogFilterPayload> {
+    Json(LogFilterPayload {
+        filter: crate::logger::current_filter(),
+    })
+}
+
+async fn put_log_filter(Json(req): Json<LogFilterPayload>) -> Response {
+    match crate::logger::update_filter(&req.filter) {
+        Ok(filter) => {
+            tracing::info!(filter = %filter, "runtime log filter updated via management api");
+            (StatusCode::OK, Json(LogFilterPayload { filter })).into_response()
+        }
+        Err(err) => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid log filter: {err}"),
+        ),
     }
 }
 
@@ -380,6 +435,7 @@ pub fn build_router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route("/api/log", get(get_log_filter).put(put_log_filter))
         .route("/api/streams", get(list_streams))
         .route(
             "/api/streams/{app}/{stream}",
@@ -391,6 +447,7 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .route("/api/relays/rtsp-pull/{id}", delete(stop_rtsp_pull))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
+        .layer(middleware::from_fn(trace_request))
         .with_state(state)
 }
 
@@ -399,7 +456,7 @@ pub async fn serve_listener(
     state: ApiState,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    log::info!(
+    tracing::info!(
         "Management HTTP API listening on http://{}",
         listener.local_addr()?
     );

@@ -21,6 +21,7 @@ use tokio::{
     sync::{watch, Notify},
     task::JoinSet,
 };
+use tracing::Instrument;
 use xiu_core::{
     hub::{Hub, Stream},
     media::StreamKey,
@@ -327,11 +328,16 @@ impl MoqSession {
             local_ctrl,
         );
 
+        let current_span = tracing::Span::current();
+
         // Enforce timely arrival of the peer's Control stream `SETUP` even on idle connections.
         let setup_watchdog_ctx = Arc::clone(&ctx);
-        tokio::spawn(async move {
-            let _ = setup_watchdog_ctx.wait_route_context().await;
-        });
+        tokio::spawn(
+            async move {
+                let _ = setup_watchdog_ctx.wait_route_context().await;
+            }
+            .instrument(current_span.clone()),
+        );
 
         let mut tasks: JoinSet<()> = JoinSet::new();
 
@@ -351,9 +357,12 @@ impl MoqSession {
                             // CRITICAL (Pitfall #4): Immediately spawn per-stream task before reading
                             // the stream header so an unpopulated early data stream can never block SETUP!
                             let task_ctx = Arc::clone(&ctx);
-                            tasks.spawn(async move {
-                                dispatch_inbound_uni(task_ctx, recv).await;
-                            });
+                            tasks.spawn(
+                                async move {
+                                    dispatch_inbound_uni(task_ctx, recv).await;
+                                }
+                                .instrument(current_span.clone()),
+                            );
                         }
                         Err(_) => break,
                     }
@@ -362,9 +371,12 @@ impl MoqSession {
                     match bi_res {
                         Ok(bi) => {
                             let task_ctx = Arc::clone(&ctx);
-                            tasks.spawn(async move {
-                                dispatch_inbound_bi(task_ctx, bi).await;
-                            });
+                            tasks.spawn(
+                                async move {
+                                    dispatch_inbound_bi(task_ctx, bi).await;
+                                }
+                                .instrument(current_span.clone()),
+                            );
                         }
                         Err(_) => break,
                     }
@@ -527,7 +539,7 @@ async fn handle_peer_control_stream(
                     return;
                 }
                 seen_goaway = true;
-                log::debug!(
+                tracing::debug!(
                     "moq peer {} sent GOAWAY (uri={:?}, timeout_ms={})",
                     ctx.remote_addr_str,
                     goaway.new_session_uri,
@@ -683,10 +695,13 @@ async fn handle_subscribe_namespace(
             let key = stream.key.clone();
             let gen = stream.generation;
             announced.insert(key.clone(), (gen, suffix, Arc::downgrade(&stream)));
-            end_watchers.spawn(async move {
-                stream.cancelled().await;
-                (key, gen)
-            });
+            end_watchers.spawn(
+                async move {
+                    stream.cancelled().await;
+                    (key, gen)
+                }
+                .instrument(tracing::Span::current()),
+            );
         }
     }
 
@@ -756,10 +771,13 @@ async fn handle_subscribe_namespace(
                 }
                 let gen = stream.generation;
                 announced.insert(new_key.clone(), (gen, suffix, Arc::downgrade(&stream)));
-                end_watchers.spawn(async move {
-                    stream.cancelled().await;
-                    (new_key, gen)
-                });
+                end_watchers.spawn(
+                    async move {
+                        stream.cancelled().await;
+                        (new_key, gen)
+                    }
+                    .instrument(tracing::Span::current()),
+                );
             }
             Some(Ok((ended_key, ended_gen))) = end_watchers.join_next(), if !end_watchers.is_empty() => {
                 // Only withdraw if no newer generation replaced the same StreamKey.

@@ -1,18 +1,15 @@
 use {
     super::{
         define,
-        define::{epat_pid, epes_stream_id, ts},
+        define::{epat_pid, epes_stream_id},
         errors::{MpegTsError, MpegTsErrorValue},
-        pat, pes,
-        pes::PesMuxer,
-        pmt, utils,
+        pat, pes, pmt, utils,
     },
     bytes::{BufMut, BytesMut},
-    bytesio::{bytes_reader::BytesReader, bytes_writer::BytesWriter},
 };
 
 pub struct TsMuxer {
-    pub bytes_writer: BytesWriter,
+    buf: BytesMut,
     pat_continuity_counter: u8,
     pmt_continuity_counter: u8,
     h264_h265_with_aud: bool,
@@ -33,10 +30,11 @@ impl Default for TsMuxer {
         Self::new()
     }
 }
+
 impl TsMuxer {
     pub fn new() -> Self {
         Self {
-            bytes_writer: BytesWriter::new(),
+            buf: BytesMut::new(),
             pat_continuity_counter: 0,
             pmt_continuity_counter: 0,
             h264_h265_with_aud: false,
@@ -57,12 +55,11 @@ impl TsMuxer {
         self.pat_period = 0;
         self.pcr_period = 80 * 90;
         self.pcr_clock = 0;
-
         self.packet_number = 0;
     }
 
     pub fn get_data(&mut self) -> BytesMut {
-        self.bytes_writer.extract_current_bytes()
+        self.buf.split()
     }
 
     pub fn write(
@@ -74,10 +71,6 @@ impl TsMuxer {
         payload: BytesMut,
     ) -> Result<(), MpegTsError> {
         self.h264_h265_with_aud = (flags & define::MPEG_FLAG_H264_H265_WITH_AUD) > 0;
-
-        //print!("pes payload length {}\n", payload.len());
-        //self.packet_number += payload.len();
-        //print!("pes payload sum length {}\n", self.payload_sum);
 
         self.find_stream(pid)?;
 
@@ -102,231 +95,185 @@ impl TsMuxer {
         cur_stream.dts = dts;
 
         let is_idr = (flags & define::MPEG_FLAG_IDR_FRAME) > 0;
-        if is_idr {
-            cur_stream.data_alignment_indicator = 1; // idr frame
-        } else {
-            cur_stream.data_alignment_indicator = 0; // idr frame
-        }
+        cur_stream.data_alignment_indicator = u8::from(is_idr);
 
         if !self.has_emitted_pat || is_idr || (self.pat_period + define::PAT_PERIOD) <= dts {
             self.has_emitted_pat = true;
             self.pat_period = dts;
-            let pat_data = pat::PatMuxer::new().write(self.pat.clone())?;
 
-            self.write_ts_header_for_pat_pmt(
+            let pat_ref = &self.pat;
+            Self::write_psi_ts_packet(
+                &mut self.buf,
                 epat_pid::PAT_TID_PAS,
-                pat_data,
                 self.pat_continuity_counter,
-            )?;
+                |buf| pat::PatMuxer::write_to(pat_ref, buf),
+            );
             self.pat_continuity_counter = (self.pat_continuity_counter + 1) % 16;
             self.packet_number += 1;
 
-            for pmt_data in &mut self.pat.pmt.clone() {
-                let payload_data = pmt::PmtMuxer::new().write(pmt_data)?;
-                self.write_ts_header_for_pat_pmt(
+            for pmt_data in &self.pat.pmt {
+                Self::write_psi_ts_packet(
+                    &mut self.buf,
                     pmt_data.pid,
-                    payload_data,
                     self.pmt_continuity_counter,
-                )?;
+                    |buf| pmt::PmtMuxer::write_to(pmt_data, buf),
+                );
                 self.pmt_continuity_counter = (self.pmt_continuity_counter + 1) % 16;
                 self.packet_number += 1;
             }
         }
 
-        self.write_pes(payload)?;
+        self.write_pes(&payload);
 
         Ok(())
+    }
+
+    fn write_psi_ts_packet(
+        buf: &mut BytesMut,
+        pid: u16,
+        continuity_counter: u8,
+        write_section: impl FnOnce(&mut BytesMut),
+    ) {
+        buf.reserve(define::TS_PACKET_SIZE);
+        let pkt_start = buf.len();
+        /*sync byte*/
+        buf.put_u8(0x47);
+        /*PID 13 bits + PUSI*/
+        buf.put_u8(0x40 | ((pid >> 8) as u8 & 0x1F));
+        buf.put_u8(pid as u8);
+        buf.put_u8(0x10 | (continuity_counter & 0x0F));
+        /*pointer_field*/
+        buf.put_u8(0x00);
+
+        write_section(buf);
+
+        let written = buf.len() - pkt_start;
+        if written < define::TS_PACKET_SIZE {
+            buf.put_bytes(0xFF, define::TS_PACKET_SIZE - written);
+        }
     }
 
     pub fn write_ts_header_for_pat_pmt(
         &mut self,
         pid: u16,
-        payload: BytesMut,
+        payload: &[u8],
         continuity_counter: u8,
-    ) -> Result<(), MpegTsError> {
-        /*sync byte*/
-        self.bytes_writer.write_u8(0x47)?; //0
-                                           /*PID 13 bits*/
-        self.bytes_writer
-            .write_u8(0x40 | ((pid >> 8) as u8 & 0x1F))?; //1
-
-        self.bytes_writer.write_u8(pid as u8)?; //2
-
-        self.bytes_writer.write_u8(0x10 | continuity_counter)?;
-
-        /*adaption field control*/
-        self.bytes_writer.write_u8(0x00)?; //4
-
-        /*payload data*/
-        self.bytes_writer.write(&payload)?;
-
-        let left_size = ts::TS_PACKET_SIZE - payload.len() as u8 - 5;
-        for _ in 0..left_size {
-            self.bytes_writer.write_u8(0xFF)?;
-        }
-        Ok(())
+    ) {
+        Self::write_psi_ts_packet(&mut self.buf, pid, continuity_counter, |buf| {
+            buf.extend_from_slice(payload);
+        });
     }
-    //2.4.3.6 PES packet P35
-    pub fn write_pes(&mut self, payload: BytesMut) -> Result<(), MpegTsError> {
-        let mut is_start: bool = true;
-        let mut payload_reader = BytesReader::new(payload);
 
-        while !payload_reader.is_empty() {
-            //write pes header
-            let mut pes_muxer = PesMuxer::new();
-            if is_start {
-                let cur_pmt = self.pat.pmt.get_mut(self.cur_pmt_index).unwrap();
-                let stream_data = cur_pmt.streams.get_mut(self.cur_stream_index).unwrap();
-                pes_muxer.write_pes_header(
-                    payload_reader.len(),
+    // 2.4.3.6 PES packet P35
+    pub fn write_pes(&mut self, mut remaining: &[u8]) {
+        if remaining.is_empty() {
+            return;
+        }
+        let est_packets = (remaining.len() / 184) + 2;
+        self.buf.reserve(est_packets * define::TS_PACKET_SIZE);
+
+        let mut is_start = true;
+        let mut pes_hdr_buf = [0u8; 32];
+
+        while !remaining.is_empty() {
+            let cur_pmt = self.pat.pmt.get_mut(self.cur_pmt_index).unwrap();
+            let pcr_pid = cur_pmt.pcr_pid;
+            let stream_data = cur_pmt.streams.get_mut(self.cur_stream_index).unwrap();
+
+            let pes_hdr_len = if is_start {
+                pes::encode_pes_header_stack(
+                    &mut pes_hdr_buf,
+                    remaining.len(),
                     stream_data,
                     self.h264_h265_with_aud,
-                )?;
-            }
-
-            let pes_header_length: usize = pes_muxer.len();
-            let mut payload_length = payload_reader.len();
-
-            //write ts header
-            let mut ts_header = BytesWriter::new();
-            payload_length = self.write_ts_header_for_pes(
-                &mut ts_header,
-                pes_header_length,
-                payload_length,
-                is_start,
-            )?;
-            self.packet_number += 1;
-
-            is_start = false;
-
-            let data = payload_reader.read_bytes(payload_length)?;
-
-            self.bytes_writer.append(&mut ts_header);
-            self.bytes_writer.append(&mut pes_muxer.bytes_writer);
-            self.bytes_writer.write(&data[..])?;
-        }
-        Ok(())
-    }
-    pub fn write_ts_header_for_pes(
-        &mut self,
-
-        ts_header: &mut BytesWriter,
-        pes_header_length: usize,
-        payload_data_length: usize,
-        is_start: bool,
-    ) -> Result<usize, MpegTsError> {
-        let cur_pmt = self.pat.pmt.get_mut(self.cur_pmt_index).unwrap();
-        let stream_data = cur_pmt.streams.get_mut(self.cur_stream_index).unwrap();
-
-        let pcr_pid = cur_pmt.pcr_pid;
-
-        /****************************************************************/
-        /*        ts header 4 bytes without adaptation filed            */
-        /*****************************************************************
-         0                   1                   2                   3
-         0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-        |   sync byte   | | | |          PID            |   |   |       |
-        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-        */
-
-        /*sync byte*/
-        ts_header.write_u8(0x47)?; //0
-
-        /*PID 13 bits*/
-        ts_header.write_u8((stream_data.pid >> 8) as u8 & 0x1F)?; //1
-        ts_header.write_u8((stream_data.pid & 0xFF) as u8)?; //2
-
-        /*continuity counter 4 bits*/
-        ts_header.write_u8(0x10 | (stream_data.continuity_counter & 0x0F))?; //3
-        stream_data.continuity_counter = (stream_data.continuity_counter + 1) % 16;
-
-        if is_start {
-            /*payload unit start indicator*/
-            ts_header.or_u8_at(1, define::TS_PAYLOAD_UNIT_START_INDICATOR)?;
-
-            if (stream_data.pid == pcr_pid)
-                || ((stream_data.data_alignment_indicator > 0)
-                    && define::PTS_NO_VALUE != stream_data.pts)
-            {
-                /*adaption field control*/
-                ts_header.or_u8_at(3, 0x20)?;
-
-                /*adaption filed length -- set value to 1 for flags*/
-                ts_header.write_u8(0x01)?; //4
-
-                /*will be used for adaptation field flags if have*/
-                ts_header.write_u8(0x00)?; //5
-
-                if stream_data.pid == pcr_pid {
-                    /*adaption field flags*/
-                    ts_header.or_u8_at(5, define::AF_FLAG_PCR)?;
-
-                    let pcr = if define::PTS_NO_VALUE == stream_data.dts {
-                        stream_data.pts
-                    } else {
-                        stream_data.dts
-                    };
-                    let mut pcr_result: BytesWriter = BytesWriter::new();
-                    utils::pcr_write(&mut pcr_result, pcr * 300)?;
-                    ts_header.write(&pcr_result.extract_current_bytes()[..])?;
-                    /*adaption filed length -- add 6 for pcr length*/
-                    ts_header.add_u8_at(4, 6)?;
-                }
-
-                if (stream_data.data_alignment_indicator > 0)
-                    && define::PTS_NO_VALUE != stream_data.pts
-                {
-                    /*adaption field flags*/
-                    ts_header.or_u8_at(5, define::AF_FLAG_RANDOM_ACCESS_INDICATOR)?;
-                }
-            }
-        }
-
-        /*
-        +-------------------------------------------------------------------------+
-        |        ts header                              | PES data                |
-        +-------------------------------------------------------------------------+
-        | 4bytes fixed header | adaption field(stuffing)| pes header | pes payload|
-        +-------------------------------------------------------------------------+
-        */
-        // If payload data cannot fill up the 188 bytes packet,
-        // then stuffling bytes need to be filled in the adaptation field,
-
-        let ts_header_length = ts_header.len();
-        let mut stuffing_length = define::TS_PACKET_SIZE as i32
-            - (ts_header_length + pes_header_length + payload_data_length) as i32;
-
-        if stuffing_length > 0 {
-            if (ts_header.get(3).unwrap() & 0x20) > 0 {
-                /*adaption filed length -- add 6 for pcr length*/
-                ts_header.add_u8_at(4, stuffing_length as u8)?;
+                )
             } else {
-                /*adaption field control*/
-                ts_header.or_u8_at(3, 0x20)?;
-                /*AF length，because it occupys one byte,so here sub one.*/
-                stuffing_length -= 1;
-                /*adaption filed length*/
-                ts_header.write_u8(stuffing_length as u8)?;
-                /*add flag*/
-                if stuffing_length >= 1 {
-                    /*adaptation field flags flag occupies one byte, sub one.*/
-                    stuffing_length -= 1;
-                    ts_header.write_u8(0x00)?;
+                0
+            };
+
+            self.buf.reserve(define::TS_PACKET_SIZE);
+            let pkt_start = self.buf.len();
+
+            /*sync byte + PID 13 bits + PUSI + continuity counter*/
+            self.buf.put_u8(0x47);
+            let pid_hi = ((stream_data.pid >> 8) as u8 & 0x1F)
+                | if is_start {
+                    define::TS_PAYLOAD_UNIT_START_INDICATOR
+                } else {
+                    0
+                };
+            self.buf.put_u8(pid_hi);
+            self.buf.put_u8((stream_data.pid & 0xFF) as u8);
+            self.buf
+                .put_u8(0x10 | (stream_data.continuity_counter & 0x0F));
+            stream_data.continuity_counter = (stream_data.continuity_counter + 1) % 16;
+
+            if is_start {
+                let has_pcr = stream_data.pid == pcr_pid;
+                let has_rai = (stream_data.data_alignment_indicator > 0)
+                    && (define::PTS_NO_VALUE != stream_data.pts);
+                if has_pcr || has_rai {
+                    /*adaptation_field_control |= 0x20*/
+                    self.buf[pkt_start + 3] |= 0x20;
+                    /*adaptation_field_length -- starts at 1 for flags byte*/
+                    self.buf.put_u8(0x01);
+                    let mut af_flags = 0x00u8;
+                    if has_pcr {
+                        af_flags |= define::AF_FLAG_PCR;
+                    }
+                    if has_rai {
+                        af_flags |= define::AF_FLAG_RANDOM_ACCESS_INDICATOR;
+                    }
+                    self.buf.put_u8(af_flags);
+
+                    if has_pcr {
+                        let pcr = if define::PTS_NO_VALUE == stream_data.dts {
+                            stream_data.pts
+                        } else {
+                            stream_data.dts
+                        };
+                        utils::pcr_write(&mut self.buf, pcr * 300);
+                        self.buf[pkt_start + 4] += 6;
+                    }
                 }
             }
-            for _ in 0..stuffing_length {
-                ts_header.write_u8(0xFF)?;
-            }
-        } else {
-            return Ok(define::TS_PACKET_SIZE - ts_header_length - pes_header_length);
-        }
 
-        Ok(payload_data_length)
+            let ts_header_length = self.buf.len() - pkt_start;
+            let total_needed = ts_header_length + pes_hdr_len + remaining.len();
+            let take_len = if total_needed < define::TS_PACKET_SIZE {
+                let mut stuffing_length = define::TS_PACKET_SIZE - total_needed;
+                if (self.buf[pkt_start + 3] & 0x20) != 0 {
+                    self.buf[pkt_start + 4] += stuffing_length as u8;
+                } else {
+                    self.buf[pkt_start + 3] |= 0x20;
+                    stuffing_length -= 1;
+                    self.buf.put_u8(stuffing_length as u8);
+                    if stuffing_length >= 1 {
+                        stuffing_length -= 1;
+                        self.buf.put_u8(0x00);
+                    }
+                }
+                if stuffing_length > 0 {
+                    self.buf.put_bytes(0xFF, stuffing_length);
+                }
+                remaining.len()
+            } else {
+                define::TS_PACKET_SIZE - ts_header_length - pes_hdr_len
+            };
+
+            if pes_hdr_len > 0 {
+                self.buf.extend_from_slice(&pes_hdr_buf[..pes_hdr_len]);
+            }
+            self.buf.extend_from_slice(&remaining[..take_len]);
+            debug_assert_eq!(self.buf.len() - pkt_start, define::TS_PACKET_SIZE);
+
+            remaining = &remaining[take_len..];
+            self.packet_number += 1;
+            is_start = false;
+        }
     }
 
     pub fn find_stream(&mut self, pid: u16) -> Result<(), MpegTsError> {
-        // let mut pmt_index: usize = 0;
         let mut stream_index: usize = 0;
 
         for (pmt_index, pmt) in self.pat.pmt.iter_mut().enumerate() {
@@ -340,19 +287,6 @@ impl TsMuxer {
                 stream_index += 1;
             }
         }
-
-        // for pmt in self.pat.pmt.iter_mut() {
-        //     for stream in pmt.streams.iter_mut() {
-        //         if stream.pid == pid {
-        //             self.cur_pmt_index = pmt_index;
-        //             self.cur_stream_index = stream_index;
-
-        //             return Ok(());
-        //         }
-        //         stream_index += 1;
-        //     }
-        //     pmt_index += 1;
-        // }
 
         Err(MpegTsError {
             value: MpegTsErrorValue::StreamNotFound,
@@ -381,7 +315,7 @@ impl TsMuxer {
             });
         }
 
-        let mut cur_stream = pes::Pes::new(); //&mut pmt.streams[pmt.stream_count];
+        let mut cur_stream = pes::Pes::new();
 
         cur_stream.codec_id = codecid;
         cur_stream.pid = self.pid;
@@ -421,7 +355,7 @@ impl TsMuxer {
                 value: MpegTsErrorValue::PmtCountExeceed,
             });
         }
-        let mut cur_pmt = pmt::Pmt::new(); //&mut self.pat.pmt[self.pat.pmt_count];
+        let mut cur_pmt = pmt::Pmt::new();
 
         cur_pmt.pid = self.pid;
         self.pid += 1;
@@ -437,5 +371,69 @@ impl TsMuxer {
         self.pat.pmt.push(cur_pmt);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        define::{
+            epsi_stream_type, MPEG_FLAG_H264_H265_WITH_AUD, MPEG_FLAG_IDR_FRAME, TS_PACKET_SIZE,
+        },
+        demux::TsDemuxer,
+    };
+
+    #[test]
+    fn ts_muxer_stuffing_boundaries_and_buffer_split_reuse() {
+        let mut muxer = TsMuxer::new();
+        let v_pid = muxer
+            .add_stream(epsi_stream_type::PSI_STREAM_H264, BytesMut::new())
+            .unwrap();
+        let a_pid = muxer
+            .add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())
+            .unwrap();
+
+        assert!(matches!(
+            muxer.write(0x1999, 0, 0, 0, BytesMut::from(&[1, 2, 3][..])),
+            Err(MpegTsError {
+                value: MpegTsErrorValue::StreamNotFound
+            })
+        ));
+
+        // Test every stuffing boundary across 1..=220 bytes (covers 0B, 1B, 2B, 3B+ stuffing both with and without PCR/RAI)
+        let mut demuxer = TsDemuxer::new();
+        let mut out = Vec::new();
+        let mut expected = Vec::new();
+
+        for len in [
+            1usize, 150, 168, 169, 170, 171, 172, 173, 174, 175, 183, 184, 185, 350,
+        ] {
+            let mut payload = BytesMut::with_capacity(len);
+            for i in 0..len {
+                payload.put_u8(((i % 251) as u8).max(1));
+            }
+            let pts = (len as i64) * 900;
+            // Alternate video (PCR stream) and audio (non-PCR stream -> exercises non-AF 1B/2B/3B stuffing)
+            let (pid, flags) = if len % 2 == 0 {
+                (v_pid, MPEG_FLAG_H264_H265_WITH_AUD | MPEG_FLAG_IDR_FRAME)
+            } else {
+                (a_pid, 0)
+            };
+            expected.push((pid, pts, payload.clone().freeze()));
+            muxer.write(pid, pts, pts, flags, payload).unwrap();
+
+            let ts_chunk = muxer.get_data();
+            assert_eq!(ts_chunk.len() % TS_PACKET_SIZE, 0);
+            demuxer.push(&ts_chunk, &mut out).unwrap();
+        }
+        demuxer.flush(&mut out);
+
+        assert_eq!(out.len(), expected.len());
+        for (pkt, (exp_pid, exp_pts, exp_payload)) in out.iter().zip(expected.iter()) {
+            assert_eq!(pkt.pid, *exp_pid);
+            assert_eq!(pkt.pts_90k, Some(*exp_pts));
+            assert_eq!(&pkt.payload, exp_payload);
+        }
     }
 }

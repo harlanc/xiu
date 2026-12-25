@@ -17,10 +17,10 @@ audio-transcode = ["xiu-codec/audio-transcode"]
 [dependencies]
 bytes = { workspace = true }
 indexmap = { workspace = true }
-log = { workspace = true }
 serde_json = { workspace = true, default-features = true }
 smallvec = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
 
 commonlib = { workspace = true }
 xflv = { workspace = true }

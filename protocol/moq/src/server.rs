@@ -17,8 +17,10 @@ use axum::{
     Router,
 };
 use commonlib::auth::Auth;
+use commonlib::trace::TraceId;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 
 use crate::{
@@ -187,7 +189,7 @@ impl MoqServer {
         let http_listener = self.http_listener.take();
         let http_local_addr = self.http_local_addr;
 
-        log::info!(
+        tracing::info!(
             "MoQ server listening on UDP {udp_local_addr} (ALPN: h3, moqt-22; self_signed={}, sha256={})",
             tls_identity.is_self_signed(),
             tls_identity.sha256_fingerprint_hex()
@@ -195,7 +197,7 @@ impl MoqServer {
 
         let http_task = if let Some(tcp_listener) = http_listener {
             if let Some(addr) = http_local_addr {
-                log::info!(
+                tracing::info!(
                     "MoQ HTTP helper & WebCodecs UI listening on http://{addr} (/certificate.sha256, /<app>/<stream>[/publish])"
                 );
             }
@@ -205,13 +207,16 @@ impl MoqServer {
                 tls_identity.is_self_signed(),
             );
             let mut http_shutdown = shutdown_rx.clone();
-            Some(tokio::spawn(async move {
-                let _ = axum::serve(tcp_listener, app)
-                    .with_graceful_shutdown(async move {
-                        wait_shutdown(&mut http_shutdown).await;
-                    })
-                    .await;
-            }))
+            Some(tokio::spawn(
+                async move {
+                    let _ = axum::serve(tcp_listener, app)
+                        .with_graceful_shutdown(async move {
+                            wait_shutdown(&mut http_shutdown).await;
+                        })
+                        .await;
+                }
+                .instrument(tracing::Span::none()),
+            ))
         } else {
             None
         };
@@ -233,28 +238,45 @@ impl MoqServer {
                     let session_auth = auth.clone();
                     let session_shutdown = shutdown_rx.clone();
 
-                    sessions.spawn(async move {
-                        match MoqTransportSession::accept_incoming(incoming).await {
-                            Ok(transport) => {
-                                let peer = transport.remote_address();
-                                let mode = transport.mode();
-                                if let Err(err) = MoqSession::run(
-                                    transport,
-                                    session_cfg,
-                                    session_hub,
-                                    session_auth,
-                                    session_shutdown,
-                                )
-                                .await
-                                {
-                                    log::debug!("MoQ session {peer} ({mode:?}) ended: {err}");
+                    let session_span = tracing::info_span!(
+                        "session",
+                        trace_id = %TraceId::next(),
+                        proto = "moq",
+                        peer = tracing::field::Empty,
+                        mode = tracing::field::Empty,
+                        stream = tracing::field::Empty,
+                        gen = tracing::field::Empty,
+                    );
+
+                    sessions.spawn(
+                        async move {
+                            let current = tracing::Span::current();
+                            current.record("peer", tracing::field::display(incoming.remote_address()));
+                            match MoqTransportSession::accept_incoming(incoming).await {
+                                Ok(transport) => {
+                                    let peer = transport.remote_address();
+                                    let mode = transport.mode();
+                                    current.record("peer", tracing::field::display(peer));
+                                    current.record("mode", tracing::field::debug(mode));
+                                    if let Err(err) = MoqSession::run(
+                                        transport,
+                                        session_cfg,
+                                        session_hub,
+                                        session_auth,
+                                        session_shutdown,
+                                    )
+                                    .await
+                                    {
+                                        tracing::debug!("MoQ session {peer} ({mode:?}) ended: {err}");
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!("MoQ incoming handshake failed: {err}");
                                 }
                             }
-                            Err(err) => {
-                                log::warn!("MoQ incoming handshake failed: {err}");
-                            }
                         }
-                    });
+                        .instrument(session_span),
+                    );
                 }
                 Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
             }
@@ -308,7 +330,7 @@ fn bind_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         });
         match attempt {
             Ok(s) => return Ok(s.into()),
-            Err(e) => log::warn!(
+            Err(e) => tracing::warn!(
                 "MoQ: dual-stack UDP bind on {v6} failed ({e}); falling back to IPv4-only {addr}"
             ),
         }

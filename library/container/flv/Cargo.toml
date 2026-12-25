@@ -11,15 +11,13 @@ keywords = ["flv", "video", "streaming"]
 edition = "2021"
 
 [dependencies]
-byteorder = { workspace = true }
 bytes = { workspace = true }
 indexmap = { workspace = true }
-log = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, default-features = true }
 smallvec = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+tracing = { workspace = true }
 
-bytesio = { workspace = true }
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }

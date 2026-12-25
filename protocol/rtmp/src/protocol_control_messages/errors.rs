@@ -1,5 +1,5 @@
 use {
-    bytesio::bytes_errors::{BytesReadError, BytesWriteError},
+    bytes::TryGetError,
     std::{fmt, io},
 };
 
@@ -10,23 +10,13 @@ pub struct ControlMessagesError {
 
 #[derive(Debug)]
 pub enum ControlMessagesErrorValue {
-    BytesWriteError(BytesWriteError),
     Io(io::Error),
 }
 
 impl fmt::Display for ControlMessagesErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
-        }
-    }
-}
-
-impl From<BytesWriteError> for ControlMessagesError {
-    fn from(error: BytesWriteError) -> Self {
-        Self {
-            value: ControlMessagesErrorValue::BytesWriteError(error),
         }
     }
 }
@@ -54,21 +44,21 @@ pub struct ProtocolControlMessageReaderError {
 
 #[derive(Debug)]
 pub enum ProtocolControlMessageReaderErrorValue {
-    BytesReadError(BytesReadError),
+    NeedMoreData(TryGetError),
 }
 
 impl fmt::Display for ProtocolControlMessageReaderErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::NeedMoreData(e) => write!(f, "need more data: {e}"),
         }
     }
 }
 
-impl From<BytesReadError> for ProtocolControlMessageReaderError {
-    fn from(error: BytesReadError) -> Self {
+impl From<TryGetError> for ProtocolControlMessageReaderError {
+    fn from(error: TryGetError) -> Self {
         Self {
-            value: ProtocolControlMessageReaderErrorValue::BytesReadError(error),
+            value: ProtocolControlMessageReaderErrorValue::NeedMoreData(error),
         }
     }
 }

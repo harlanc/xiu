@@ -1,12 +1,10 @@
 use super::define::{self, rtsp_method_name};
 use super::errors::SessionError;
 use super::{
-    get_header_ci, push_unpacked_items, read_wire_frame, write_interleaved_packet, write_rtsp_text,
-    RtspWireFrame, UdpInboundPacket, RTSP_IO_TIMEOUT,
+    get_header_ci, read_wire_frame, write_interleaved_packet, write_rtsp_text, RtspWireFrame,
+    UdpInboundPacket, RTSP_IO_TIMEOUT,
 };
 use crate::global_trait::{Marshal, Unmarshal};
-use crate::rtp::utils::UnpackedItem;
-use crate::rtp::{RtpPacket, RtpPiece};
 use crate::rtsp_range::RtspRange;
 use crate::rtsp_track::{bind_udp_pair, RtspTrack, TrackType};
 use crate::rtsp_transport::{ProtocolType, RtspTransport};
@@ -28,10 +26,12 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tracing::Instrument;
 use xiu_core::hub::{Hub, HubError, PublisherGuard, Stream};
 use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{FramePayload, Rational, StreamKey};
 use xiu_core::ring::{LagPolicy, ReadBatch, RingReader, DEFAULT_RING_CAPACITY};
+use xrtp::{parse_rtp_packet, push_unpacked_to_ring, RtpPiece, UnpackedItem};
 
 const MAX_MERGED_WRITE_BYTES: usize = 32 * 1024;
 
@@ -142,7 +142,7 @@ impl RtspServerSession {
         for track in self.tracks.values_mut() {
             unpacked.clear();
             track.rtp_channel.flush_unpacker(unpacked);
-            push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+            push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
         }
     }
 
@@ -158,18 +158,18 @@ impl RtspServerSession {
                 continue;
             };
             if channel_id == interleaved[0] {
-                let pkt = match RtpPacket::parse(payload) {
+                let pkt = match parse_rtp_packet(payload) {
                     Ok(p) => p,
                     Err(err) => {
-                        log::debug!("skip malformed tcp rtp packet: {err}");
+                        tracing::debug!("skip malformed tcp rtp packet: {err}");
                         return Ok(());
                     }
                 };
                 unpacked.clear();
                 track.rtp_channel.unpack_packet(&pkt, unpacked)?;
-                track.rtcp_channel.on_rtp(pkt);
+                track.rtcp_channel.on_rtp(&pkt);
                 if let Some(pub_guard) = &self.publisher {
-                    push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                    push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
                 }
                 break;
             } else if channel_id == interleaved[1] {
@@ -202,21 +202,21 @@ impl RtspServerSession {
                 }
             }
         } else {
-            let pkt = match RtpPacket::parse(pkt_in.data) {
+            let pkt = match parse_rtp_packet(pkt_in.data) {
                 Ok(p) => p,
                 Err(err) => {
-                    log::debug!("skip malformed udp rtp packet: {err}");
+                    tracing::debug!("skip malformed udp rtp packet: {err}");
                     return Ok(());
                 }
             };
             unpacked.clear();
             if let Err(err) = track.rtp_channel.unpack_packet(&pkt, unpacked) {
-                log::debug!("udp unpack error: {err}");
+                tracing::debug!("udp unpack error: {err}");
                 return Ok(());
             }
-            track.rtcp_channel.on_rtp(pkt);
+            track.rtcp_channel.on_rtp(&pkt);
             if let Some(pub_guard) = &self.publisher {
-                push_unpacked_items(&pub_guard.stream.ring, unpacked.drain(..));
+                push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);
             }
         }
         Ok(())
@@ -305,6 +305,9 @@ impl RtspServerSession {
             self.send_response(&resp).await?;
             return Ok(());
         };
+        let current_span = tracing::Span::current();
+        current_span.record("stream", tracing::field::display(&key));
+        current_span.record("gen", stream.generation);
 
         let mut reader =
             stream.upgrade_aac_reader(reader, policy, xiu_codec::transcode::opus_to_aac_bridge);
@@ -428,7 +431,10 @@ impl RtspServerSession {
             guard.stream.ring.set_audio_config(acfg);
         }
 
-        log::info!("transceiver run success, identifier: RTSP - stream_name: {key}");
+        let current_span = tracing::Span::current();
+        current_span.record("stream", tracing::field::display(&key));
+        current_span.record("gen", guard.stream.generation);
+        tracing::info!("transceiver run success, identifier: RTSP - stream_name: {key}");
         self.stream_key = Some(key);
         self.session_type = define::ServerSessionType::Push;
         self.publisher = Some(guard);
@@ -568,7 +574,7 @@ impl RtspServerSession {
             None => StreamKey::from_path(&rtsp_request.uri.path)?,
         };
 
-        let (_stream, reader) = match (self.play_stream.take(), self.play_reader.take()) {
+        let (stream, reader) = match (self.play_stream.take(), self.play_reader.take()) {
             (Some(s), Some(r)) => (s, r),
             _ => {
                 let policy = LagPolicy::LiveSmooth { initial_gops: 1 };
@@ -581,6 +587,9 @@ impl RtspServerSession {
                 (s, r)
             }
         };
+        let current_span = tracing::Span::current();
+        current_span.record("stream", tracing::field::display(&key));
+        current_span.record("gen", stream.generation);
 
         let mut response = Self::gen_response(StatusCode::OK, rtsp_request);
         if let Some(sid) = &self.session_id {
@@ -772,30 +781,36 @@ pub(crate) fn spawn_udp_reader(
     is_rtcp: bool,
     tx: mpsc::Sender<UdpInboundPacket>,
 ) -> AbortHandle {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
-        while let Ok((n, peer_addr)) = sock.recv_from(&mut buf).await {
-            if n == 0 {
-                continue;
-            }
-            let pkt = UdpInboundPacket {
-                track_type,
-                is_rtcp,
-                data: Bytes::copy_from_slice(&buf[..n]),
-                peer_addr,
-            };
-            if tx.send(pkt).await.is_err() {
-                break;
+    tokio::spawn(
+        async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, peer_addr)) = sock.recv_from(&mut buf).await {
+                if n == 0 {
+                    continue;
+                }
+                let pkt = UdpInboundPacket {
+                    track_type,
+                    is_rtcp,
+                    data: Bytes::copy_from_slice(&buf[..n]),
+                    peer_addr,
+                };
+                if tx.send(pkt).await.is_err() {
+                    break;
+                }
             }
         }
-    })
+        .instrument(tracing::Span::current()),
+    )
     .abort_handle()
 }
 
 pub(crate) fn spawn_udp_drain(sock: Arc<UdpSocket>) -> AbortHandle {
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        while sock.recv_from(&mut buf).await.is_ok() {}
-    })
+    tokio::spawn(
+        async move {
+            let mut buf = [0u8; 2048];
+            while sock.recv_from(&mut buf).await.is_ok() {}
+        }
+        .instrument(tracing::Span::current()),
+    )
     .abort_handle()
 }

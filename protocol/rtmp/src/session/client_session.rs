@@ -26,6 +26,7 @@ use super::{
 use crate::{
     chunk::{
         define::CHUNK_SIZE,
+        errors::UnpackErrorValue,
         unpacketizer::{ChunkUnpacketizer, UnpackResult},
     },
     handshake,
@@ -232,12 +233,24 @@ impl ClientSession {
             }
             self.has_remaining_data = false;
 
-            while let Ok(UnpackResult::Chunks(chunks)) = self.unpacketizer.read_chunks() {
-                for chunk_info in chunks {
-                    let timestamp = chunk_info.message_header.timestamp;
-                    if let Some(mut msg) = MessageParser::new(chunk_info).parse()? {
-                        self.process_messages(&mut msg, &timestamp).await?;
+            loop {
+                match self.unpacketizer.read_chunks() {
+                    Ok(UnpackResult::Chunks(chunks)) => {
+                        for chunk_info in chunks {
+                            let timestamp = chunk_info.message_header.timestamp;
+                            if let Some(mut msg) = MessageParser::new(chunk_info).parse()? {
+                                self.process_messages(&mut msg, &timestamp).await?;
+                            }
+                        }
                     }
+                    Ok(_) => break,
+                    Err(err) => match err.value {
+                        UnpackErrorValue::NeedMoreData(_) | UnpackErrorValue::EmptyChunks => break,
+                        UnpackErrorValue::CannotParse | UnpackErrorValue::UnknowReadState => {
+                            self.publisher = None;
+                            return Err(err.into());
+                        }
+                    },
                 }
             }
         }
@@ -245,11 +258,9 @@ impl ClientSession {
 
     async fn handshake(&mut self) -> Result<(), SessionError> {
         self.handshaker.handshake(&mut self.writer).await?;
-        let mut bytes_len = 0;
         let target = 1 + handshake::define::RTMP_HANDSHAKE_SIZE * 2;
-        while bytes_len < target {
+        while self.handshaker.buffered_len() < target {
             self.read_into_buf(Some(Duration::from_secs(10))).await?;
-            bytes_len += self.read_buf.len();
             self.handshaker.extend_data(&self.read_buf[..]);
         }
         self.handshaker.handshake(&mut self.writer).await?;
@@ -540,6 +551,7 @@ impl ClientSession {
                         self.remote_addr,
                     )
                     .await?;
+                    tracing::Span::current().record("gen", publisher.stream().generation);
                     self.publisher = Some(publisher);
                 }
                 "NetConnection.Connect.ReconnectRequest" => {

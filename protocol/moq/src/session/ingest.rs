@@ -20,6 +20,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tracing::Instrument;
 use xiu_core::{
     hub::{HubError, PublisherGuard, Stream},
     media::{AudioCodec, AudioCodecConfig, StreamKey, VideoCodec},
@@ -107,9 +108,9 @@ fn is_hevc_rasl_frame(frame: &xiu_core::media::MediaFrame) -> bool {
             codec: VideoCodec::H265,
             units,
             ..
-        } => units.iter().any(|u| {
-            !u.is_empty() && matches!((u[0] >> 1) & 0x3F, 8 | 9)
-        }),
+        } => units
+            .iter()
+            .any(|u| !u.is_empty() && matches!((u[0] >> 1) & 0x3F, 8 | 9)),
         _ => false,
     }
 }
@@ -253,21 +254,24 @@ impl IngestState {
 fn spawn_kick_watcher(ctx: Arc<SessionContext>, entry: Arc<PublicationEntry>) {
     let stream = Arc::clone(&entry.stream);
     let mut shutdown_rx = ctx.shutdown_rx.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = stream.cancelled() => {
-                if !ctx.is_closing() {
-                    ctx.send_goaway_once("", 0).await;
-                    tokio::task::yield_now().await;
-                    ctx.close_session(MoqtSessionCode::NoError, "stream kicked");
+    tokio::spawn(
+        async move {
+            tokio::select! {
+                _ = stream.cancelled() => {
+                    if !ctx.is_closing() {
+                        ctx.send_goaway_once("", 0).await;
+                        tokio::task::yield_now().await;
+                        ctx.close_session(MoqtSessionCode::NoError, "stream kicked");
+                    }
+                    entry.release_guard();
                 }
-                entry.release_guard();
-            }
-            _ = wait_shutdown(&mut shutdown_rx) => {
-                entry.release_guard();
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    entry.release_guard();
+                }
             }
         }
-    });
+        .instrument(tracing::Span::current()),
+    );
 }
 
 // ── Mode 1: PUBLISH_NAMESPACE (0x06) + Reverse Server SUBSCRIBE ──────────────
@@ -336,6 +340,10 @@ pub(crate) async fn handle_publish_namespace(
             return;
         }
     };
+
+    let current_span = tracing::Span::current();
+    current_span.record("stream", tracing::field::display(&resolved.stream_key));
+    current_span.record("gen", guard.stream.generation);
 
     let entry = PublicationEntry::new(
         resolved.stream_key.clone(),
@@ -416,77 +424,80 @@ fn spawn_reverse_subscribe(
     track_name: String,
     target: IngestTrackTarget,
 ) {
-    tokio::spawn(async move {
-        let Ok(req_id) = ctx.alloc_server_request_id() else {
-            return;
-        };
-        let Ok(mut bi) = ctx.transport.open_bi().await else {
-            return;
-        };
+    tokio::spawn(
+        async move {
+            let Ok(req_id) = ctx.alloc_server_request_id() else {
+                return;
+            };
+            let Ok(mut bi) = ctx.transport.open_bi().await else {
+                return;
+            };
 
-        let sub = Subscribe::new(req_id, entry.wire_namespace.clone(), track_name.clone());
-        if send_request_msg(&mut bi.send, &RequestMessage::Subscribe(sub))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        let mut reader = FramedMessageReader::new();
-        let sub_ok = match reader.next_request(&mut bi.recv).await {
-            Ok(Some(RequestMessage::SubscribeOk(ok))) => ok,
-            Ok(Some(RequestMessage::RequestError(err))) => {
-                log::warn!(
-                    "reverse SUBSCRIBE {:?} on {} rejected (code=0x{:x}): {}",
-                    track_name,
-                    entry.stream_key,
-                    err.error_code,
-                    err.reason_phrase
-                );
+            let sub = Subscribe::new(req_id, entry.wire_namespace.clone(), track_name.clone());
+            if send_request_msg(&mut bi.send, &RequestMessage::Subscribe(sub))
+                .await
+                .is_err()
+            {
                 return;
             }
-            Ok(Some(_)) => {
-                ctx.close_session(
-                    MoqtSessionCode::ProtocolViolation,
-                    "expected SUBSCRIBE_OK or REQUEST_ERROR",
-                );
+
+            let mut reader = FramedMessageReader::new();
+            let sub_ok = match reader.next_request(&mut bi.recv).await {
+                Ok(Some(RequestMessage::SubscribeOk(ok))) => ok,
+                Ok(Some(RequestMessage::RequestError(err))) => {
+                    tracing::warn!(
+                        "reverse SUBSCRIBE {:?} on {} rejected (code=0x{:x}): {}",
+                        track_name,
+                        entry.stream_key,
+                        err.error_code,
+                        err.reason_phrase
+                    );
+                    return;
+                }
+                Ok(Some(_)) => {
+                    ctx.close_session(
+                        MoqtSessionCode::ProtocolViolation,
+                        "expected SUBSCRIBE_OK or REQUEST_ERROR",
+                    );
+                    return;
+                }
+                Ok(None) | Err(SessionStreamError::Transport) => return,
+                Err(SessionStreamError::Wire(e)) => {
+                    ctx.close_session(e.session_code(), "malformed SUBSCRIBE_OK");
+                    return;
+                }
+            };
+
+            if let Err(e) = ctx.ingest.bind_alias(sub_ok.track_alias, target) {
+                ctx.close_session(e.session_code(), "duplicate track_alias in SUBSCRIBE_OK");
                 return;
             }
-            Ok(None) | Err(SessionStreamError::Transport) => return,
-            Err(SessionStreamError::Wire(e)) => {
-                ctx.close_session(e.session_code(), "malformed SUBSCRIBE_OK");
-                return;
-            }
-        };
 
-        if let Err(e) = ctx.ingest.bind_alias(sub_ok.track_alias, target) {
-            ctx.close_session(e.session_code(), "duplicate track_alias in SUBSCRIBE_OK");
-            return;
-        }
-
-        // Hold `bi` open for the duration of the subscription until `PUBLISH_DONE` or stream end.
-        let mut shutdown_rx = ctx.shutdown_rx.clone();
-        tokio::select! {
-            biased;
-            _ = wait_shutdown(&mut shutdown_rx) => {}
-            _ = entry.stream.cancelled() => {}
-            next = reader.next_request(&mut bi.recv) => {
-                match next {
-                    Ok(Some(RequestMessage::PublishDone(_))) | Ok(None) => {}
-                    Ok(Some(_)) => {
-                        ctx.close_session(
-                            MoqtSessionCode::ProtocolViolation,
-                            "unexpected message after SUBSCRIBE_OK",
-                        );
+            // Hold `bi` open for the duration of the subscription until `PUBLISH_DONE` or stream end.
+            let mut shutdown_rx = ctx.shutdown_rx.clone();
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {}
+                _ = entry.stream.cancelled() => {}
+                next = reader.next_request(&mut bi.recv) => {
+                    match next {
+                        Ok(Some(RequestMessage::PublishDone(_))) | Ok(None) => {}
+                        Ok(Some(_)) => {
+                            ctx.close_session(
+                                MoqtSessionCode::ProtocolViolation,
+                                "unexpected message after SUBSCRIBE_OK",
+                            );
+                        }
+                        Err(SessionStreamError::Wire(e)) => {
+                            ctx.close_session(e.session_code(), "malformed PUBLISH_DONE");
+                        }
+                        Err(SessionStreamError::Transport) => {}
                     }
-                    Err(SessionStreamError::Wire(e)) => {
-                        ctx.close_session(e.session_code(), "malformed PUBLISH_DONE");
-                    }
-                    Err(SessionStreamError::Transport) => {}
                 }
             }
         }
-    });
+        .instrument(tracing::Span::current()),
+    );
 }
 
 // ── Mode 2: Direct PUBLISH (0x1D) ────────────────────────────────────────────
@@ -568,6 +579,9 @@ pub(crate) async fn handle_direct_publish(
                     return;
                 }
             };
+            let current_span = tracing::Span::current();
+            current_span.record("stream", tracing::field::display(&resolved.stream_key));
+            current_span.record("gen", guard.stream.generation);
             let created = PublicationEntry::new(
                 resolved.stream_key.clone(),
                 resolved.wire_namespace,
@@ -813,7 +827,7 @@ fn on_catalog_payload(ctx: &Arc<SessionContext>, entry: &Arc<PublicationEntry>, 
     let msf = match MsfCatalog::from_json_bytes(&payload) {
         Ok(c) => c,
         Err(e) => {
-            log::warn!(
+            tracing::warn!(
                 "ignoring malformed MSF catalog on {}: {e}",
                 entry.stream_key
             );
@@ -823,7 +837,7 @@ fn on_catalog_payload(ctx: &Arc<SessionContext>, entry: &Arc<PublicationEntry>, 
     let resolved = match msf.resolve_tracks() {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("unsupported MSF tracks on {}: {e}", entry.stream_key);
+            tracing::warn!("unsupported MSF tracks on {}: {e}", entry.stream_key);
             return;
         }
     };
@@ -971,7 +985,7 @@ fn on_video_payload(
             true
         }
         Err(e) => {
-            log::debug!(
+            tracing::debug!(
                 "dropping malformed LOC video object on {}: {e}",
                 entry.stream_key
             );
@@ -1013,7 +1027,7 @@ fn on_audio_payload(
             true
         }
         Err(e) => {
-            log::debug!(
+            tracing::debug!(
                 "dropping malformed LOC audio object on {}: {e}",
                 entry.stream_key
             );
@@ -1048,7 +1062,8 @@ mod tests {
 
     #[test]
     fn open_gop_recovery_drops_rasl_and_leading_pictures_after_join_or_gap() {
-        let mut state = VideoIngestState::new(LocVideoUnpacker::new(VideoCodec::H265, Some(4), None));
+        let mut state =
+            VideoIngestState::new(LocVideoUnpacker::new(VideoCodec::H265, Some(4), None));
 
         // Initial join on CRA (nal_type=21) at pts=100_000 arms floor=100_000.
         assert!(state.accept_recovered_frame(&hevc_frame(21, 100_000, true)));

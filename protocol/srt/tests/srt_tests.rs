@@ -612,7 +612,7 @@ fn memory_handshake_aes128_and_aes256_with_encrypted_data_plane() {
         // Verify Caller -> Listener encrypted MPEG-TS data packet:
         // 16B header remains cleartext, payload is encrypted on the wire and losslessly decrypted.
         let mut ts_payload = vec![0u8; 1316];
-        for (i, chunk) in ts_payload.chunks_exact_mut(188).enumerate() {
+        for (i, chunk) in ts_payload.as_chunks_mut::<188>().0.iter_mut().enumerate() {
             chunk[0] = 0x47;
             chunk[1] = i as u8;
         }

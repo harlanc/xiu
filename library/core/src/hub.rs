@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use commonlib::trace::TraceId;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
+use tracing::Instrument;
 
 use crate::media::{
     AudioCodec, AudioCodecConfig, FramePayload, MediaFrame, StreamKey, VideoCodecConfig,
@@ -213,22 +215,21 @@ impl Stream {
         Init: FnOnce(u32, u8) -> Option<(Bytes, u32, u8, Step)>,
         Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
     {
-        self.upgrade_bridge(false, reader, policy, |src| match *src {
-            AudioCodecConfig::Opus {
+        self.upgrade_bridge(false, reader, policy, |src| {
+            let AudioCodecConfig::Opus {
                 sample_rate,
                 channels,
-            } => {
-                let (asc, sample_rate, channels, step) = init(sample_rate, channels)?;
-                Some((
-                    AudioCodecConfig::Aac {
-                        asc,
-                        sample_rate,
-                        channels,
-                    },
-                    step,
-                ))
-            }
-            _ => None,
+            } = *src
+            else {
+                return None;
+            };
+            let (asc, sr, ch, step) = init(sample_rate, channels)?;
+            let cfg = AudioCodecConfig::Aac {
+                asc,
+                sample_rate: sr,
+                channels: ch,
+            };
+            Some((cfg, step))
         })
     }
 
@@ -242,22 +243,21 @@ impl Stream {
         Init: FnOnce(&[u8], u32, u8) -> Option<(u32, u8, Step)>,
         Step: FnMut(i64, &[u8], &mut BridgeAudioFrames) + Send + 'static,
     {
-        self.upgrade_bridge(true, reader, policy, |src| match src {
-            AudioCodecConfig::Aac {
+        self.upgrade_bridge(true, reader, policy, |src| {
+            let AudioCodecConfig::Aac {
                 asc,
                 sample_rate,
                 channels,
-            } => {
-                let (sample_rate, channels, step) = init(asc, *sample_rate, *channels)?;
-                Some((
-                    AudioCodecConfig::Opus {
-                        sample_rate,
-                        channels,
-                    },
-                    step,
-                ))
-            }
-            _ => None,
+            } = src
+            else {
+                return None;
+            };
+            let (sr, ch, step) = init(asc, *sample_rate, *channels)?;
+            let cfg = AudioCodecConfig::Opus {
+                sample_rate: sr,
+                channels: ch,
+            };
+            Some((cfg, step))
         })
     }
 
@@ -333,14 +333,20 @@ impl Stream {
         let mut source_reader = self
             .ring
             .subscribe_internal(LagPolicy::LiveSmooth { initial_gops: 1 });
-        tokio::spawn(async move {
+        let span = tracing::info_span!(
+            parent: None,
+            "stream_job",
+            trace_id = %TraceId::next(),
+            job = "audio_bridge",
+            stream = %self.key,
+            gen = self.generation
+        );
+        let fut = async move {
             let mut out_frames: SmallVec<[(i64, Bytes); 4]> = SmallVec::new();
             loop {
                 let idle = idle_notify.notified();
-                match weak_bridge.upgrade() {
-                    None => break,
-                    Some(b) if b.try_close_if_idle() => break,
-                    Some(_) => {}
+                if weak_bridge.upgrade().is_none_or(|b| b.try_close_if_idle()) {
+                    break;
                 }
 
                 let batch = tokio::select! {
@@ -356,13 +362,7 @@ impl Stream {
                     ReadBatch::Frames { items, .. } => {
                         for frame in items {
                             match &frame.payload {
-                                FramePayload::Video { .. } | FramePayload::MetaData { .. } => {
-                                    bridge.push(frame);
-                                }
-                                FramePayload::Audio { codec, .. } if *codec == target_codec => {
-                                    bridge.push(frame);
-                                }
-                                FramePayload::Audio { data, .. } => {
+                                FramePayload::Audio { codec, data } if *codec != target_codec => {
                                     out_frames.clear();
                                     step(frame.pts_us, data, &mut out_frames);
                                     for (pts_us, encoded) in out_frames.drain(..) {
@@ -376,6 +376,7 @@ impl Stream {
                                         }));
                                     }
                                 }
+                                _ => bridge.push(frame),
                             }
                         }
                     }
@@ -385,7 +386,8 @@ impl Stream {
                     }
                 }
             }
-        });
+        };
+        tokio::spawn(fut.instrument(span));
 
         first_reader
     }
@@ -421,7 +423,7 @@ pub struct Hub {
     pull_tx: OnceLock<mpsc::Sender<StreamKey>>,
     webhooks: WebhookConfig,
     http_client: Option<reqwest::Client>,
-    notify_tx: Option<mpsc::Sender<(String, serde_json::Value)>>,
+    notify_tx: Option<mpsc::Sender<(String, serde_json::Value, tracing::Span)>>,
 }
 
 impl Hub {
@@ -430,10 +432,9 @@ impl Hub {
     }
 
     pub fn with_webhooks(cfg: WebhookConfig) -> Arc<Self> {
-        let async_hooks = cfg.on_unpublish.is_some()
-            || cfg.on_play.is_some()
-            || cfg.on_stop.is_some()
-            || cfg.on_hls.is_some();
+        let async_hooks = [&cfg.on_unpublish, &cfg.on_play, &cfg.on_stop, &cfg.on_hls]
+            .into_iter()
+            .any(Option::is_some);
         let http_client = (cfg.on_publish.is_some() || async_hooks).then(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_millis(cfg.timeout_ms.max(100)))
@@ -441,13 +442,17 @@ impl Hub {
                 .unwrap_or_default()
         });
         let notify_tx = async_hooks.then(|| {
-            let (tx, mut rx) = mpsc::channel::<(String, serde_json::Value)>(256);
+            let (tx, mut rx) = mpsc::channel::<(String, serde_json::Value, tracing::Span)>(256);
             let client = http_client.clone().unwrap_or_default();
             tokio::spawn(async move {
-                while let Some((url, body)) = rx.recv().await {
-                    if let Err(err) = client.post(&url).json(&body).send().await {
-                        log::warn!("webhook post failed ({url}): {err}");
+                while let Some((url, body, span)) = rx.recv().await {
+                    async {
+                        if let Err(err) = client.post(&url).json(&body).send().await {
+                            tracing::warn!("webhook post failed ({url}): {err}");
+                        }
                     }
+                    .instrument(span)
+                    .await;
                 }
             });
             tx
@@ -495,11 +500,9 @@ impl Hub {
                 .send()
                 .await
                 .map_err(|e| HubError::AdmissionDenied(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(HubError::AdmissionDenied(format!(
-                    "status {}",
-                    resp.status()
-                )));
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(HubError::AdmissionDenied(format!("status {status}")));
             }
         }
 
@@ -651,7 +654,7 @@ impl Hub {
             let body = serde_json::json!({
                 "event": event, "app": key.app(), "stream": key.stream(), "protocol": protocol, "detail": detail,
             });
-            let _ = tx.try_send((url.clone(), body));
+            let _ = tx.try_send((url.clone(), body, tracing::Span::current()));
         }
     }
 }

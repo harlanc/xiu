@@ -11,10 +11,8 @@ edition = "2018"
 [dependencies]
 anyhow = { workspace = true }
 chrono = { workspace = true }
-env_logger = { workspace = true }
 indexmap = { workspace = true }
-job_scheduler_ng = { workspace = true }
-log = { workspace = true }
 md5 = "0.8.0"
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_derive = { workspace = true }
+tracing = { workspace = true }

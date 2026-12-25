@@ -451,7 +451,7 @@ fn parse_pat_section(sec: &[u8], out_pmt_pids: &mut Vec<u16>) {
         return;
     }
     let entries = &sec[8..sec.len() - 4];
-    for chunk in entries.chunks_exact(4) {
+    for chunk in entries.as_chunks::<4>().0 {
         let program_number = u16::from_be_bytes([chunk[0], chunk[1]]);
         let pid = u16::from_be_bytes([chunk[2] & 0x1F, chunk[3]]);
         if program_number != 0 {

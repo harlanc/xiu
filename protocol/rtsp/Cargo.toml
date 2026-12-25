@@ -13,9 +13,7 @@ default = ["audio-transcode"]
 audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
-async-trait = "0.1.89"
 base64 = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
@@ -23,9 +21,7 @@ hex = { workspace = true }
 http = { workspace = true }
 indexmap = { workspace = true }
 lazy_static = "1.5.0"
-log = { workspace = true }
 rand = { workspace = true }
-serde_json = { workspace = true, features = ["alloc", "raw_value", "std"] }
 smallvec = { workspace = true }
 tokio = { workspace = true, features = [
     "io-util",
@@ -36,8 +32,9 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
 ] }
+tracing = { workspace = true }
 
-bytesio = { workspace = true }
 commonlib = { workspace = true }
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
+xrtp = { workspace = true }

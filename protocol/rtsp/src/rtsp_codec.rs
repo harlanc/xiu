@@ -6,6 +6,7 @@ pub enum RtspCodecId {
     #[default]
     H264,
     H265,
+    AV1,
     AAC,
     G711A,
     G711U,
@@ -17,6 +18,7 @@ lazy_static! {
         let mut m = HashMap::new();
         m.insert(RtspCodecId::H264, "h264");
         m.insert(RtspCodecId::H265, "h265");
+        m.insert(RtspCodecId::AV1, "av1");
         m.insert(RtspCodecId::AAC, "mpeg4-generic");
         m.insert(RtspCodecId::G711A, "pcma");
         m.insert(RtspCodecId::G711U, "pcmu");
@@ -28,6 +30,7 @@ lazy_static! {
         m.insert("h264", RtspCodecId::H264);
         m.insert("h265", RtspCodecId::H265);
         m.insert("hevc", RtspCodecId::H265);
+        m.insert("av1", RtspCodecId::AV1);
         m.insert("mpeg4-generic", RtspCodecId::AAC);
         m.insert("pcma", RtspCodecId::G711A);
         m.insert("pcmu", RtspCodecId::G711U);

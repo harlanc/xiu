@@ -534,3 +534,357 @@ async fn enhanced_rtmp_negotiation_mixed_hevc_opus_subscribers_and_reconnect_req
     assert!(saw_reconnect, "Enhanced client with CapsEx::Reconnect must receive ReconnectRequest on shutdown");
     drop(guard);
 }
+
+#[tokio::test]
+async fn chunk_1byte_drip_feed_with_2b_3b_basic_headers_and_extended_timestamps() {
+    use bytes::BytesMut;
+    use rtmp::chunk::{packetizer::ChunkPacketizer, ChunkInfo};
+
+    let mut wire = Vec::new();
+    let expected_messages: Vec<(u32, u32, u8, u32, Vec<u8>)> = vec![
+        // 1. 1-byte Basic Header (csid = 3), multi-chunk payload (> 4096B)
+        (
+            3,
+            120,
+            20,
+            1,
+            (0..5_000).map(|i| (i % 251) as u8).collect(),
+        ),
+        // 2. 2-byte Basic Header boundary low (csid = 64) + Extended Timestamp (>= 0xFFFFFF) + multi-chunk
+        (
+            64,
+            0x0102_0304,
+            9,
+            7,
+            (0..9_000).map(|i| ((i * 3) % 253) as u8).collect(),
+        ),
+        // 3. Same 2-byte CSID (csid = 64) -> Format 1/2 delta with Extended Timestamp delta (>= 0xFFFFFF)
+        (
+            64,
+            0x0205_0608,
+            9,
+            7,
+            (0..4_500).map(|i| ((i * 7) % 249) as u8).collect(),
+        ),
+        // 4. 2-byte Basic Header boundary high (csid = 319)
+        (
+            319,
+            500,
+            8,
+            2,
+            (0..300).map(|i| (i ^ 0x5A) as u8).collect(),
+        ),
+        // 5. 3-byte Basic Header boundary low (csid = 320) + Extended Timestamp + multi-chunk
+        (
+            320,
+            0x0A0B_0C0D,
+            9,
+            99,
+            (0..8_500).map(|i| ((i + 17) % 255) as u8).collect(),
+        ),
+        // 6. 3-byte Basic Header high CSID (csid = 40_000) + Format 0 -> Format 1 follow-up
+        (
+            40_000,
+            1_000,
+            18,
+            3,
+            (0..5_200).map(|i| ((i * 11) & 0xFF) as u8).collect(),
+        ),
+        (
+            40_000,
+            1_040,
+            18,
+            3,
+            (0..600).map(|i| ((i * 13) & 0xFF) as u8).collect(),
+        ),
+    ];
+
+    {
+        let mut packetizer = ChunkPacketizer::new(&mut wire);
+        for (csid, ts, msg_type, stream_id, payload) in &expected_messages {
+            let mut info = ChunkInfo::new(
+                *csid,
+                0,
+                *ts,
+                payload.len() as u32,
+                *msg_type,
+                *stream_id,
+                BytesMut::from(payload.as_slice()),
+            );
+            packetizer.write_chunk(&mut info).await.unwrap();
+        }
+    }
+
+    let mut unpacker = ChunkUnpacketizer::new();
+    unpacker.update_max_chunk_size(CHUNK_SIZE as usize);
+
+    let mut decoded = Vec::new();
+    for &byte in &wire {
+        unpacker.extend_data(&[byte]);
+        match unpacker.read_chunks() {
+            Ok(UnpackResult::Chunks(chunks)) => decoded.extend(chunks),
+            Ok(_) => {}
+            Err(err) => {
+                assert!(
+                    !matches!(
+                        err.value,
+                        rtmp::chunk::errors::UnpackErrorValue::CannotParse
+                            | rtmp::chunk::errors::UnpackErrorValue::UnknowReadState
+                    ),
+                    "unexpected fatal unpack error during 1-byte drip feed: {err}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(decoded.len(), expected_messages.len());
+    for (got, (csid, ts, msg_type, stream_id, payload)) in
+        decoded.iter().zip(expected_messages.iter())
+    {
+        assert_eq!(got.basic_header.chunk_stream_id, *csid);
+        assert_eq!(got.message_header.timestamp, *ts);
+        assert_eq!(got.message_header.msg_length, payload.len() as u32);
+        assert_eq!(got.message_header.msg_type_id, *msg_type);
+        assert_eq!(got.message_header.msg_streamd_id, *stream_id);
+        assert_eq!(&got.payload[..], payload.as_slice());
+    }
+}
+
+#[tokio::test]
+async fn handshake_complex_and_simple_segmented_at_1536_boundary_and_tcp_session() {
+    use tokio::io::AsyncWriteExt;
+    use rtmp::handshake::{
+        define::{
+            ClientHandshakeState, SchemaVersion, ServerHandshakeState, RTMP_CLIENT_KEY_FIRST_HALF,
+            RTMP_CLIENT_VERSION, RTMP_DIGEST_LENGTH, RTMP_HANDSHAKE_SIZE, RTMP_SERVER_KEY,
+            RTMP_SERVER_KEY_FIRST_HALF, RTMP_VERSION,
+        },
+        digest::DigestProcessor,
+        errors::HandshakeErrorValue,
+        handshake_client::SimpleHandshakeClient,
+        handshake_server::HandshakeServer,
+    };
+
+    fn build_complex_c0_c1(schema: SchemaVersion) -> (Vec<u8>, [u8; RTMP_DIGEST_LENGTH]) {
+        let mut buf = Vec::with_capacity(1 + RTMP_HANDSHAKE_SIZE);
+        buf.push(RTMP_VERSION as u8);
+        // C1: time (4B) + client version (4B) + pseudo-random payload (1528B)
+        buf.extend_from_slice(&0x1122_3344_u32.to_be_bytes());
+        buf.extend_from_slice(&RTMP_CLIENT_VERSION);
+        for i in 0..(RTMP_HANDSHAKE_SIZE - 8) {
+            buf.push(((i * 37 + 19) & 0xFF) as u8);
+        }
+        let c1_digest = DigestProcessor::fill_digest_in_place(
+            &mut buf[1..],
+            RTMP_CLIENT_KEY_FIRST_HALF.as_bytes(),
+            schema,
+        )
+        .unwrap();
+        (buf, c1_digest)
+    }
+
+    // Part A: Complex handshake (both Schema0 & Schema1) segmented at exact 1536B (1537 - 1) boundary
+    for schema in [SchemaVersion::Schema0, SchemaVersion::Schema1] {
+        let (c0_c1, c1_digest) = build_complex_c0_c1(schema);
+        assert_eq!(c0_c1.len(), 1537);
+
+        let mut hs = HandshakeServer::new();
+        let mut server_out = Vec::new();
+
+        // Feed 500B, then 1036B -> total 1536B (1 byte short of C0+C1!)
+        hs.extend_data(&c0_c1[..500]);
+        assert!(matches!(
+            hs.handshake(&mut server_out).await.unwrap_err().value,
+            HandshakeErrorValue::NeedMoreData(_)
+        ));
+        hs.extend_data(&c0_c1[500..1536]);
+        assert_eq!(hs.buffered_len(), 1536);
+        assert!(matches!(
+            hs.handshake(&mut server_out).await.unwrap_err().value,
+            HandshakeErrorValue::NeedMoreData(_)
+        ));
+        // Must NOT consume C0 prematurely and must NOT downgrade complex -> simple!
+        assert_eq!(hs.buffered_len(), 1536);
+        assert!(hs.is_complex());
+        assert_eq!(hs.state(), ServerHandshakeState::ReadC0C1);
+        assert!(server_out.is_empty());
+
+        // Feed the 1537th byte -> completes ReadC0C1 + WriteS0S1S2
+        hs.extend_data(&c0_c1[1536..1537]);
+        hs.handshake(&mut server_out).await.unwrap();
+        assert!(hs.is_complex());
+        assert_eq!(hs.state(), ServerHandshakeState::ReadC2);
+        assert_eq!(server_out.len(), 1 + RTMP_HANDSHAKE_SIZE * 2);
+        assert_eq!(server_out[0], RTMP_VERSION as u8);
+
+        // Validate S1 carries a valid Complex digest signed with RTMP_SERVER_KEY_FIRST_HALF
+        let s1 = &server_out[1..1 + RTMP_HANDSHAKE_SIZE];
+        let (_, s1_schema) = DigestProcessor::new(s1, RTMP_SERVER_KEY_FIRST_HALF.as_bytes())
+            .read_digest()
+            .expect("S1 must carry valid complex digest");
+        assert_eq!(s1_schema, SchemaVersion::Schema0);
+
+        // Validate S2 HMAC signature derived from client's C1 digest
+        let s2 = &server_out[1 + RTMP_HANDSHAKE_SIZE..];
+        let tmp_key = DigestProcessor::compute_hmac(&RTMP_SERVER_KEY, &[&c1_digest]).unwrap();
+        let expected_s2_sig =
+            DigestProcessor::compute_hmac(&tmp_key, &[&s2[..RTMP_HANDSHAKE_SIZE - 32]]).unwrap();
+        assert_eq!(&s2[RTMP_HANDSHAKE_SIZE - 32..], expected_s2_sig.as_slice());
+
+        // Feed C2 segmented (1535B + 1B) + 5 trailing chunk bytes
+        let mut c2_with_trailing = vec![0xAB_u8; RTMP_HANDSHAKE_SIZE];
+        c2_with_trailing.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00]);
+        hs.extend_data(&c2_with_trailing[..1535]);
+        assert!(matches!(
+            hs.handshake(&mut server_out).await.unwrap_err().value,
+            HandshakeErrorValue::NeedMoreData(_)
+        ));
+        assert_eq!(hs.buffered_len(), 1535);
+
+        hs.extend_data(&c2_with_trailing[1535..]);
+        hs.handshake(&mut server_out).await.unwrap();
+        assert_eq!(hs.state(), ServerHandshakeState::Finish);
+        assert_eq!(
+            &hs.get_remaining_bytes()[..],
+            &[0x02, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    // Part B: SimpleHandshakeClient <-> HandshakeServer fallback & 3072B (3073 - 1) boundary
+    let mut client = SimpleHandshakeClient::new();
+    let mut c0_c1_simple = Vec::new();
+    client.handshake(&mut c0_c1_simple).await.unwrap();
+    assert_eq!(c0_c1_simple.len(), 1537);
+    assert_eq!(client.state, ClientHandshakeState::ReadS0S1S2);
+
+    let mut hs_fallback = HandshakeServer::new();
+    let mut s0_s1_s2_simple = Vec::new();
+    hs_fallback.extend_data(&c0_c1_simple[..1536]);
+    assert!(hs_fallback.handshake(&mut s0_s1_s2_simple).await.is_err());
+    assert!(hs_fallback.is_complex());
+
+    hs_fallback.extend_data(&c0_c1_simple[1536..]);
+    hs_fallback.handshake(&mut s0_s1_s2_simple).await.unwrap();
+    assert!(!hs_fallback.is_complex());
+    assert_eq!(hs_fallback.state(), ServerHandshakeState::ReadC2);
+    assert_eq!(s0_s1_s2_simple.len(), 3073);
+
+    // Feed 3072 bytes (1 byte short of S0+S1+S2!) to SimpleHandshakeClient
+    let mut c2_out = Vec::new();
+    client.extend_data(&s0_s1_s2_simple[..3072]);
+    assert!(matches!(
+        client.handshake(&mut c2_out).await.unwrap_err().value,
+        HandshakeErrorValue::NeedMoreData(_)
+    ));
+    assert_eq!(client.buffered_len(), 3072);
+    assert!(c2_out.is_empty());
+
+    client.extend_data(&s0_s1_s2_simple[3072..]);
+    client.handshake(&mut c2_out).await.unwrap();
+    assert_eq!(client.state, ClientHandshakeState::Finish);
+    assert_eq!(c2_out.len(), RTMP_HANDSHAKE_SIZE);
+    assert_eq!(&c2_out[..], &s0_s1_s2_simple[1..1 + RTMP_HANDSHAKE_SIZE]);
+
+    hs_fallback.extend_data(&c2_out);
+    hs_fallback.handshake(&mut s0_s1_s2_simple).await.unwrap();
+    assert_eq!(hs_fallback.state(), ServerHandshakeState::Finish);
+
+    // Part C: Real TCP ServerSession with 1536B + 1B Complex C0+C1 and pure 1536B C2
+    let hub = Hub::new();
+    let port = spawn_test_rtmp_server(hub).await;
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    let (complex_c0_c1, _) = build_complex_c0_c1(SchemaVersion::Schema0);
+    tcp.write_all(&complex_c0_c1[..1536]).await.unwrap();
+    tcp.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tcp.write_all(&complex_c0_c1[1536..]).await.unwrap();
+    tcp.flush().await.unwrap();
+
+    let mut s0_s1_s2 = vec![0u8; 3073];
+    tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut s0_s1_s2))
+        .await
+        .expect("server must respond with S0S1S2 after 1537th byte")
+        .unwrap();
+    DigestProcessor::new(
+        &s0_s1_s2[1..1 + RTMP_HANDSHAKE_SIZE],
+        RTMP_SERVER_KEY_FIRST_HALF.as_bytes(),
+    )
+    .read_digest()
+    .expect("TCP ServerSession must complete complex handshake without false fallback");
+
+    // Send ONLY 1536B C2 (no pipelined chunks) -> ServerSession must finish handshake and send SetChunkSize (16B)
+    tcp.write_all(&vec![0u8; RTMP_HANDSHAKE_SIZE])
+        .await
+        .unwrap();
+    tcp.flush().await.unwrap();
+
+    let mut set_chunk_size_pkt = [0u8; 16];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tcp.read_exact(&mut set_chunk_size_pkt),
+    )
+    .await
+    .expect("ServerSession must finish ReadC2 at 1536B and emit SetChunkSize")
+    .unwrap();
+    assert_eq!(set_chunk_size_pkt[0], 0x02);
+    assert_eq!(set_chunk_size_pkt[7], 0x01); // msg_type_id::SET_CHUNK_SIZE
+}
+
+#[test]
+fn oversized_msg_length_and_truncated_messages_never_panic() {
+    use bytes::BytesMut;
+    use rtmp::chunk::{errors::UnpackErrorValue, ChunkInfo};
+    use rtmp::handshake::{define::RTMP_SERVER_KEY_FIRST_HALF, digest::DigestProcessor};
+    use rtmp::protocol_control_messages::reader::ProtocolControlMessageReader;
+    use rtmp::user_control_messages::reader::EventMessagesReader;
+
+    // 1. Chunk header declaring max 24-bit msg_length = 0xFF_FFFF (~16MB) with only 4 payload bytes
+    let short_huge_chunk: [u8; 16] = [
+        0x05, // format 0, csid 5
+        0x00, 0x00, 0x10, // timestamp = 16
+        0xFF, 0xFF, 0xFF, // msg_length = 16,777,215
+        0x09, // VIDEO
+        0x01, 0x00, 0x00, 0x00, // msg_stream_id = 1 (LE)
+        0x17, 0x01, 0x00, 0x00, // only 4 bytes of payload arrived
+    ];
+
+    for max_chunk in [128_usize, 0xFF_FFFF_usize] {
+        let mut unpkt = ChunkUnpacketizer::new();
+        unpkt.update_max_chunk_size(max_chunk);
+        unpkt.extend_data(&short_huge_chunk);
+
+        let err = unpkt.read_chunks().unwrap_err();
+        assert!(matches!(err.value, UnpackErrorValue::EmptyChunks));
+
+        let step_err = unpkt.read_chunk().unwrap_err();
+        assert!(matches!(step_err.value, UnpackErrorValue::NeedMoreData(_)));
+    }
+
+    // 2. Truncated ProtocolControlMessageReader / EventMessagesReader / MessageParser / DigestProcessor
+    assert!(ProtocolControlMessageReader::new(&[0x00, 0x01])
+        .read_set_chunk_size()
+        .is_err());
+    assert!(ProtocolControlMessageReader::new(&[0x00, 0x00, 0x10, 0x00])
+        .read_set_peer_bandwidth()
+        .is_err());
+    assert!(EventMessagesReader::new(&[0x00]).parse_event().is_err());
+    assert!(EventMessagesReader::new(&[0x00, 0x03, 0x00, 0x00, 0x00, 0x01])
+        .parse_event()
+        .is_err());
+
+    // Empty COMMAND_AMF3 payload
+    let empty_amf3 = ChunkInfo::new(3, 0, 0, 0, 17, 0, BytesMut::new());
+    assert!(MessageParser::new(empty_amf3).parse().is_err());
+
+    // Short handshake buffers into DigestProcessor
+    for bad_len in [0_usize, 12, 776, 1535] {
+        let buf = vec![0u8; bad_len];
+        assert!(
+            DigestProcessor::new(&buf, RTMP_SERVER_KEY_FIRST_HALF.as_bytes())
+                .read_digest()
+                .is_err()
+        );
+    }
+}

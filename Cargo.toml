@@ -5,11 +5,11 @@ members = [
   "protocol/rtmp",
   "protocol/httpflv",
   "protocol/hls",
+  "protocol/rtp",
   "protocol/rtsp",
   "protocol/webrtc",
   "protocol/srt",
   "protocol/moq",
-  "library/bytesio",
   "application/xiu",
   "application/http-server",
   "application/pprtmp",
@@ -17,7 +17,6 @@ members = [
   "library/container/fmp4",
   "library/container/mpegts",
   "library/codec",
-  "library/logger",
   "library/common",
 ]
 
@@ -28,9 +27,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal workspace crates (single source of truth for version + path)
-bytesio = { version = "0.4.0", path = "library/bytesio" }
 commonlib = { version = "0.2.0", path = "library/common" }
-env_logger_extend = { version = "0.2.0", path = "library/logger" }
 hls = { version = "0.6.2", path = "protocol/hls", default-features = false }
 httpflv = { version = "0.5.2", path = "protocol/httpflv", default-features = false }
 rtmp = { version = "0.7.2", path = "protocol/rtmp", default-features = false }
@@ -40,6 +37,7 @@ xiu-codec = { version = "0.2.0", path = "library/codec", default-features = fals
 xiu-core = { version = "0.2.0", path = "library/core" }
 xmpegts = { version = "0.3.2", path = "library/container/mpegts" }
 xmoq = { version = "0.1.0", path = "protocol/moq", default-features = false }
+xrtp = { version = "0.1.0", path = "protocol/rtp" }
 xrtsp = { version = "0.4.0", path = "protocol/rtsp", default-features = false }
 xsrt = { version = "0.2.2", path = "protocol/srt", default-features = false }
 xwebrtc = { version = "0.5.0", path = "protocol/webrtc", default-features = false }
@@ -52,12 +50,10 @@ aws-credential-types = "1.2.13"
 aws-sdk-s3 = "1.124.0"
 axum = "0.8.8"
 base64 = "0.22.1"
-byteorder = "1.5.0"
 bytes = "1.11.1"
 chrono = "0.4"
 clap = "4.5.60"
 dashmap = "6"
-env_logger = "0.11.9"
 fdk-aac = "0.8.0"
 futures-util = { version = "0.3.32", default-features = false }
 hex = "0.4.3"
@@ -67,12 +63,14 @@ http-body-util = "0.1.3"
 hyper = "1.8.1"
 hyper-util = "0.1.20"
 indexmap = "2.13.0"
-job_scheduler_ng = "2.4.0"
-log = "0.4.29"
 parking_lot = "0.12.5"
 quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"
 rcgen = "0.13.2"
+rtc = { version = "0.21.4", default-features = false, features = ["crypto-ring"] }
+rtc-rtcp = "0.21.4"
+rtc-rtp = "0.21.4"
+rtc-shared = { version = "0.21.4", default-features = false, features = ["marshal"] }
 rustls = { version = "0.23", default-features = false }
 rustls-pki-types = "1.14.0"
 serde = "1.0.228"
@@ -85,6 +83,9 @@ thiserror = "2"
 tokio = { version = "1.49.0", default-features = false }
 tokio-rustls = { version = "0.26.4", default-features = false }
 tokio-util = "0.7.18"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json", "chrono", "registry", "tracing-log"] }
 url = "2.5.8"
 
 [profile.release]

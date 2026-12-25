@@ -1,0 +1,22 @@
+[package]
+name = "xrtp"
+version = "0.1.0"
+description = "Stateless zero-copy RTP/RTCP packetizers, depacketizers, and statistics for xiu."
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+edition = "2021"
+
+[dependencies]
+bytes = { workspace = true }
+rtc-rtcp = { workspace = true }
+rtc-rtp = { workspace = true }
+rtc-shared = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+xiu-codec = { workspace = true }
+xiu-core = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }

@@ -126,7 +126,7 @@ impl Auth {
                 err = AuthErrorValue::TokenIsNotCorrect;
             }
 
-            log::error!(
+            tracing::error!(
                 "Auth error stream_name: {} auth type: {:?} pull: {} reason: {}",
                 stream_name,
                 self.auth_type,

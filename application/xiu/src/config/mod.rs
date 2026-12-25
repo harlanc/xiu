@@ -93,6 +93,22 @@ fn default_log_level() -> String {
     String::from("info")
 }
 
+fn default_log_rotate() -> String {
+    String::from("day")
+}
+
+fn default_log_path() -> String {
+    String::from("./logs")
+}
+
+fn default_log_max_files() -> usize {
+    7
+}
+
+fn default_log_prefix() -> String {
+    String::from("xiu")
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -144,6 +160,8 @@ impl Config {
                 enabled: true,
                 bind: default_bind_any(),
                 port,
+                udp_port: None,
+                public_ips: Vec::new(),
                 auth: None,
             }),
             srt: srt_port.filter(|&p| p > 0).map(|port| SrtConfig {
@@ -206,65 +224,97 @@ impl Config {
             auth: AuthSecretConfig::default(),
             log: Some(LogConfig {
                 level: log_level,
-                file: None,
+                ..LogConfig::default()
             }),
         }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut bound_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
-        let mut check = |name: &'static str,
-                         enabled: bool,
-                         bind: IpAddr,
-                         port: u16|
+        let mut tcp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
+        let mut udp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(4);
+        let check_port = |proto: &'static str,
+                          listeners: &mut Vec<(&'static str, IpAddr, u16)>,
+                          name: &'static str,
+                          enabled: bool,
+                          bind: IpAddr,
+                          port: u16|
          -> Result<(), ConfigError> {
             if enabled {
                 if port == 0 {
                     return Err(ConfigError::Invalid(format!("{name}.port must be > 0")));
                 }
-                for &(prev_name, prev_bind, prev_port) in &bound_listeners {
+                for &(prev_name, prev_bind, prev_port) in listeners.iter() {
                     if prev_port == port && ips_overlap(prev_bind, bind) {
                         return Err(ConfigError::Invalid(format!(
-                                "port conflict on port {port} between '{prev_name}' ({prev_bind}:{prev_port}) and '{name}' ({bind}:{port})"
-                            )));
+                            "{proto} port conflict on port {port} between '{prev_name}' ({prev_bind}:{prev_port}) and '{name}' ({bind}:{port})"
+                        )));
                     }
                 }
-                bound_listeners.push((name, bind, port));
+                listeners.push((name, bind, port));
             }
             Ok(())
         };
 
         if let Some(c) = &self.rtmp {
-            check("rtmp", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "rtmp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.rtsp {
-            check("rtsp", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "rtsp", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.webrtc {
-            check("webrtc", c.enabled, c.bind, c.port)?;
+            c.validate()?;
+            check_port(
+                "TCP",
+                &mut tcp_listeners,
+                "webrtc",
+                c.enabled,
+                c.bind,
+                c.port,
+            )?;
+            check_port(
+                "UDP",
+                &mut udp_listeners,
+                "webrtc",
+                c.enabled,
+                c.bind,
+                c.effective_udp_port(),
+            )?;
         }
         if let Some(c) = &self.srt {
             c.to_protocol_config()
                 .validate()
                 .map_err(|e| ConfigError::Invalid(format!("srt: {e}")))?;
-            check("srt", c.enabled, c.bind, c.port)?;
+            check_port("UDP", &mut udp_listeners, "srt", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.moq {
             c.validate()?;
-            check("moq", c.enabled, c.bind, c.port)?;
+            check_port("UDP", &mut udp_listeners, "moq", c.enabled, c.bind, c.port)?;
+            if c.web_ui {
+                check_port("TCP", &mut tcp_listeners, "moq", c.enabled, c.bind, c.port)?;
+            }
         }
         if let Some(c) = &self.httpflv {
-            check("httpflv", c.enabled, c.bind, c.port)?;
+            check_port(
+                "TCP",
+                &mut tcp_listeners,
+                "httpflv",
+                c.enabled,
+                c.bind,
+                c.port,
+            )?;
         }
         if let Some(c) = &self.hls {
             c.validate()?;
-            check("hls", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "hls", c.enabled, c.bind, c.port)?;
         }
         if let Some(c) = &self.api {
-            check("api", c.enabled, c.bind, c.port)?;
+            check_port("TCP", &mut tcp_listeners, "api", c.enabled, c.bind, c.port)?;
+        }
+        if let Some(log_cfg) = &self.log {
+            log_cfg.validate()?;
         }
 
-        if bound_listeners.is_empty() {
+        if tcp_listeners.is_empty() && udp_listeners.is_empty() {
             return Err(ConfigError::Invalid(
                 "at least one listener must be enabled".to_owned(),
             ));
@@ -339,12 +389,49 @@ pub struct WebRtcConfig {
     pub bind: IpAddr,
     #[serde(default = "default_webrtc_port")]
     pub port: u16,
+    pub udp_port: Option<u16>,
+    #[serde(default)]
+    pub public_ips: Vec<IpAddr>,
     pub auth: Option<AuthConfig>,
 }
 
 impl WebRtcConfig {
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
+    }
+
+    pub fn effective_udp_port(&self) -> u16 {
+        self.udp_port.unwrap_or(self.port)
+    }
+
+    pub fn udp_socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.effective_udp_port())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.port == 0 {
+            return Err(ConfigError::Invalid("webrtc.port must be > 0".to_owned()));
+        }
+        if self.udp_port == Some(0) {
+            return Err(ConfigError::Invalid(
+                "webrtc.udp_port must be > 0".to_owned(),
+            ));
+        }
+        for &ip in &self.public_ips {
+            if ip.is_unspecified() || ip.is_multicast() {
+                return Err(ConfigError::Invalid(format!(
+                    "webrtc.public_ips contains invalid host candidate IP: {ip}"
+                )));
+            }
+            if self.bind.is_ipv4() && matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "webrtc.public_ips cannot contain IPv6 address {ip} when webrtc.bind ({}) is IPv4",
+                    self.bind
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -721,12 +808,88 @@ pub struct S3Config {
     pub prefix: Option<String>,
 }
 
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub format: LogFormat,
+    #[serde(default = "default_true")]
+    pub console: bool,
     pub file: Option<LogFile>,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            filter: None,
+            format: LogFormat::Text,
+            console: true,
+            file: None,
+        }
+    }
+}
+
+impl LogConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let directive = match &self.filter {
+            Some(f) => {
+                let trimmed = f.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.filter must not be empty when set".to_owned(),
+                    ));
+                }
+                trimmed
+            }
+            None => {
+                let trimmed = self.level.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.level must not be empty".to_owned(),
+                    ));
+                }
+                trimmed
+            }
+        };
+        tracing_subscriber::EnvFilter::try_new(directive)
+            .map_err(|e| ConfigError::Invalid(format!("invalid log filter '{directive}': {e}")))?;
+
+        if let Some(file) = &self.file {
+            match file.rotate.trim() {
+                "day" | "hour" | "minute" | "never" => {}
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "invalid log.file.rotate '{other}', expected day|hour|minute|never"
+                    )));
+                }
+            }
+            if file.enabled {
+                if file.path.trim().is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.file.path must not be empty when enabled".to_owned(),
+                    ));
+                }
+                if file.prefix.trim().is_empty() {
+                    return Err(ConfigError::Invalid(
+                        "log.file.prefix must not be empty when enabled".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -734,8 +897,14 @@ pub struct LogConfig {
 pub struct LogFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_log_rotate")]
     pub rotate: String,
+    #[serde(default = "default_log_path")]
     pub path: String,
+    #[serde(default = "default_log_max_files")]
+    pub max_files: usize,
+    #[serde(default = "default_log_prefix")]
+    pub prefix: String,
 }
 
 pub fn load(cfg_path: &str) -> Result<Config, ConfigError> {

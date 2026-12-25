@@ -14,6 +14,7 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Mutex as AsyncMutex;
+use tracing::Instrument;
 use url::Url;
 
 use crate::{
@@ -1275,14 +1276,18 @@ impl WebTransportState {
 
         let frame = encode_close_session_data_frame(code, reason);
         let keep_alive = Arc::clone(self);
-        tokio::spawn(async move {
-            let _keep = keep_alive;
-            if connect_send.write_all(&frame).await.is_ok() && connect_send.finish().is_ok() {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(250), connect_send.stopped()).await;
+        tokio::spawn(
+            async move {
+                let _keep = keep_alive;
+                if connect_send.write_all(&frame).await.is_ok() && connect_send.finish().is_ok() {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(250), connect_send.stopped())
+                            .await;
+                }
+                conn.close(quinn::VarInt::from_u64(H3_NO_ERROR).unwrap(), b"");
             }
-            conn.close(quinn::VarInt::from_u64(H3_NO_ERROR).unwrap(), b"");
-        });
+            .instrument(tracing::Span::current()),
+        );
     }
 }
 
@@ -1785,77 +1790,80 @@ fn spawn_capsule_listener(
     mut connect_recv: quinn::RecvStream,
     close_tracker: Arc<WtCloseTracker>,
 ) {
-    tokio::spawn(async move {
-        let mut capsule_buf = BytesMut::new();
-        while let Ok(Some(frame_type)) = read_stream_varint(&mut connect_recv).await {
-            let Ok(frame_len) = read_required_varint(&mut connect_recv).await else {
-                break;
-            };
-            if frame_type == H3_FRAME_DATA {
-                if frame_len > MAX_H3_DATA_FRAME_LEN as u64 {
-                    conn.close(
-                        quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
-                        b"CONNECT capsule DATA frame too large",
-                    );
-                    return;
-                }
-                let prev_len = capsule_buf.len();
-                if prev_len + (frame_len as usize) > MAX_H3_DATA_FRAME_LEN {
-                    conn.close(
-                        quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
-                        b"buffered capsule stream too large",
-                    );
-                    return;
-                }
-                capsule_buf.resize(prev_len + (frame_len as usize), 0);
-                if connect_recv
-                    .read_exact(&mut capsule_buf[prev_len..])
+    tokio::spawn(
+        async move {
+            let mut capsule_buf = BytesMut::new();
+            while let Ok(Some(frame_type)) = read_stream_varint(&mut connect_recv).await {
+                let Ok(frame_len) = read_required_varint(&mut connect_recv).await else {
+                    break;
+                };
+                if frame_type == H3_FRAME_DATA {
+                    if frame_len > MAX_H3_DATA_FRAME_LEN as u64 {
+                        conn.close(
+                            quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
+                            b"CONNECT capsule DATA frame too large",
+                        );
+                        return;
+                    }
+                    let prev_len = capsule_buf.len();
+                    if prev_len + (frame_len as usize) > MAX_H3_DATA_FRAME_LEN {
+                        conn.close(
+                            quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
+                            b"buffered capsule stream too large",
+                        );
+                        return;
+                    }
+                    capsule_buf.resize(prev_len + (frame_len as usize), 0);
+                    if connect_recv
+                        .read_exact(&mut capsule_buf[prev_len..])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    // Parse any complete RFC 9297 capsules accumulated so far
+                    while let Ok((cap_type, used_t)) = decode_varint(&capsule_buf) {
+                        let Ok((cap_len, used_l)) = decode_varint(&capsule_buf[used_t..]) else {
+                            break;
+                        };
+                        let header_len = used_t + used_l;
+                        let Ok(body_len) = usize::try_from(cap_len) else {
+                            return;
+                        };
+                        if capsule_buf.len() < header_len.saturating_add(body_len) {
+                            break;
+                        }
+                        let _ = capsule_buf.split_to(header_len);
+                        let body = capsule_buf.split_to(body_len);
+                        if cap_type == CAPSULE_CLOSE_WEBTRANSPORT_SESSION {
+                            if body.len() >= 4 && body.len() <= 4 + MAX_CLOSE_REASON_LEN {
+                                let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                                let reason = std::str::from_utf8(&body[4..])
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if close_tracker.record_once(code, reason) {
+                                    conn.close(quinn::VarInt::from_u64(H3_NO_ERROR).unwrap(), b"");
+                                }
+                            } else {
+                                conn.close(
+                                    quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
+                                    b"malformed CLOSE_WEBTRANSPORT_SESSION capsule",
+                                );
+                            }
+                            return;
+                        }
+                    }
+                } else if skip_stream_bytes(&mut connect_recv, frame_len)
                     .await
                     .is_err()
                 {
                     break;
                 }
-
-                // Parse any complete RFC 9297 capsules accumulated so far
-                while let Ok((cap_type, used_t)) = decode_varint(&capsule_buf) {
-                    let Ok((cap_len, used_l)) = decode_varint(&capsule_buf[used_t..]) else {
-                        break;
-                    };
-                    let header_len = used_t + used_l;
-                    let Ok(body_len) = usize::try_from(cap_len) else {
-                        return;
-                    };
-                    if capsule_buf.len() < header_len.saturating_add(body_len) {
-                        break;
-                    }
-                    let _ = capsule_buf.split_to(header_len);
-                    let body = capsule_buf.split_to(body_len);
-                    if cap_type == CAPSULE_CLOSE_WEBTRANSPORT_SESSION {
-                        if body.len() >= 4 && body.len() <= 4 + MAX_CLOSE_REASON_LEN {
-                            let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                            let reason = std::str::from_utf8(&body[4..])
-                                .unwrap_or_default()
-                                .to_owned();
-                            if close_tracker.record_once(code, reason) {
-                                conn.close(quinn::VarInt::from_u64(H3_NO_ERROR).unwrap(), b"");
-                            }
-                        } else {
-                            conn.close(
-                                quinn::VarInt::from_u64(H3_MESSAGE_ERROR).unwrap(),
-                                b"malformed CLOSE_WEBTRANSPORT_SESSION capsule",
-                            );
-                        }
-                        return;
-                    }
-                }
-            } else if skip_stream_bytes(&mut connect_recv, frame_len)
-                .await
-                .is_err()
-            {
-                break;
             }
         }
-    });
+        .instrument(tracing::Span::current()),
+    );
 }
 
 #[cfg(test)]
@@ -2038,7 +2046,10 @@ mod tests {
             (":authority".to_owned(), "localhost:4443".to_owned()),
             (":path".to_owned(), "/live/test".to_owned()),
             (":protocol".to_owned(), "webtransport-h3".to_owned()),
-            ("wt-available-protocols".to_owned(), "\"moqt-22\"".to_owned()),
+            (
+                "wt-available-protocols".to_owned(),
+                "\"moqt-22\"".to_owned(),
+            ),
         ];
         let parsed = WtConnectRequest::from_headers(&fields).expect("accept webtransport-h3");
         assert_eq!(parsed.path, "/live/test");

@@ -18,6 +18,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 use xiu_codec::transcode::{aac_to_opus_bridge, opus_to_aac_bridge};
 use xiu_core::{
     hub::{Hub, Stream},
@@ -248,6 +249,9 @@ pub(crate) async fn handle_subscribe(
         .await;
         return;
     };
+    let current_span = tracing::Span::current();
+    current_span.record("stream", tracing::field::display(&resolved.stream_key));
+    current_span.record("gen", stream.generation);
 
     match kind {
         EgressTrackKind::Catalog => {
@@ -556,36 +560,39 @@ impl InFlightVideoGop {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
 
-        tokio::spawn(async move {
-            let run = async {
-                if send.write_chunk(initial_chunk).await.is_err() {
-                    return;
-                }
-                while let Some(cmd) = cmd_rx.recv().await {
-                    match cmd {
-                        GopCmd::Chunk(chunk) => {
-                            if send.write_chunk(chunk).await.is_err() {
+        tokio::spawn(
+            async move {
+                let run = async {
+                    if send.write_chunk(initial_chunk).await.is_err() {
+                        return;
+                    }
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        match cmd {
+                            GopCmd::Chunk(chunk) => {
+                                if send.write_chunk(chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            GopCmd::Finish => {
+                                let _ = send.finish().await;
                                 return;
                             }
                         }
-                        GopCmd::Finish => {
-                            let _ = send.finish().await;
-                            return;
-                        }
                     }
-                }
-                let _ = send.finish().await;
-            };
+                    let _ = send.finish().await;
+                };
 
-            tokio::select! {
-                biased;
-                Ok(code) = &mut reset_rx => {
-                    send.reset(code);
+                tokio::select! {
+                    biased;
+                    Ok(code) = &mut reset_rx => {
+                        send.reset(code);
+                    }
+                    _ = run => {}
                 }
-                _ = run => {}
+                done_bg.store(true, Ordering::Release);
             }
-            done_bg.store(true, Ordering::Release);
-        });
+            .instrument(tracing::Span::current()),
+        );
 
         Self {
             cmd_tx,

@@ -17,6 +17,7 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 use xfmp4::{
     write_init_segment, write_media_part, Fmp4Sample, Fmp4TrackCodec, Fmp4TrackConfig,
     Fmp4TrackFragment,
@@ -649,6 +650,21 @@ impl Fmp4RecorderHandle {
             )
         });
 
+        let current = tracing::Span::current();
+        let recorder_span = if current.metadata().is_some_and(|m| m.name() == "stream_job") {
+            current
+        } else {
+            let generation = hub.get(&key).map_or(0, |s| s.generation);
+            tracing::info_span!(
+                parent: None,
+                "stream_job",
+                trace_id = %commonlib::trace::TraceId::next(),
+                job = "hls_mux",
+                stream = %key,
+                gen = generation,
+            )
+        };
+
         let (tx, mut rx) = mpsc::channel::<RecordJob>(64);
         let join = tokio::spawn(async move {
             let mut vod_body = String::new();
@@ -754,7 +770,8 @@ impl Fmp4RecorderHandle {
                     }
                 }
             }
-        });
+        }
+        .instrument(recorder_span));
 
         Some(Self { tx, join })
     }
@@ -949,7 +966,7 @@ impl Fmp4StreamSegmenter {
                                 self.control.last_access_ms.load(Ordering::Relaxed)
                             );
                             if idle_ms >= idle_timeout_secs.max(1) * 1_000 {
-                                log::info!(
+                                tracing::info!(
                                     "hls fmp4/ll-hls on-demand session idle ({idle_ms}ms) for {}, hibernating",
                                     self.key
                                 );
@@ -1140,7 +1157,8 @@ impl Fmp4StreamSegmenter {
                     };
                     let (mut w, mut h) = (*width, *height);
                     if w == 0 || h == 0 {
-                        if let Some(info) = xiu_codec::av1::parse_sequence_header_obu(seq_header_obu)
+                        if let Some(info) =
+                            xiu_codec::av1::parse_sequence_header_obu(seq_header_obu)
                         {
                             w = info.width;
                             h = info.height;
@@ -1256,7 +1274,9 @@ impl Fmp4StreamSegmenter {
                     return;
                 }
                 let maybe_sample = match codec {
-                    VideoCodec::H264 | VideoCodec::H265 => pack_length_prefixed_video(*codec, units),
+                    VideoCodec::H264 | VideoCodec::H265 => {
+                        pack_length_prefixed_video(*codec, units)
+                    }
                     VideoCodec::Av1 => xiu_codec::av1::pack_av1_isobmff_sample(units),
                 };
                 let Some(sample_data) = maybe_sample else {

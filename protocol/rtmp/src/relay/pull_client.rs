@@ -1,7 +1,9 @@
+use commonlib::trace::TraceId;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use xiu_core::hub::Hub;
 use xiu_core::media::StreamKey;
 use xiu_core::ring::DEFAULT_RING_CAPACITY;
@@ -57,30 +59,43 @@ impl PullClient {
             };
             let address = self.address.clone();
             let hub = Arc::clone(&self.hub);
+            let job_span = tracing::info_span!(
+                parent: None,
+                "stream_job",
+                trace_id = %TraceId::next(),
+                job = "rtmp_pull",
+                stream = %key,
+                gen = tracing::field::Empty,
+            );
 
-            tokio::spawn(async move {
-                let _guard = guard;
-                log::info!("rtmp pull relay starting for {key} from {address}");
-                match TcpStream::connect(&address).await {
-                    Ok(stream) => {
-                        let mut session = ClientSession::new(
-                            stream,
-                            ClientSessionType::Pull,
-                            address,
-                            key.app().to_owned(),
-                            key.stream().to_owned(),
-                            hub,
-                            DEFAULT_RING_CAPACITY,
-                        );
-                        if let Err(err) = session.run().await {
-                            log::info!("rtmp pull relay finished for {key}: {err}");
+            tokio::spawn(
+                async move {
+                    let _guard = guard;
+                    tracing::info!("rtmp pull relay starting for {key} from {address}");
+                    match TcpStream::connect(&address).await {
+                        Ok(stream) => {
+                            let mut session = ClientSession::new(
+                                stream,
+                                ClientSessionType::Pull,
+                                address,
+                                key.app().to_owned(),
+                                key.stream().to_owned(),
+                                hub,
+                                DEFAULT_RING_CAPACITY,
+                            );
+                            if let Err(err) = session.run().await {
+                                tracing::info!("rtmp pull relay finished for {key}: {err}");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                "rtmp pull relay connect failed ({address}) for {key}: {err}"
+                            );
                         }
                     }
-                    Err(err) => {
-                        log::error!("rtmp pull relay connect failed ({address}) for {key}: {err}");
-                    }
                 }
-            });
+                .instrument(job_span),
+            );
         }
         Ok(())
     }

@@ -1,29 +1,29 @@
 use {
     super::{amf0_markers, errors::Amf0WriteErrorValue, Amf0ValueType, Amf0WriteError},
-    byteorder::BigEndian,
-    bytes::BytesMut,
-    bytesio::bytes_writer::BytesWriter,
+    bytes::{BufMut, BytesMut},
     indexmap::IndexMap,
 };
 
 #[derive(Default)]
 pub struct Amf0Writer {
-    writer: BytesWriter,
+    buf: BytesMut,
 }
 
 impl Amf0Writer {
     pub fn new() -> Self {
         Self {
-            writer: BytesWriter::new(),
+            buf: BytesMut::new(),
         }
     }
-    pub fn write_anys(&mut self, values: &Vec<Amf0ValueType>) -> Result<(), Amf0WriteError> {
+
+    pub fn write_anys(&mut self, values: &[Amf0ValueType]) -> Result<(), Amf0WriteError> {
         for val in values {
             self.write_any(val)?;
         }
 
         Ok(())
     }
+
     pub fn write_any(&mut self, value: &Amf0ValueType) -> Result<(), Amf0WriteError> {
         match *value {
             Amf0ValueType::Boolean(ref val) => self.write_bool(val),
@@ -40,14 +40,14 @@ impl Amf0Writer {
     }
 
     pub fn write_number(&mut self, value: &f64) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::NUMBER)?;
-        self.writer.write_f64::<BigEndian>(*value)?;
+        self.buf.put_u8(amf0_markers::NUMBER);
+        self.buf.put_f64(*value);
         Ok(())
     }
 
     pub fn write_bool(&mut self, value: &bool) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::BOOLEAN)?;
-        self.writer.write_u8(*value as u8)?;
+        self.buf.put_u8(amf0_markers::BOOLEAN);
+        self.buf.put_u8(u8::from(*value));
         Ok(())
     }
 
@@ -56,38 +56,39 @@ impl Amf0Writer {
             return self.write_long_string(value);
         }
 
-        self.writer.write_u8(amf0_markers::STRING)?;
-        self.writer.write_u16::<BigEndian>(value.len() as u16)?;
-        self.writer.write(value.as_bytes())?;
+        self.buf.put_u8(amf0_markers::STRING);
+        self.buf.put_u16(value.len() as u16);
+        self.buf.extend_from_slice(value.as_bytes());
 
         Ok(())
     }
 
     pub fn write_long_string(&mut self, value: &str) -> Result<(), Amf0WriteError> {
         if value.len() > (u32::MAX as usize) {
-            return Err(Amf0WriteError {
-                value: Amf0WriteErrorValue::NormalStringTooLong,
-            });
+            return Err(Amf0WriteErrorValue::NormalStringTooLong.into());
         }
-        self.writer.write_u8(amf0_markers::LONG_STRING)?;
-        self.writer.write_u32::<BigEndian>(value.len() as u32)?;
-        self.writer.write(value.as_bytes())?;
+        self.buf.put_u8(amf0_markers::LONG_STRING);
+        self.buf.put_u32(value.len() as u32);
+        self.buf.extend_from_slice(value.as_bytes());
         Ok(())
     }
 
     pub fn write_null(&mut self) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::NULL)?;
+        self.buf.put_u8(amf0_markers::NULL);
         Ok(())
     }
 
     pub fn write_undefined(&mut self) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::UNDEFINED)?;
+        self.buf.put_u8(amf0_markers::UNDEFINED);
         Ok(())
     }
 
     pub fn write_strict_array(&mut self, items: &[Amf0ValueType]) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::STRICT_ARRAY)?;
-        self.writer.write_u32::<BigEndian>(items.len() as u32)?;
+        if items.len() > (u32::MAX as usize) {
+            return Err(Amf0WriteErrorValue::NormalStringTooLong.into());
+        }
+        self.buf.put_u8(amf0_markers::STRICT_ARRAY);
+        self.buf.put_u32(items.len() as u32);
         for item in items {
             self.write_any(item)?;
         }
@@ -95,8 +96,7 @@ impl Amf0Writer {
     }
 
     pub fn write_object_eof(&mut self) -> Result<(), Amf0WriteError> {
-        self.writer
-            .write_u24::<BigEndian>(amf0_markers::OBJECT_END as u32)?;
+        self.buf.put_uint(u64::from(amf0_markers::OBJECT_END), 3);
         Ok(())
     }
 
@@ -104,11 +104,14 @@ impl Amf0Writer {
         &mut self,
         properties: &IndexMap<String, Amf0ValueType>,
     ) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::OBJECT)?;
+        self.buf.put_u8(amf0_markers::OBJECT);
 
         for (key, value) in properties {
-            self.writer.write_u16::<BigEndian>(key.len() as u16)?;
-            self.writer.write(key.as_bytes())?;
+            if key.len() > (u16::MAX as usize) {
+                return Err(Amf0WriteErrorValue::NormalStringTooLong.into());
+            }
+            self.buf.put_u16(key.len() as u16);
+            self.buf.extend_from_slice(key.as_bytes());
             self.write_any(value)?;
         }
 
@@ -120,13 +123,18 @@ impl Amf0Writer {
         &mut self,
         properties: &IndexMap<String, Amf0ValueType>,
     ) -> Result<(), Amf0WriteError> {
-        self.writer.write_u8(amf0_markers::ECMA_ARRAY)?;
-        self.writer
-            .write_u32::<BigEndian>(properties.len() as u32)?;
+        if properties.len() > (u32::MAX as usize) {
+            return Err(Amf0WriteErrorValue::NormalStringTooLong.into());
+        }
+        self.buf.put_u8(amf0_markers::ECMA_ARRAY);
+        self.buf.put_u32(properties.len() as u32);
 
         for (key, value) in properties {
-            self.writer.write_u16::<BigEndian>(key.len() as u16)?;
-            self.writer.write(key.as_bytes())?;
+            if key.len() > (u16::MAX as usize) {
+                return Err(Amf0WriteErrorValue::NormalStringTooLong.into());
+            }
+            self.buf.put_u16(key.len() as u16);
+            self.buf.extend_from_slice(key.as_bytes());
             self.write_any(value)?;
         }
 
@@ -134,22 +142,19 @@ impl Amf0Writer {
         Ok(())
     }
 
-    // pub async fn flush(&mut self) -> Result<(), Amf0WriteError> {
-    //     self.writer.flush()?;
-    // }
-
     pub fn extract_current_bytes(&mut self) -> BytesMut {
-        self.writer.extract_current_bytes()
+        self.buf.split()
     }
 
-    pub fn get_current_bytes(&mut self) -> BytesMut {
-        self.writer.get_current_bytes()
+    pub fn get_current_bytes(&self) -> &[u8] {
+        &self.buf
     }
 
     pub fn len(&self) -> usize {
-        self.writer.len()
+        self.buf.len()
     }
+
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.buf.is_empty()
     }
 }

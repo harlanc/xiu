@@ -14,8 +14,12 @@ use {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env::set_var("RUST_LOG", "info");
-    env_logger::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
 
     let mut cmd = Command::new("pprtmp")
         .bin_name("pprtmp")
@@ -54,7 +58,7 @@ async fn main() -> Result<()> {
 
     let mut pull_parser = RtmpUrlParser::new(pull_rtmp_url);
     if let Err(err) = pull_parser.parse_url() {
-        log::error!("err: {err}");
+        tracing::error!("err: {err}");
     }
     pull_parser.append_port(String::from("1935"));
     let stream1 = TcpStream::connect(pull_parser.host_with_port.clone()).await?;
@@ -69,7 +73,7 @@ async fn main() -> Result<()> {
     );
     tokio::spawn(async move {
         if let Err(err) = pull_client_session.run().await {
-            log::error!("pull_client_session as pull client run error: {err}");
+            tracing::error!("pull_client_session as pull client run error: {err}");
         }
     });
 
@@ -77,7 +81,7 @@ async fn main() -> Result<()> {
 
     let mut push_parser = RtmpUrlParser::new(push_rtmp_url);
     if let Err(err) = push_parser.parse_url() {
-        log::error!("err: {err}");
+        tracing::error!("err: {err}");
     }
     push_parser.append_port(String::from("1935"));
     let stream2 = TcpStream::connect(push_parser.host_with_port.clone()).await?;
@@ -94,7 +98,7 @@ async fn main() -> Result<()> {
     push_client_session.subscribe(pull_parser.app_name, pull_parser.stream_name);
     tokio::spawn(async move {
         if let Err(err) = push_client_session.run().await {
-            log::error!("push_client_session as push client run error: {err}");
+            tracing::error!("push_client_session as push client run error: {err}");
             exit(0);
         }
     });

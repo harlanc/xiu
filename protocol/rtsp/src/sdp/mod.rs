@@ -8,10 +8,12 @@ use rtpmap::RtpMap;
 use std::collections::HashMap;
 use xiu_core::media::{AudioCodecConfig, VideoCodecConfig};
 
-use self::fmtp::{decode_b64_param, Fmtp, H264Fmtp, H265Fmtp, Mpeg4Fmtp};
+use self::fmtp::{decode_b64_param, Av1Fmtp, Fmtp, H264Fmtp, H265Fmtp, Mpeg4Fmtp};
 use xiu_codec::{
     aac::{aac_lc_asc_or_default as build_aac_lc_asc, parse_asc as parse_aac_asc_info},
+    av1::parse_sequence_header_obu,
     h264::parse_sps_dimensions as parse_h264_sps_dimensions,
+    h265::parse_hevc_sps_dimensions,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -319,12 +321,13 @@ impl Sdp {
                                     .and_then(decode_b64_param)
                                     .map(Bytes::from)
                                     .unwrap_or_else(|| Bytes::copy_from_slice(&h.pps));
+                                let (width, height) = parse_hevc_sps_dimensions(&sps);
                                 video_cfg = Some(VideoCodecConfig::H265 {
                                     vps,
                                     sps,
                                     pps,
-                                    width: 0,
-                                    height: 0,
+                                    width,
+                                    height,
                                 });
                             }
                             _ => {}
@@ -464,7 +467,34 @@ impl Sdp {
                         attributes: m_attrs,
                     });
                 }
-                VideoCodecConfig::Av1 { .. } => {}
+                VideoCodecConfig::Av1 { seq_header_obu, .. } => {
+                    let mut m_attrs = HashMap::new();
+                    m_attrs.insert("control".to_string(), format!("streamid={stream_idx}"));
+                    stream_idx += 1;
+                    let fmtp = parse_sequence_header_obu(seq_header_obu).map(|info| {
+                        Fmtp::Av1(Av1Fmtp {
+                            payload_type: 96,
+                            profile: Some(info.seq_profile),
+                            level_idx: Some(info.seq_level_idx_0),
+                            tier: Some(info.seq_tier_0),
+                        })
+                    });
+                    medias.push(SdpMediaInfo {
+                        media_type: "video".to_string(),
+                        port: 0,
+                        protocol: "RTP/AVP".to_string(),
+                        fmts: vec![96],
+                        bandwidth: None,
+                        rtpmap: RtpMap {
+                            payload_type: 96,
+                            encoding_name: "AV1".to_string(),
+                            clock_rate: 90_000,
+                            encoding_param: String::new(),
+                        },
+                        fmtp,
+                        attributes: m_attrs,
+                    });
+                }
             }
         }
 

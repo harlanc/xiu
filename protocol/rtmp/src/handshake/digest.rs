@@ -1,30 +1,88 @@
 use {
     super::{
-        define,
-        define::SchemaVersion,
+        define::{self, SchemaVersion},
         errors::{DigestError, DigestErrorValue},
     },
     bytes::BytesMut,
-    bytesio::bytes_reader::BytesReader,
     hmac::{Hmac, Mac},
     sha2::Sha256,
 };
 
-pub struct DigestProcessor {
-    reader: BytesReader,
-    key: BytesMut,
+pub struct DigestProcessor<'a> {
+    data: &'a [u8],
+    key: &'a [u8],
 }
 
-impl DigestProcessor {
-    pub fn new(data: BytesMut, key: BytesMut) -> Self {
-        Self {
-            reader: BytesReader::new(data),
-            key,
-        }
+impl<'a> DigestProcessor<'a> {
+    pub fn new(data: &'a [u8], key: &'a [u8]) -> Self {
+        Self { data, key }
     }
 
-    /* return validate digest and schema version*/
-    pub fn read_digest(&mut self) -> Result<(BytesMut, SchemaVersion), DigestError> {
+    pub fn compute_hmac(
+        key: &[u8],
+        parts: &[&[u8]],
+    ) -> Result<[u8; define::RTMP_DIGEST_LENGTH], DigestError> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| DigestError {
+            value: DigestErrorValue::CannotGenerate,
+        })?;
+        for part in parts {
+            mac.update(part);
+        }
+        let result = mac.finalize().into_bytes();
+        <[u8; define::RTMP_DIGEST_LENGTH]>::try_from(result.as_slice()).map_err(|_| DigestError {
+            value: DigestErrorValue::DigestLengthNotCorrect,
+        })
+    }
+
+    pub fn find_offset(data: &[u8], version: SchemaVersion) -> Result<usize, DigestError> {
+        if data.len() != define::RTMP_HANDSHAKE_SIZE {
+            return Err(DigestError {
+                value: DigestErrorValue::DigestLengthNotCorrect,
+            });
+        }
+
+        let digest_offset = match version {
+            SchemaVersion::Schema0 => {
+                let sum = usize::from(data[772])
+                    + usize::from(data[773])
+                    + usize::from(data[774])
+                    + usize::from(data[775]);
+                (sum % 728) + 776
+            }
+            SchemaVersion::Schema1 => {
+                let sum = usize::from(data[8])
+                    + usize::from(data[9])
+                    + usize::from(data[10])
+                    + usize::from(data[11]);
+                (sum % 728) + 12
+            }
+            SchemaVersion::Unknown => {
+                return Err(DigestError {
+                    value: DigestErrorValue::UnknowSchema,
+                });
+            }
+        };
+
+        Ok(digest_offset)
+    }
+
+    pub fn fill_digest_in_place(
+        data: &mut [u8],
+        key: &[u8],
+        version: SchemaVersion,
+    ) -> Result<[u8; define::RTMP_DIGEST_LENGTH], DigestError> {
+        let offset = Self::find_offset(data, version)?;
+        let computed = {
+            let left = &data[..offset];
+            let right = &data[offset + define::RTMP_DIGEST_LENGTH..];
+            Self::compute_hmac(key, &[left, right])?
+        };
+        data[offset..offset + define::RTMP_DIGEST_LENGTH].copy_from_slice(&computed);
+        Ok(computed)
+    }
+
+    /* return validated digest and schema version */
+    pub fn read_digest(&self) -> Result<(BytesMut, SchemaVersion), DigestError> {
         if let Ok(digest) = self.generate_and_validate(SchemaVersion::Schema0) {
             return Ok((digest, SchemaVersion::Schema0));
         }
@@ -33,105 +91,39 @@ impl DigestProcessor {
         Ok((digest, SchemaVersion::Schema1))
     }
 
-    pub fn generate_and_fill_digest(&mut self) -> Result<Vec<u8>, DigestError> {
-        let (left_part, _, right_part) = self.cook_raw_message(SchemaVersion::Schema0)?;
-        let raw_message = [left_part.clone(), right_part.clone()].concat();
-        let computed_digest = self.make_digest(raw_message)?;
-
-        let result = [left_part, computed_digest, right_part].concat();
-
-        Ok(result)
-    }
-
-    pub fn generate_digest(&mut self) -> Result<BytesMut, DigestError> {
-        let (left_part, _, right_part) = self.cook_raw_message(SchemaVersion::Schema0)?;
-        let raw_message = [left_part, right_part].concat();
-        let digest = self.make_digest(raw_message)?;
-
-        Ok(digest)
-    }
-
-    fn find_digest_offset(&mut self, version: SchemaVersion) -> Result<usize, DigestError> {
-        let mut digest_offset: usize = 0;
-
-        match version {
-            SchemaVersion::Schema0 => {
-                digest_offset += self.reader.get(772)? as usize;
-                digest_offset += self.reader.get(773)? as usize;
-                digest_offset += self.reader.get(774)? as usize;
-                digest_offset += self.reader.get(775)? as usize;
-
-                digest_offset %= 728;
-                digest_offset += 776;
-            }
-            SchemaVersion::Schema1 => {
-                digest_offset += self.reader.get(8)? as usize;
-                digest_offset += self.reader.get(9)? as usize;
-                digest_offset += self.reader.get(10)? as usize;
-                digest_offset += self.reader.get(11)? as usize;
-
-                digest_offset %= 728;
-                digest_offset += 12;
-            }
-            SchemaVersion::Unknown => {
-                return Err(DigestError {
-                    value: DigestErrorValue::UnknowSchema,
-                });
-            }
-        }
-
-        Ok(digest_offset)
-    }
-    /*
-      +-----------------------------------------------------------+
-      |                     764 bytes                             |
-    * +--------------+-----------------------+--------------------+
-    * |   left part  | digest data (32 bytes)|     right part     |
-    * +--------------+-----------------------+--------------------+
-    *                |
-                     /
-                     digest offset
-        pice together the left part and right part to get the raw message.
-     */
-    fn cook_raw_message(
-        &mut self,
-        version: SchemaVersion,
-    ) -> Result<(BytesMut, BytesMut, BytesMut), DigestError> {
-        let digest_offset: usize = self.find_digest_offset(version)?;
-
-        let mut new_reader = BytesReader::new(self.reader.get_remaining_bytes());
-
-        let left_part = new_reader.read_bytes(digest_offset)?;
-        let digest_data = new_reader.read_bytes(define::RTMP_DIGEST_LENGTH)?;
-        let right_part = new_reader.extract_remaining_bytes();
-
-        Ok((left_part, digest_data, right_part))
-    }
-    pub fn make_digest(&mut self, raw_message: Vec<u8>) -> Result<BytesMut, DigestError> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key[..]).unwrap();
-        mac.update(&raw_message);
-        let result = mac.finalize().into_bytes();
-
-        if result.len() != define::RTMP_DIGEST_LENGTH {
+    pub fn generate_and_fill_digest(&self) -> Result<Vec<u8>, DigestError> {
+        if self.data.len() != define::RTMP_HANDSHAKE_SIZE {
             return Err(DigestError {
                 value: DigestErrorValue::DigestLengthNotCorrect,
             });
         }
-
-        let mut rv = BytesMut::new();
-        rv.extend_from_slice(result.as_slice());
-
-        Ok(rv)
+        let mut result = self.data.to_vec();
+        Self::fill_digest_in_place(&mut result, self.key, SchemaVersion::Schema0)?;
+        Ok(result)
     }
 
-    fn generate_and_validate(&mut self, version: SchemaVersion) -> Result<BytesMut, DigestError> {
-        let (left_part, digest_data, right_part) = self.cook_raw_message(version)?;
-        let raw_message = [left_part, right_part].concat();
+    pub fn generate_digest(&self) -> Result<BytesMut, DigestError> {
+        let offset = Self::find_offset(self.data, SchemaVersion::Schema0)?;
+        let left = &self.data[..offset];
+        let right = &self.data[offset + define::RTMP_DIGEST_LENGTH..];
+        let digest = Self::compute_hmac(self.key, &[left, right])?;
+        Ok(BytesMut::from(digest.as_slice()))
+    }
 
-        let computed_digest = self.make_digest(raw_message)?;
+    pub fn make_digest(&self, raw_message: &[u8]) -> Result<BytesMut, DigestError> {
+        let digest = Self::compute_hmac(self.key, &[raw_message])?;
+        Ok(BytesMut::from(digest.as_slice()))
+    }
 
-        if digest_data == computed_digest {
-            return Ok(digest_data);
+    fn generate_and_validate(&self, version: SchemaVersion) -> Result<BytesMut, DigestError> {
+        let offset = Self::find_offset(self.data, version)?;
+        let left = &self.data[..offset];
+        let digest_data = &self.data[offset..offset + define::RTMP_DIGEST_LENGTH];
+        let right = &self.data[offset + define::RTMP_DIGEST_LENGTH..];
+
+        let computed_digest = Self::compute_hmac(self.key, &[left, right])?;
+        if digest_data == computed_digest.as_slice() {
+            return Ok(BytesMut::from(digest_data));
         }
 
         Err(DigestError {

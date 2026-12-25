@@ -1,7 +1,6 @@
 //! Stateless Enhanced RTMP (v1/v2 `v2-2026-11-22-r2`) & Classic FLV tag payload demuxer and zero-copy muxer.
 
-use bytes::{Bytes, BytesMut};
-use bytesio::bytes_reader::BytesReader;
+use bytes::Bytes;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -21,7 +20,9 @@ use xiu_core::media::{
 };
 use xiu_core::ring::TrackCatalog;
 
-use crate::amf0::{amf0_reader::Amf0Reader, amf0_to_json, amf0_writer::Amf0Writer, json_to_amf0, Amf0ValueType};
+use crate::amf0::{
+    amf0_reader::Amf0Reader, amf0_to_json, amf0_writer::Amf0Writer, json_to_amf0, Amf0ValueType,
+};
 
 pub const FOURCC_AVC1: [u8; 4] = *b"avc1";
 pub const FOURCC_HVC1: [u8; 4] = *b"hvc1";
@@ -487,7 +488,7 @@ pub fn demux_video_tag(
 }
 
 fn parse_video_metadata_color_info(fourcc: [u8; 4], body: &[u8]) -> Option<DemuxedFlvVideo> {
-    let mut reader = Amf0Reader::new(BytesReader::new(BytesMut::from(body)));
+    let mut reader = Amf0Reader::new(body);
     let values = reader.read_all().ok()?;
     let mut idx = 0usize;
     while idx + 1 < values.len() {
@@ -502,10 +503,12 @@ fn parse_video_metadata_color_info(fourcc: [u8; 4], body: &[u8]) -> Option<Demux
         idx += 2;
         if key == "colorInfo" {
             return match val {
-                Amf0ValueType::Undefined | Amf0ValueType::Null => Some(DemuxedFlvVideo::ColorInfo {
-                    fourcc,
-                    color_info: None,
-                }),
+                Amf0ValueType::Undefined | Amf0ValueType::Null => {
+                    Some(DemuxedFlvVideo::ColorInfo {
+                        fourcc,
+                        color_info: None,
+                    })
+                }
                 Amf0ValueType::Object(map) | Amf0ValueType::EcmaArray(map) => {
                     if map.is_empty() {
                         Some(DemuxedFlvVideo::ColorInfo {
@@ -1031,7 +1034,7 @@ mod tests {
         writer.write_object(&obj).unwrap();
         let raw = writer.extract_current_bytes();
 
-        let mut reader = Amf0Reader::new(BytesReader::new(raw));
+        let mut reader = Amf0Reader::new(&raw);
         let parsed = reader.read_any().unwrap();
         assert_eq!(parsed, Amf0ValueType::Object(obj));
     }

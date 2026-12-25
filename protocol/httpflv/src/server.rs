@@ -1,9 +1,11 @@
 use commonlib::auth::{Auth, SecretCarrier};
+use commonlib::trace::{SpanTraceId, TraceId};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tracing::Instrument;
 use xflv::eflv::FlvMuxPreference;
 use xiu_core::hub::Hub;
 use xiu_core::media::StreamKey;
@@ -77,7 +79,7 @@ pub async fn serve_listener_with_options(
     legacy_hevc: bool,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    log::info!(
+    tracing::info!(
         "Httpflv server listening on http://{}",
         listener.local_addr()?
     );
@@ -96,16 +98,45 @@ pub async fn serve_listener_with_options(
         };
         let hub = Arc::clone(&hub);
         let auth = auth.clone();
-        tokio::spawn(async move {
-            if let Err(err) = handle_client(tcp_stream, remote_addr, hub, auth, legacy_hevc).await {
-                log::debug!("httpflv client {} closed: {}", remote_addr, err);
+        let session_span = tracing::info_span!(
+            parent: None,
+            "session",
+            trace_id = tracing::field::Empty,
+            proto = "httpflv",
+            peer = %remote_addr,
+            stream = tracing::field::Empty,
+            gen = tracing::field::Empty,
+        );
+        tokio::spawn(
+            async move {
+                let mut tid_recorded = false;
+                if let Err(err) = handle_client(
+                    tcp_stream,
+                    remote_addr,
+                    hub,
+                    auth,
+                    legacy_hevc,
+                    &mut tid_recorded,
+                )
+                .await
+                {
+                    if !tid_recorded {
+                        tracing::Span::current()
+                            .record("trace_id", tracing::field::display(&TraceId::next()));
+                    }
+                    tracing::debug!("httpflv client {} closed: {}", remote_addr, err);
+                }
             }
-        });
+            .instrument(session_span),
+        );
     }
     Ok(())
 }
 
-fn resolve_query_mux_pref(query: Option<&str>, default_legacy_hevc: bool) -> (FlvMuxPreference, bool) {
+fn resolve_query_mux_pref(
+    query: Option<&str>,
+    default_legacy_hevc: bool,
+) -> (FlvMuxPreference, bool) {
     let mut enhanced_hevc = !default_legacy_hevc;
     let mut passthrough_opus = false;
 
@@ -140,6 +171,7 @@ async fn handle_client(
     hub: Arc<Hub>,
     auth: Option<Auth>,
     default_legacy_hevc: bool,
+    tid_recorded: &mut bool,
 ) -> Result<(), HttpFlvError> {
     let _ = tcp_stream.set_nodelay(true);
     let (mut read_half, mut write_half) = tcp_stream.into_split();
@@ -147,6 +179,9 @@ async fn handle_client(
     let header_bytes = read_http_header(&mut read_half).await?;
     let header_str = std::str::from_utf8(&header_bytes)
         .map_err(|_| HttpFlvError::InvalidRequest("non-utf8 request header"))?;
+    let tid = SpanTraceId::from_header_or_next(extract_trace_header(header_str));
+    tracing::Span::current().record("trace_id", tracing::field::display(&tid));
+    *tid_recorded = true;
     let request_line = header_str
         .lines()
         .next()
@@ -178,6 +213,7 @@ async fn handle_client(
         write_half.write_all(RESP_NOT_FOUND).await?;
         return Ok(());
     };
+    tracing::Span::current().record("stream", tracing::field::display(&key));
 
     if let Some(auth_val) = &auth {
         let carrier = query.map(|q| SecretCarrier::Query(q.to_owned()));
@@ -198,6 +234,7 @@ async fn handle_client(
         write_half.write_all(RESP_NOT_FOUND).await?;
         return Ok(());
     };
+    tracing::Span::current().record("gen", stream.generation);
     let reader = if passthrough_opus {
         reader
     } else {
@@ -209,6 +246,27 @@ async fn handle_client(
     let res = stream_flv_session_with_pref(read_half, write_half, reader, mux_pref).await;
     hub.notify_stop(&key, "httpflv", Some(&remote_str));
     res
+}
+
+fn extract_trace_header(header_str: &str) -> Option<&str> {
+    let mut fallback = None;
+    for line in header_str.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("x-trace-id") {
+            return Some(val);
+        }
+        if name.eq_ignore_ascii_case("x-request-id") && fallback.is_none() {
+            fallback = Some(val);
+        }
+    }
+    fallback
 }
 
 async fn read_http_header(

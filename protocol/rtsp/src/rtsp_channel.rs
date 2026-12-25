@@ -1,34 +1,28 @@
-use crate::rtp::errors::UnPackerError;
-use crate::rtp::rtcp::rtcp_context::RtcpContext;
-use crate::rtp::rtcp::rtcp_header::RtcpHeader;
-use crate::rtp::rtcp::rtcp_sr::RtcpSenderReport;
-use crate::rtp::rtcp::{RTCP_RR, RTCP_SR};
-use crate::rtp::rtp_aac::{RtpAacPacker, RtpAacUnPacker, RtpRawAudioPacker, RtpRawAudioUnPacker};
-use crate::rtp::rtp_h264::{RtpH264Packer, RtpH264UnPacker};
-use crate::rtp::rtp_h265::{RtpH265Packer, RtpH265UnPacker};
-use crate::rtp::utils::{Marshal, Unmarshal, UnpackedItem};
-use crate::rtp::{RtpPacket, RtpPiece};
 use crate::rtsp_codec::{RtspCodecId, RtspCodecInfo};
-use bytes::{Bytes, BytesMut};
-use bytesio::bytes_reader::BytesReader;
+use bytes::Bytes;
 use rand::RngExt;
 use smallvec::SmallVec;
 use xiu_core::media::{AudioCodec, VideoCodecConfig};
-
-pub const DEFAULT_RTP_MTU: usize = 1400;
+use xrtp::{
+    AacRtpDepacketizer, AacRtpPacker, Av1RtpDepacketizer, Av1RtpPacker, H264RtpDepacketizer,
+    H264RtpPacker, H265RtpDepacketizer, H265RtpPacker, RawAudioRtpDepacketizer, RawAudioRtpPacker,
+    RtcpStatsTracker, RtpError, RtpPacket, RtpPiece, UnpackedItem, RTSP_RTP_MAX_PAYLOAD,
+};
 
 pub enum RtpPacker {
-    H264(RtpH264Packer),
-    H265(RtpH265Packer),
-    Aac(RtpAacPacker),
-    RawAudio(RtpRawAudioPacker),
+    H264(H264RtpPacker),
+    H265(H265RtpPacker),
+    Av1(Av1RtpPacker),
+    Aac(AacRtpPacker),
+    RawAudio(RawAudioRtpPacker),
 }
 
 pub enum RtpUnpacker {
-    H264(RtpH264UnPacker),
-    H265(RtpH265UnPacker),
-    Aac(RtpAacUnPacker),
-    RawAudio(RtpRawAudioUnPacker),
+    H264(H264RtpDepacketizer),
+    H265(H265RtpDepacketizer),
+    Av1(Av1RtpDepacketizer),
+    Aac(AacRtpDepacketizer),
+    RawAudio(RawAudioRtpDepacketizer),
 }
 
 pub struct RtpChannel {
@@ -48,34 +42,38 @@ impl RtpChannel {
 
         let (packer, unpacker) = match codec_info.codec_id {
             RtspCodecId::H264 => (
-                RtpPacker::H264(RtpH264Packer::new(pt, ssrc, init_seq, DEFAULT_RTP_MTU)),
-                RtpUnpacker::H264(RtpH264UnPacker::new(clock)),
+                RtpPacker::H264(H264RtpPacker::new(pt, ssrc, init_seq, RTSP_RTP_MAX_PAYLOAD)),
+                RtpUnpacker::H264(H264RtpDepacketizer::new(clock)),
             ),
             RtspCodecId::H265 => (
-                RtpPacker::H265(RtpH265Packer::new(pt, ssrc, init_seq, DEFAULT_RTP_MTU)),
-                RtpUnpacker::H265(RtpH265UnPacker::new(clock)),
+                RtpPacker::H265(H265RtpPacker::new(pt, ssrc, init_seq, RTSP_RTP_MAX_PAYLOAD)),
+                RtpUnpacker::H265(H265RtpDepacketizer::new(clock)),
+            ),
+            RtspCodecId::AV1 => (
+                RtpPacker::Av1(Av1RtpPacker::new(pt, ssrc, init_seq, RTSP_RTP_MAX_PAYLOAD)),
+                RtpUnpacker::Av1(Av1RtpDepacketizer::new(clock)),
             ),
             RtspCodecId::AAC => (
-                RtpPacker::Aac(RtpAacPacker::new(pt, ssrc, init_seq)),
-                RtpUnpacker::Aac(RtpAacUnPacker::new(clock)),
+                RtpPacker::Aac(AacRtpPacker::new(pt, ssrc, init_seq)),
+                RtpUnpacker::Aac(AacRtpDepacketizer::new(clock)),
             ),
             RtspCodecId::G711A => (
-                RtpPacker::RawAudio(RtpRawAudioPacker::new(pt, ssrc, init_seq)),
-                RtpUnpacker::RawAudio(RtpRawAudioUnPacker::new(
+                RtpPacker::RawAudio(RawAudioRtpPacker::new(pt, ssrc, init_seq)),
+                RtpUnpacker::RawAudio(RawAudioRtpDepacketizer::new(
                     AudioCodec::Pcma,
                     if clock > 0 { clock } else { 8_000 },
                 )),
             ),
             RtspCodecId::G711U => (
-                RtpPacker::RawAudio(RtpRawAudioPacker::new(pt, ssrc, init_seq)),
-                RtpUnpacker::RawAudio(RtpRawAudioUnPacker::new(
+                RtpPacker::RawAudio(RawAudioRtpPacker::new(pt, ssrc, init_seq)),
+                RtpUnpacker::RawAudio(RawAudioRtpDepacketizer::new(
                     AudioCodec::Pcmu,
                     if clock > 0 { clock } else { 8_000 },
                 )),
             ),
             RtspCodecId::OPUS => (
-                RtpPacker::RawAudio(RtpRawAudioPacker::new(pt, ssrc, init_seq)),
-                RtpUnpacker::RawAudio(RtpRawAudioUnPacker::new(
+                RtpPacker::RawAudio(RawAudioRtpPacker::new(pt, ssrc, init_seq)),
+                RtpUnpacker::RawAudio(RawAudioRtpDepacketizer::new(
                     AudioCodec::Opus,
                     if clock > 0 { clock } else { 48_000 },
                 )),
@@ -93,10 +91,13 @@ impl RtpChannel {
     pub fn seed_video_config(&mut self, cfg: &VideoCodecConfig) {
         match (&mut self.unpacker, cfg) {
             (RtpUnpacker::H264(u), VideoCodecConfig::H264 { sps, pps, .. }) => {
-                u.seed_sps_pps(sps.clone(), pps.clone());
+                let _ = u.seed_sps_pps(sps.clone(), pps.clone());
             }
             (RtpUnpacker::H265(u), VideoCodecConfig::H265 { vps, sps, pps, .. }) => {
-                u.seed_vps_sps_pps(vps.clone(), sps.clone(), pps.clone());
+                let _ = u.seed_vps_sps_pps(vps.clone(), sps.clone(), pps.clone());
+            }
+            (RtpUnpacker::Av1(u), VideoCodecConfig::Av1 { seq_header_obu, .. }) => {
+                let _ = u.seed_seq_header(seq_header_obu.clone());
             }
             _ => {}
         }
@@ -106,10 +107,11 @@ impl RtpChannel {
         &mut self,
         pkt: &RtpPacket,
         out: &mut SmallVec<[UnpackedItem; 4]>,
-    ) -> Result<(), UnPackerError> {
+    ) -> Result<(), RtpError> {
         match &mut self.unpacker {
             RtpUnpacker::H264(u) => u.unpack(pkt, out),
             RtpUnpacker::H265(u) => u.unpack(pkt, out),
+            RtpUnpacker::Av1(u) => u.unpack(pkt, out),
             RtpUnpacker::Aac(u) => u.unpack(pkt, out),
             RtpUnpacker::RawAudio(u) => {
                 u.unpack(pkt, out);
@@ -122,6 +124,7 @@ impl RtpChannel {
         match &mut self.unpacker {
             RtpUnpacker::H264(u) => u.flush_au(out),
             RtpUnpacker::H265(u) => u.flush_au(out),
+            RtpUnpacker::Av1(u) => u.flush_tu(out),
             _ => {}
         }
     }
@@ -135,43 +138,9 @@ impl RtpChannel {
         out: &mut SmallVec<[RtpPiece; 16]>,
     ) {
         match &mut self.packer {
-            RtpPacker::H264(p) => {
-                if is_keyframe {
-                    if let Some(VideoCodecConfig::H264 { sps, pps, .. }) = video_cfg {
-                        let has_sps = units.iter().any(|u| !u.is_empty() && (u[0] & 0x1F) == 7);
-                        if !has_sps && !sps.is_empty() && !pps.is_empty() {
-                            let mut with_hdrs: SmallVec<[Bytes; 10]> =
-                                SmallVec::with_capacity(2 + units.len());
-                            with_hdrs.push(sps.clone());
-                            with_hdrs.push(pps.clone());
-                            with_hdrs.extend(units.iter().cloned());
-                            p.pack_units(&with_hdrs, rtp_ts, out);
-                            return;
-                        }
-                    }
-                }
-                p.pack_units(units, rtp_ts, out);
-            }
-            RtpPacker::H265(p) => {
-                if is_keyframe {
-                    if let Some(VideoCodecConfig::H265 { vps, sps, pps, .. }) = video_cfg {
-                        let has_vps = units
-                            .iter()
-                            .any(|u| !u.is_empty() && ((u[0] >> 1) & 0x3F) == 32);
-                        if !has_vps && !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
-                            let mut with_hdrs: SmallVec<[Bytes; 12]> =
-                                SmallVec::with_capacity(3 + units.len());
-                            with_hdrs.push(vps.clone());
-                            with_hdrs.push(sps.clone());
-                            with_hdrs.push(pps.clone());
-                            with_hdrs.extend(units.iter().cloned());
-                            p.pack_units(&with_hdrs, rtp_ts, out);
-                            return;
-                        }
-                    }
-                }
-                p.pack_units(units, rtp_ts, out);
-            }
+            RtpPacker::H264(p) => p.pack(units, is_keyframe, video_cfg, rtp_ts, out),
+            RtpPacker::H265(p) => p.pack(units, is_keyframe, video_cfg, rtp_ts, out),
+            RtpPacker::Av1(p) => p.pack(units, is_keyframe, video_cfg, rtp_ts, out),
             _ => {}
         }
     }
@@ -187,16 +156,14 @@ impl RtpChannel {
 
 #[derive(Default)]
 pub struct RtcpChannel {
-    recv_ctx: RtcpContext,
-    pub send_ctx: RtcpContext,
+    tracker: RtcpStatsTracker,
     pub channel_identifier: u8,
 }
 
 impl RtcpChannel {
     pub fn new(ssrc: u32, sample_rate: u32) -> Self {
         Self {
-            recv_ctx: RtcpContext::new(ssrc, 0, sample_rate.max(1)),
-            send_ctx: RtcpContext::new(ssrc, 0, sample_rate.max(1)),
+            tracker: RtcpStatsTracker::new(ssrc, sample_rate.max(1)),
             channel_identifier: 1,
         }
     }
@@ -205,24 +172,12 @@ impl RtcpChannel {
         self.channel_identifier = channel_identifier;
     }
 
-    pub fn on_rtp(&mut self, packet: RtpPacket) {
-        self.recv_ctx.received_rtp(packet);
+    pub fn on_rtp(&mut self, packet: &RtpPacket) {
+        self.tracker.on_rtp(packet);
     }
 
     /// Processes an incoming RTCP packet and optionally returns a serialized RTCP Receiver Report (`RR`) reply.
     pub fn on_rtcp_bytes(&mut self, raw: Bytes) -> Option<Bytes> {
-        let mut peek = BytesReader::new(BytesMut::from(raw.as_ref()));
-        let rtcp_header = RtcpHeader::unmarshal(&mut peek).ok()?;
-        match rtcp_header.payload_type {
-            RTCP_SR => {
-                let mut reader = BytesReader::new(BytesMut::from(raw.as_ref()));
-                let sr = RtcpSenderReport::unmarshal(&mut reader).ok()?;
-                self.recv_ctx.received_sr(&sr);
-                let rr = self.recv_ctx.generate_rr();
-                rr.marshal().ok().map(BytesMut::freeze)
-            }
-            RTCP_RR => None,
-            _ => None,
-        }
+        self.tracker.handle_incoming_rtcp(raw)
     }
 }

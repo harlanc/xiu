@@ -1,44 +1,41 @@
 use {
     super::errors::ProtocolControlMessageReaderError,
-    crate::messages::define::SetPeerBandwidthProperties, byteorder::BigEndian,
-    bytesio::bytes_reader::BytesReader,
+    crate::messages::define::SetPeerBandwidthProperties,
+    bytes::Buf,
 };
 
-pub struct ProtocolControlMessageReader {
-    pub reader: BytesReader,
+pub struct ProtocolControlMessageReader<'a> {
+    data: &'a [u8],
 }
 
-impl ProtocolControlMessageReader {
-    pub fn new(reader: BytesReader) -> Self {
-        Self { reader }
+impl<'a> ProtocolControlMessageReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data }
     }
+
     pub fn read_set_chunk_size(&mut self) -> Result<u32, ProtocolControlMessageReaderError> {
-        let chunk_size = self.reader.read_u32::<BigEndian>()?;
-        Ok(chunk_size)
+        Ok(self.data.try_get_u32()?)
     }
 
     pub fn read_abort_message(&mut self) -> Result<u32, ProtocolControlMessageReaderError> {
-        let chunk_stream_id = self.reader.read_u32::<BigEndian>()?;
-        Ok(chunk_stream_id)
+        Ok(self.data.try_get_u32()?)
     }
 
     pub fn read_acknowledgement(&mut self) -> Result<u32, ProtocolControlMessageReaderError> {
-        let sequence_number = self.reader.read_u32::<BigEndian>()?;
-        Ok(sequence_number)
+        Ok(self.data.try_get_u32()?)
     }
 
     pub fn read_window_acknowledgement_size(
         &mut self,
     ) -> Result<u32, ProtocolControlMessageReaderError> {
-        let window_acknowledgement_size = self.reader.read_u32::<BigEndian>()?;
-        Ok(window_acknowledgement_size)
+        Ok(self.data.try_get_u32()?)
     }
 
     pub fn read_set_peer_bandwidth(
         &mut self,
     ) -> Result<SetPeerBandwidthProperties, ProtocolControlMessageReaderError> {
-        let window_size = self.reader.read_u32::<BigEndian>()?;
-        let limit_type = self.reader.read_u8()?;
+        let window_size = self.data.try_get_u32()?;
+        let limit_type = self.data.try_get_u8()?;
 
         Ok(SetPeerBandwidthProperties::new(window_size, limit_type))
     }
