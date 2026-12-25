@@ -12,7 +12,7 @@ async fn main() -> Result<()> {
     let mut cmd = Command::new("XIU")
         .bin_name("xiu")
         .version(env!("CARGO_PKG_VERSION"))
-        .author("HarlanC <harlanc@foxmail.com>")
+        .author("HarlanC <contact@openmedia.rs>")
         .about("A lightweight, zero-copy live media server in pure Rust.")
         .arg(
             Arg::new("config_file_path")

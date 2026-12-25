@@ -4,13 +4,13 @@ Shared utilities and authentication helpers for the [xiu](https://github.com/har
 
 ## Overview
 
-`commonlib` provides common building blocks shared across `xiu` crates, including token authentication helpers, common error/data types, and utility functions.
+`commonlib` provides common building blocks shared across `xiu` crates, including token authentication helpers, cross-task `trace_id` span helpers, common error/data types, and utility functions.
 
 ## Usage
 
 ```toml
 [dependencies]
-commonlib = "0.1"
+commonlib = "0.2"
 ```
 
 ## License

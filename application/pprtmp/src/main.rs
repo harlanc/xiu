@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     let mut cmd = Command::new("pprtmp")
         .bin_name("pprtmp")
         .version("0.1.0")
-        .author("HarlanC <harlanc@foxmail.com>")
+        .author("HarlanC <contact@openmedia.rs>")
         .about("pull and push rtmp!!!")
         .arg(
             Arg::new("pullrtmp")

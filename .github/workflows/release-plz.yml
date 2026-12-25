@@ -16,6 +16,8 @@ jobs:
     name: Publish crates and create tags
     runs-on: ubuntu-latest
     environment: crates-publish
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
     permissions:
       contents: write
     env:
@@ -32,6 +34,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run release-plz release
+        id: release
         uses: release-plz/action@v0.5
         with:
           command: release
@@ -44,6 +47,8 @@ jobs:
   release-plz-pr:
     name: Create or update Release PR
     needs: release-plz-release
+    # Skip the follow-up PR when this push already published crates.
+    if: needs.release-plz-release.outputs.releases_created != 'true'
     runs-on: ubuntu-latest
     environment: crates-publish
     permissions:

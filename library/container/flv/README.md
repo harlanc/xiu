@@ -10,7 +10,7 @@ Pure Rust FLV (Flash Video) container muxer and demuxer for the [xiu](https://gi
 
 ```toml
 [dependencies]
-xflv = "0.4"
+xflv = "0.5"
 ```
 
 ## License

@@ -4,7 +4,7 @@ Pure Rust HLS and Low-Latency HLS (LL-HLS / CMAF fMP4) server and segmenter for 
 
 ## Overview
 
-`hls` subscribes to `xiu-core` streams (`RTMP`, `RTSP`, `WebRTC/WHIP`, `SRT`) and serves live playlists and segments with zero changes to the `xiu-core` microkernel:
+`hls` subscribes to `xiu-core` streams (`RTMP`, `RTSP`, `WebRTC/WHIP`, `SRT`, `MoQ`) and serves live playlists and segments with zero changes to the `xiu-core` microkernel:
 
 - **Three `variant` modes**:
   - `"mpegts"` *(default)* — Classic HLS (`.ts` segments + `<stream>.m3u8`), 100% backward compatible with existing workflows and legacy players.
@@ -105,7 +105,7 @@ server {
 
 ```toml
 [dependencies]
-hls = "0.4"
+hls = "0.6"
 ```
 
 ## License

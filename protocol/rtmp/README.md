@@ -20,7 +20,7 @@ fn start_single_server() {
     let mut rtmp_server = RtmpServer::new("0.0.0.0:1935".to_string(), hub, 1, None, None);
     tokio::spawn(async move {
         if let Err(err) = rtmp_server.run().await {
-            log::error!("rtmp server error: {err}");
+            tracing::error!("rtmp server error: {err}");
         }
     });
 }
@@ -52,7 +52,7 @@ fn start_cluster() {
     let mut push_client = PushClient::new("192.168.0.2:1935".to_string(), Arc::clone(&hub));
     tokio::spawn(async move {
         if let Err(err) = push_client.run().await {
-            log::error!("push client error: {err}");
+            tracing::error!("push client error: {err}");
         }
     });
 
@@ -62,7 +62,7 @@ fn start_cluster() {
     let mut pull_client = PullClient::new("192.168.0.3:1935".to_string(), Arc::clone(&hub), pull_rx);
     tokio::spawn(async move {
         if let Err(err) = pull_client.run().await {
-            log::error!("pull client error: {err}");
+            tracing::error!("pull client error: {err}");
         }
     });
 
@@ -70,7 +70,7 @@ fn start_cluster() {
     let mut rtmp_server = RtmpServer::new("0.0.0.0:1935".to_string(), hub, 1, None, None);
     tokio::spawn(async move {
         if let Err(err) = rtmp_server.run().await {
-            log::error!("rtmp server error: {err}");
+            tracing::error!("rtmp server error: {err}");
         }
     });
 }
