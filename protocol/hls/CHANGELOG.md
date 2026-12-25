@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.3](https://github.com/harlanc/xiu/compare/hls-v0.6.2...hls-v0.6.3) - 2026-12-25
+
+### Other
+
+- *(mpegts,flv)* migrate container layer to zero-copy bytes and drop bytesio/byteorder deps
+- *(log)* complete cross-task trace_id spans across webrtc/rtsp/srt/moq/hls and drop legacy log deps
+
 ## [0.6.2](https://github.com/harlanc/xiu/compare/hls-v0.6.1...hls-v0.6.2) - 2026-12-15
 
 ### Other

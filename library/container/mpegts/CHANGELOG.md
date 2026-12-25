@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.3](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.2...xmpegts-v0.3.3) - 2026-12-25
+
+### Other
+
+- *(mpegts,flv)* migrate container layer to zero-copy bytes and drop bytesio/byteorder deps
+
 ## [0.3.2](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.1...xmpegts-v0.3.2) - 2026-12-15
 
 ### Other

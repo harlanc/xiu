@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.0](https://github.com/harlanc/xiu/compare/commonlib-v0.2.0...commonlib-v0.3.0) - 2026-12-25
+
+### Added
+
+- *(xiu,log)* replace env_logger_extend with non-blocking tracing, hot-reload /api/log, and trace_id spans across core/rtmp/httpflv
+
+### Other
+
+- *(mpegts,flv)* migrate container layer to zero-copy bytes and drop bytesio/byteorder deps
+
 ## [0.2.0](https://github.com/harlanc/xiu/compare/commonlib-v0.1.4...commonlib-v0.2.0) - 2026-12-06
 
 ### Added

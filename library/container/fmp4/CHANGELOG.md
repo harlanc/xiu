@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.1...xfmp4-v0.1.2) - 2026-12-25
+
+### Other
+
+- *(mpegts,flv)* migrate container layer to zero-copy bytes and drop bytesio/byteorder deps
+
 ## [0.1.1](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.0...xfmp4-v0.1.1) - 2026-12-06
 
 ### Other

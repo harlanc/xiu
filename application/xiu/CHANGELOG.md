@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.18.0](https://github.com/harlanc/xiu/compare/v0.17.1...v0.18.0) - 2026-12-25
+
+### Added
+
+- *(xiu,log)* replace env_logger_extend with non-blocking tracing, hot-reload /api/log, and trace_id spans across core/rtmp/httpflv
+- *(xiu,webrtc)* integrate single-UDP-port fail-fast pre-binding, transport-aware config validation, and concurrent E2E matrix
+
 ## [0.17.1](https://github.com/harlanc/xiu/compare/v0.17.0...v0.17.1) - 2026-12-15
 
 ### Other
