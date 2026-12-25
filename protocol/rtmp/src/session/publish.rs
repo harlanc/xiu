@@ -1,5 +1,4 @@
-use bytes::{Bytes, BytesMut};
-use bytesio::bytes_reader::BytesReader;
+use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use xflv::{
@@ -92,7 +91,7 @@ impl RtmpPublisher {
     }
 
     pub fn on_meta_data(&mut self, raw: Bytes, timestamp: u32) {
-        let mut reader = Amf0Reader::new(BytesReader::new(BytesMut::from(raw.as_ref())));
+        let mut reader = Amf0Reader::new(&raw);
         let Ok(values) = reader.read_all() else {
             return;
         };

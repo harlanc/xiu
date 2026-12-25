@@ -1062,8 +1062,7 @@ impl SrtControlPacket {
 pub fn encode_sid_le_words(s: &str, out: &mut BytesMut) {
     let bytes = s.as_bytes();
     out.reserve(bytes.len().div_ceil(4) * 4);
-    let chunks = bytes.chunks_exact(4);
-    let rem = chunks.remainder();
+    let (chunks, rem) = bytes.as_chunks::<4>();
     for chunk in chunks {
         out.extend_from_slice(&[chunk[3], chunk[2], chunk[1], chunk[0]]);
     }

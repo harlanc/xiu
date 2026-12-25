@@ -11,6 +11,4 @@ keywords = ["mpegts", "video", "streaming"]
 edition = "2018"
 
 [dependencies]
-byteorder = { workspace = true }
 bytes = { workspace = true }
-bytesio = { workspace = true }

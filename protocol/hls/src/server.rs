@@ -159,11 +159,10 @@ impl HlsPath {
                     let msn = msn_str.parse::<u64>().ok()?;
                     let part_idx = idx_str.parse::<usize>().ok()?;
                     HlsResource::PartialSegment { msn, part_idx }
-                } else if let Some(msn_str) = file_name.strip_prefix("gap_") {
+                } else {
+                    let msn_str = file_name.strip_prefix("gap_")?;
                     let _ = msn_str.parse::<u64>().ok()?;
                     HlsResource::GapSegment
-                } else {
-                    return None;
                 };
                 (HlsFileType::Fmp4Segment, res)
             }

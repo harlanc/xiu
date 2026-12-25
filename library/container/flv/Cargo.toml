@@ -11,7 +11,6 @@ keywords = ["flv", "video", "streaming"]
 edition = "2021"
 
 [dependencies]
-byteorder = { workspace = true }
 bytes = { workspace = true }
 indexmap = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -20,6 +19,5 @@ smallvec = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 
-bytesio = { workspace = true }
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }

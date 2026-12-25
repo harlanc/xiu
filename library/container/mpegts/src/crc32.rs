@@ -1,4 +1,3 @@
-use bytes::BytesMut;
 //const RTMP_SERVER_KEY: [u8; 68]
 const CRC32_TABLE: [u32; 256] = [
     0x00000000, 0xB71DC104, 0x6E3B8209, 0xD926430D, 0xDC760413, 0x6B6BC517, 0xB24D861A, 0x0550471E,
@@ -35,11 +34,11 @@ const CRC32_TABLE: [u32; 256] = [
     0xB110B0AF, 0x060D71AB, 0xDF2B32A6, 0x6836F3A2, 0x6D66B4BC, 0xDA7B75B8, 0x035D36B5, 0xB440F7B1,
 ];
 
-pub fn gen_crc32(crc: u32, buffer: BytesMut) -> u32 {
+pub fn gen_crc32(crc: u32, buffer: &[u8]) -> u32 {
     let mut result: u32 = crc;
 
-    for i in buffer {
-        let a = result ^ i as u32;
+    for &i in buffer {
+        let a = result ^ u32::from(i);
         let b = CRC32_TABLE[(a & 0xff) as usize];
         let c = result >> 8;
         result = b ^ c;
@@ -49,10 +48,7 @@ pub fn gen_crc32(crc: u32, buffer: BytesMut) -> u32 {
 
 #[cfg(test)]
 mod tests {
-
     use super::gen_crc32;
-
-    use bytes::BytesMut;
 
     #[test]
     fn test_gen_crc32() {
@@ -60,10 +56,7 @@ mod tests {
             0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00,
         ];
 
-        let mut payload = BytesMut::new();
-        payload.extend_from_slice(&data[..]);
-
-        let result = gen_crc32(0xffffffff, payload);
+        let result = gen_crc32(0xffffffff, &data);
 
         let aa0 = result & 0xFF;
 

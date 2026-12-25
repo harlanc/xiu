@@ -1544,7 +1544,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "axum",
- "byteorder",
  "bytes",
  "commonlib",
  "futures-util",
@@ -4555,9 +4554,7 @@ dependencies = [
 name = "xflv"
 version = "0.5.2"
 dependencies = [
- "byteorder",
  "bytes",
- "bytesio",
  "indexmap",
  "serde",
  "serde_json",
@@ -4685,9 +4682,7 @@ dependencies = [
 name = "xmpegts"
 version = "0.3.2"
 dependencies = [
- "byteorder",
  "bytes",
- "bytesio",
 ]
 
 [[package]]

@@ -29,7 +29,8 @@ impl MessageParser {
                 if self.chunk_info.message_header.msg_type_id == msg_type_id::COMMAND_AMF3 {
                     reader.read_u8()?;
                 }
-                let mut amf_reader = Amf0Reader::new(reader);
+                let payload = reader.extract_remaining_bytes();
+                let mut amf_reader = Amf0Reader::new(&payload);
 
                 let command_name = amf_reader.read_with_type(amf0_markers::STRING)?;
                 let transaction_id = amf_reader.read_with_type(amf0_markers::NUMBER)?;

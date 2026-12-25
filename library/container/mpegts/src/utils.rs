@@ -1,20 +1,18 @@
 use {
     super::define::epsi_stream_type,
-    bytesio::{bytes_errors::BytesWriteError, bytes_writer::BytesWriter},
+    bytes::{BufMut, BytesMut},
 };
 
-pub fn pcr_write(pcr_result: &mut BytesWriter, pcr: i64) -> Result<(), BytesWriteError> {
+pub fn pcr_write(buf: &mut BytesMut, pcr: i64) {
     let pcr_base: i64 = pcr / 300;
     let pcr_ext: i64 = pcr % 300;
 
-    pcr_result.write_u8((pcr_base >> 25) as u8)?;
-    pcr_result.write_u8((pcr_base >> 17) as u8)?;
-    pcr_result.write_u8((pcr_base >> 9) as u8)?;
-    pcr_result.write_u8((pcr_base >> 1) as u8)?;
-    pcr_result.write_u8(((pcr_base & 0x01) << 7) as u8 | 0x7E | ((pcr_ext >> 8) & 0x01) as u8)?;
-    pcr_result.write_u8((pcr_ext & 0xFF) as u8)?;
-
-    Ok(())
+    buf.put_u8((pcr_base >> 25) as u8);
+    buf.put_u8((pcr_base >> 17) as u8);
+    buf.put_u8((pcr_base >> 9) as u8);
+    buf.put_u8((pcr_base >> 1) as u8);
+    buf.put_u8(((pcr_base & 0x01) << 7) as u8 | 0x7E | ((pcr_ext >> 8) & 0x01) as u8);
+    buf.put_u8((pcr_ext & 0xFF) as u8);
 }
 
 pub fn is_steam_type_video(stream_type: u8) -> bool {
