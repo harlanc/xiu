@@ -39,3 +39,18 @@ Configure the protected GitHub Environment `crates-publish` with these secrets:
 1. Add the crate path to `[workspace].members` in the root `Cargo.toml`.
 2. If other workspace crates depend on it, add `<crate> = { version = "0.1.0", path = "..." }` under `[workspace.dependencies]` in the root `Cargo.toml` and reference it with `{ workspace = true }`.
 3. Include `description`, `readme = "README.md"`, `authors.workspace = true`, `repository.workspace = true`, and `license.workspace = true` in the crate's `Cargo.toml`, and add a `README.md` in the crate directory. `release-plz` will create `CHANGELOG.md` automatically on its first release.
+
+## Release Checklist (Repo & Official Docs Site)
+
+Before or right after cutting a new `vX.Y.Z` release, verify these items across `xiu` and the official documentation repo (`harlanc.github.io`):
+
+### In `xiu`
+- [ ] Sync `README.md`, `README_CN.md`, and `application/xiu/README.md` (feature list, CLI `-h` output, and embedded `config.toml` example matching `application/xiu/src/config/examples/config.toml`).
+- [ ] Update affected sub-crate `README.md` files (new features, code examples, and `[dependencies]` version snippets).
+- [ ] Confirm `cargo check --workspace --locked --all-targets`, `cargo check --workspace --no-default-features`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace --locked` pass.
+
+### In `harlanc.github.io` (Official Docs)
+- [ ] **`docusaurus.config.js`** (`themeConfig.announcementBar`): update **both** `id` (e.g. `xiu_v0_18_0` so dismissed banners re-appear) and `content` (release link + highlight summary).
+- [ ] **`src/hooks/useLatestRelease.js`**: update `FALLBACK_RELEASE.version` and `FALLBACK_RELEASE.url` to the new `vX.Y.Z` tag.
+- [ ] **`i18n/zh-cn/docusaurus-plugin-content-docs/current.json`**: update `version.label.message` to `vX.Y.Z`.
+- [ ] Sync EN (`docs/docs/`) and ZH-CN (`i18n/zh-cn/docusaurus-plugin-content-docs/current/docs/`) pages for any new config fields (`configurations/config-file.md`), APIs (`httpapi/http-api.md`), scenarios (`scenarios/*.md`), overview (`readme.mdx`), and `static/llms.txt`.

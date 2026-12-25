@@ -32,9 +32,10 @@ Rows are **input (ingest)** protocols and columns are **output (egress)** protoc
   - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/MoQ/HTTP-FLV/HLS (including CMAF `fMP4` & `LL-HLS`).
   - [x] Support cluster relay (static push & pull with Enhanced RTMP capability negotiation).
 - [x] Support RTSP.
-  - [x] Support publishing or subscribing H.265/H.264/AAC/Opus streams over both TCP (Interleaved) and UDP.
+  - [x] Support publishing or subscribing H.265/H.264/AV1/AAC/Opus/G.711 streams over both TCP (Interleaved) and UDP.
   - [x] Support protocol conversion from RTSP to RTMP/WebRTC/SRT/MoQ/HLS/HTTP-FLV.
 - [x] Support WebRTC (WHIP/WHEP).
+  - [x] Sans-IO single-UDP-port media multiplexing (`udp_port`, `public_ips` 1:1 NAT host candidates) with fail-fast pre-binding.
   - [x] Support publishing and subscribing H.264, H.265, and AV1 (AOM AV1 RTP v1.0) video + Opus/G.711 audio via WHIP & WHEP.
   - [x] Support built-in zero-dependency WHIP/WHEP browser player (`GET /{app}/{stream}`) & publisher (`GET /{app}/{stream}/publish`).
   - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion to/from Enhanced RTMP/RTSP/SRT/MoQ/HLS/HTTP-FLV.
@@ -50,7 +51,7 @@ Rows are **input (ingest)** protocols and columns are **output (egress)** protoc
   - [x] HTTP-FLV: Standard Enhanced FLV (`hvc1`, `av01`, `?audio=opus`) by default, with `legacy_hevc` config and per-request `?hevc=legacy|enhanced` overrides.
   - [x] HLS: Classic `mpegts`, CMAF `fMP4`, and Low-Latency HLS (`low_latency` with H.264 / H.265 `hvc1` / AV1 `av01`, blocking playlist reload, `#EXT-X-PRELOAD-HINT`, delta updates, and optional native HTTPS + HTTP/2).
 - [x] Support configuring the service using command line or a v2 TOML configuration file.
-- [x] Support HTTP API and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
+- [x] Support HTTP API (including Prometheus `/metrics` and runtime log filter hot-reload via `GET/PUT /api/log`), non-blocking structured `tracing` logs (Text/JSON + file rotation + cross-task `trace_id`), and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
 - [x] Support token authentication.
 - [x] Support recording live streams into HLS files (m3u8 + ts).
 
@@ -152,7 +153,9 @@ port = 5544
 [webrtc]
 enabled = true
 bind = "0.0.0.0"
-port = 8900
+port = 8900              # HTTP signaling (/whip, /whep) & built-in browser publish/play Web UI (TCP)
+# udp_port = 8900        # Optional single multiplexed WebRTC media UDP port (defaults to `port`, i.e. 8900/udp)
+# public_ips = ["203.0.113.10"] # Optional 1:1 NAT public IP(s) advertised as ICE Host Candidates
 
 [srt]
 enabled = true
@@ -178,15 +181,21 @@ ring_capacity = 2048
 enabled = true
 bind = "0.0.0.0"
 port = 8080
+legacy_hevc = false      # false (default): standard E-FLV 'hvc1'; true: legacy CodecID=12 (0x1C)
 
 [hls]
 enabled = true
 bind = "0.0.0.0"
 port = 8081
-mode = "on_demand" # "on_demand" | "eager_record"
+variant = "mpegts"       # "mpegts" (default) | "fmp4" | "low_latency"
+mode = "on_demand"       # "on_demand" | "eager_record"
 idle_timeout_secs = 15
 record = false
 fragment = 2
+part_duration_ms = 200
+live_ts_count = 6
+# tls_cert = "/path/to/fullchain.pem"
+# tls_key  = "/path/to/privkey.pem"
 
 [api]
 enabled = true
@@ -208,7 +217,17 @@ key = ""
 password = ""
 
 [log]
-level = "info"
+level = "info"           # trace | debug | info | warn | error
+# filter = "info,rtmp=debug" # Optional fine-grained EnvFilter directive (RUST_LOG env overrides)
+format = "text"          # "text" (default) | "json" (structured JSON with flattened active span fields)
+console = true           # Output to stdout (can remain enabled alongside [log.file])
+
+[log.file]
+enabled = false
+rotate = "day"           # "day" | "hour" | "minute" | "never"
+path = "./logs"
+max_files = 7            # Retain latest N rotated log files (0 disables cleanup)
+prefix = "xiu"           # File pattern: <prefix>.YYYY-MM-DD.log
 ```
 
     

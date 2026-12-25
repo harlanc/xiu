@@ -33,9 +33,10 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
   - [x] 支持转换到 RTSP/WebRTC/SRT/MoQ/HLS（含 CMAF `fMP4` 与 `LL-HLS`）/HTTP-FLV 协议；
   - [x] 支持部署集群（静态转推 / 回源，自动协商 Enhanced RTMP 能力）；
 - [x] 支持 RTSP
-  - [x] 支持通过 TCP（Interleaved）和 UDP 发布或订阅 H.265/H.264/AAC/Opus 流；
+  - [x] 支持通过 TCP（Interleaved）和 UDP 发布或订阅 H.265/H.264/AV1/AAC/Opus/G.711 流；
   - [x] 支持转换到 RTMP/WebRTC/SRT/MoQ/HLS/HTTP-FLV 协议；
 - [x] 支持 WebRTC（WHIP/WHEP）
+  - [x] 基于 Sans-IO 单 UDP 端口复用（支持 `udp_port` 与 `public_ips` 1:1 NAT 候选地址）与启动预绑定校验，内置零依赖浏览器 WHIP/WHEP 推拉流页面；
   - [x] 支持通过 WHIP / WHEP 发布与订阅 H.264、H.265、AV1（AOM AV1 RTP v1.0）视频及 Opus/G.711 音频；
   - [x] 支持按需音频转码（Opus ↔ AAC）及与 Enhanced RTMP/RTSP/SRT/MoQ/HLS/HTTP-FLV 无缝互通；
 - [x] 支持 SRT（纯安全 Rust Live SRT）
@@ -50,7 +51,7 @@ XIU 是用纯 Rust 开发、基于零拷贝微内核的高性能安全流媒体�
   - [x] HTTP-FLV：默认输出标准 Enhanced FLV（`hvc1`、`av01`），支持 `legacy_hevc` 配置及单请求 `?hevc=legacy|enhanced`、`?audio=opus` 零转码直通参数；
   - [x] HLS：支持传统 `mpegts`、标准 CMAF `fmp4` 与低延迟 `low_latency`（LL-HLS，支持 H.264 / H.265 `hvc1` / AV1 `av01`、阻塞列表重载、`#EXT-X-PRELOAD-HINT`、Delta 更新及原生 HTTPS + HTTP/2）
 - [x] 支持命令行或者 v2 TOML 配置文件配置服务
-- [x] 支持 HTTP 管理 API 与 Webhook 事件通知（`on_publish`/`on_unpublish`/`on_play`/`on_stop`/`on_hls`）
+- [x] 支持 HTTP 管理 API（含 Prometheus `/metrics` 与 `GET/PUT /api/log` 日志级别热更新）、非阻塞结构化 `tracing` 日志（Text/JSON + 轮转 + 跨任务 `trace_id`）与 Webhook 事件通知（`on_publish`/`on_unpublish`/`on_play`/`on_stop`/`on_hls`）
 - [x] 支持 Token 鉴权
 - [x] 支持把直播流录制成 HLS（m3u8 + ts）文件
 
@@ -155,7 +156,9 @@ port = 5544
 [webrtc]
 enabled = true
 bind = "0.0.0.0"
-port = 8900
+port = 8900              # HTTP 信令（/whip, /whep）与内置浏览器推拉流页面（TCP）
+# udp_port = 8900        # 可选：单端口复用 WebRTC 媒体 UDP 端口（默认与 `port` 相同，即 8900/udp）
+# public_ips = ["203.0.113.10"] # 可选：1:1 NAT 公网 IP 列表，用于宣告 ICE Host Candidate
 
 [srt]
 enabled = true
@@ -213,7 +216,17 @@ key = ""
 password = ""
 
 [log]
-level = "info"
+level = "info"           # trace | debug | info | warn | error
+# filter = "info,rtmp=debug" # 可选：细粒度 EnvFilter 规则（RUST_LOG 环境变量优先级更高）
+format = "text"          # "text"（默认）| "json"（结构化 JSON，自动展平 span 字段与 trace_id）
+console = true           # 是否输出到标准输出（可与 [log.file] 同时开启）
+
+[log.file]
+enabled = false
+rotate = "day"           # "day" | "hour" | "minute" | "never"
+path = "./logs"
+max_files = 7            # 保留最近 N 个轮转日志文件（0 表示不清理）
+prefix = "xiu"           # 文件名模式：<prefix>.YYYY-MM-DD.log
 ```
     
 

@@ -9,7 +9,7 @@ Pure Safe Rust Live SRT protocol library for the [xiu](https://github.com/harlan
 - **SRT v5 Handshake**: Induction / Conclusion handshake, StreamID parsing (`#!::r=<app>/<stream>,m=publish|request`), and latency negotiation.
 - **ARQ & TSBPD**: Packet loss recovery (ACK / NAK / ACKACK), retransmission, and Timestamp-Based Packet Delivery.
 - **Encryption**: Optional AES-CTR payload encryption via passphrase and PBKDF2 / AES Key Wrap (`pbkeylen`: 16, 24, or 32 bytes).
-- **MPEG-TS Remuxing**: Demuxing incoming SRT MPEG-TS into `xiu-core` frames and muxing outgoing streams to SRT subscribers, enabling cross-protocol conversion with RTMP, RTSP, WebRTC, HTTP-FLV, and HLS.
+- **MPEG-TS Remuxing**: Demuxing incoming SRT MPEG-TS into `xiu-core` frames and muxing outgoing streams to SRT subscribers, enabling cross-protocol conversion with RTMP, RTSP, WebRTC, MoQ, HTTP-FLV, and HLS.
 
 ## Features
 
@@ -19,7 +19,7 @@ Pure Safe Rust Live SRT protocol library for the [xiu](https://github.com/harlan
 
 ```toml
 [dependencies]
-xsrt = "0.1"
+xsrt = "0.2"
 ```
 
 ## License

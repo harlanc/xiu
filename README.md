@@ -53,9 +53,10 @@ Rows are **input (ingest)** protocols and columns are **output (egress)** protoc
   - [x] Support protocol conversion from RTMP to RTSP/WebRTC/SRT/MoQ/HTTP-FLV/HLS (including CMAF `fMP4` & `LL-HLS`).
   - [x] Support cluster relay (static push & pull with Enhanced RTMP capability negotiation).
 - [x] Support RTSP.
-  - [x] Support publishing or subscribing H.265/H.264/AAC/Opus streams over both TCP (Interleaved) and UDP.
+  - [x] Support publishing or subscribing H.265/H.264/AV1/AAC/Opus/G.711 streams over both TCP (Interleaved) and UDP.
   - [x] Support protocol conversion from RTSP to RTMP/WebRTC/SRT/MoQ/HLS/HTTP-FLV.
 - [x] Support WebRTC (WHIP/WHEP).
+  - [x] Sans-IO single-UDP-port media multiplexing (`udp_port`, `public_ips` 1:1 NAT host candidates) with fail-fast pre-binding and built-in zero-dependency browser WHIP/WHEP Web UI.
   - [x] Support publishing and subscribing H.264, H.265, and AV1 (AOM AV1 RTP v1.0) video + Opus/G.711 audio via WHIP & WHEP.
   - [x] Support on-demand audio transcoding (Opus ↔ AAC) and cross-protocol conversion to/from Enhanced RTMP/RTSP/SRT/MoQ/HLS/HTTP-FLV.
 - [x] Support SRT (Pure Safe Rust Live SRT).
@@ -70,7 +71,7 @@ Rows are **input (ingest)** protocols and columns are **output (egress)** protoc
   - [x] HTTP-FLV: Standard Enhanced FLV (`hvc1`, `av01`, `?audio=opus`) by default, with `legacy_hevc` config and per-request `?hevc=legacy|enhanced` overrides.
   - [x] HLS: Classic `mpegts`, CMAF `fMP4`, and Low-Latency HLS (`low_latency` with H.264 / H.265 `hvc1` / AV1 `av01`, blocking playlist reload, `#EXT-X-PRELOAD-HINT`, delta updates, and optional native HTTPS + HTTP/2).
 - [x] Support configuring the service using command line or a v2 TOML configuration file.
-- [x] Support HTTP API and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
+- [x] Support HTTP API (including Prometheus `/metrics` and runtime log filter hot-reload via `GET/PUT /api/log`), non-blocking structured `tracing` logs (Text/JSON + file rotation + cross-task `trace_id`), and webhook notifications (`on_publish`, `on_unpublish`, `on_play`, `on_stop`, `on_hls`).
 - [x] Support token authentication.
 - [x] Support recording live streams into HLS files (m3u8 + ts).
 

@@ -10,7 +10,7 @@ Pure Rust MPEG-TS (Transport Stream) muxer and demuxer for the [xiu](https://git
 
 ```toml
 [dependencies]
-xmpegts = "0.2"
+xmpegts = "0.3"
 ```
 
 ## License

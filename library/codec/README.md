@@ -18,7 +18,7 @@ Stateless codec bitstream parsers, sequence header builders, and on-demand audio
 
 ```toml
 [dependencies]
-xiu-codec = "0.1"
+xiu-codec = "0.2"
 ```
 
 ## License
