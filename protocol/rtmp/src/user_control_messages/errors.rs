@@ -1,5 +1,5 @@
 use {
-    bytesio::bytes_errors::{BytesReadError, BytesWriteError},
+    bytes::TryGetError,
     std::{fmt, io},
     xflv::amf0::errors::Amf0WriteError,
 };
@@ -12,8 +12,7 @@ pub struct EventMessagesError {
 #[derive(Debug)]
 pub enum EventMessagesErrorValue {
     Amf0WriteError(Amf0WriteError),
-    BytesWriteError(BytesWriteError),
-    BytesReadError(BytesReadError),
+    NeedMoreData(TryGetError),
     Io(io::Error),
     UnknowEventMessageType,
 }
@@ -22,8 +21,7 @@ impl fmt::Display for EventMessagesErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Amf0WriteError(e) => write!(f, "amf0 write error: {e}"),
-            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
-            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::NeedMoreData(e) => write!(f, "need more data: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::UnknowEventMessageType => f.write_str("unknow event message type"),
         }
@@ -38,18 +36,10 @@ impl From<Amf0WriteError> for EventMessagesError {
     }
 }
 
-impl From<BytesWriteError> for EventMessagesError {
-    fn from(error: BytesWriteError) -> Self {
+impl From<TryGetError> for EventMessagesError {
+    fn from(error: TryGetError) -> Self {
         Self {
-            value: EventMessagesErrorValue::BytesWriteError(error),
-        }
-    }
-}
-
-impl From<BytesReadError> for EventMessagesError {
-    fn from(error: BytesReadError) -> Self {
-        Self {
-            value: EventMessagesErrorValue::BytesReadError(error),
+            value: EventMessagesErrorValue::NeedMoreData(error),
         }
     }
 }

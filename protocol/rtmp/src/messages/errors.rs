@@ -3,14 +3,14 @@ use {
         protocol_control_messages::errors::ProtocolControlMessageReaderError,
         user_control_messages::errors::EventMessagesError,
     },
-    bytesio::bytes_errors::BytesReadError,
+    bytes::TryGetError,
     std::fmt,
     xflv::amf0::errors::Amf0ReadError,
 };
 
 #[derive(Debug)]
 pub enum MessageErrorValue {
-    BytesReadError(BytesReadError),
+    NeedMoreData(TryGetError),
     UnknowReadState,
     Amf0ReadError(Amf0ReadError),
     UnknowMessageType,
@@ -21,7 +21,7 @@ pub enum MessageErrorValue {
 impl fmt::Display for MessageErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::NeedMoreData(e) => write!(f, "need more data: {e}"),
             Self::UnknowReadState => f.write_str("unknow read state"),
             Self::Amf0ReadError(e) => write!(f, "amf0 read error: {e}"),
             Self::UnknowMessageType => f.write_str("unknown message type"),
@@ -44,10 +44,10 @@ impl From<MessageErrorValue> for MessageError {
     }
 }
 
-impl From<BytesReadError> for MessageError {
-    fn from(error: BytesReadError) -> Self {
+impl From<TryGetError> for MessageError {
+    fn from(error: TryGetError) -> Self {
         Self {
-            value: MessageErrorValue::BytesReadError(error),
+            value: MessageErrorValue::NeedMoreData(error),
         }
     }
 }

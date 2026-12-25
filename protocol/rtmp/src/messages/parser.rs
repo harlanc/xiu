@@ -7,9 +7,8 @@ use {
         chunk::ChunkInfo,
         protocol_control_messages::reader::ProtocolControlMessageReader,
         user_control_messages::reader::EventMessagesReader,
-        // utils,
     },
-    bytesio::bytes_reader::BytesReader,
+    bytes::Buf,
     xflv::amf0::{amf0_markers, amf0_reader::Amf0Reader},
 };
 
@@ -21,23 +20,21 @@ impl MessageParser {
     pub fn new(chunk_info: ChunkInfo) -> Self {
         Self { chunk_info }
     }
-    pub fn parse(self) -> Result<Option<RtmpMessageData>, MessageError> {
-        let mut reader = BytesReader::new(self.chunk_info.payload);
 
+    pub fn parse(self) -> Result<Option<RtmpMessageData>, MessageError> {
         match self.chunk_info.message_header.msg_type_id {
             msg_type_id::COMMAND_AMF0 | msg_type_id::COMMAND_AMF3 => {
+                let mut payload: &[u8] = &self.chunk_info.payload;
                 if self.chunk_info.message_header.msg_type_id == msg_type_id::COMMAND_AMF3 {
-                    reader.read_u8()?;
+                    let _ = payload.try_get_u8()?;
                 }
-                let payload = reader.extract_remaining_bytes();
-                let mut amf_reader = Amf0Reader::new(&payload);
+                let mut amf_reader = Amf0Reader::new(payload);
 
                 let command_name = amf_reader.read_with_type(amf0_markers::STRING)?;
                 let transaction_id = amf_reader.read_with_type(amf0_markers::NUMBER)?;
 
-                //The third value can be an object or NULL object
-                let command_obj_raw = amf_reader.read_with_type(amf0_markers::OBJECT);
-                let command_obj = match command_obj_raw {
+                // The third value can be an object or NULL object
+                let command_obj = match amf_reader.read_with_type(amf0_markers::OBJECT) {
                     Ok(val) => val,
                     Err(_) => amf_reader.read_with_type(amf0_markers::NULL)?,
                 };
@@ -59,7 +56,7 @@ impl MessageParser {
                 );
 
                 return Ok(Some(RtmpMessageData::AudioData {
-                    data: reader.extract_remaining_bytes(),
+                    data: self.chunk_info.payload,
                 }));
             }
             msg_type_id::VIDEO => {
@@ -68,7 +65,7 @@ impl MessageParser {
                     self.chunk_info.message_header.msg_length
                 );
                 return Ok(Some(RtmpMessageData::VideoData {
-                    data: reader.extract_remaining_bytes(),
+                    data: self.chunk_info.payload,
                 }));
             }
             msg_type_id::USER_CONTROL_EVENT => {
@@ -76,37 +73,40 @@ impl MessageParser {
                     "receive user control event msg , msg length is{}\n",
                     self.chunk_info.message_header.msg_length
                 );
-                let data = EventMessagesReader::new(reader).parse_event()?;
+                let data = EventMessagesReader::new(&self.chunk_info.payload).parse_event()?;
                 return Ok(Some(data));
             }
             msg_type_id::SET_CHUNK_SIZE => {
-                let chunk_size = ProtocolControlMessageReader::new(reader).read_set_chunk_size()?;
+                let chunk_size =
+                    ProtocolControlMessageReader::new(&self.chunk_info.payload)
+                        .read_set_chunk_size()?;
                 return Ok(Some(RtmpMessageData::SetChunkSize { chunk_size }));
             }
             msg_type_id::ABORT => {
                 let chunk_stream_id =
-                    ProtocolControlMessageReader::new(reader).read_abort_message()?;
+                    ProtocolControlMessageReader::new(&self.chunk_info.payload)
+                        .read_abort_message()?;
                 return Ok(Some(RtmpMessageData::AbortMessage { chunk_stream_id }));
             }
             msg_type_id::ACKNOWLEDGEMENT => {
                 let sequence_number =
-                    ProtocolControlMessageReader::new(reader).read_acknowledgement()?;
+                    ProtocolControlMessageReader::new(&self.chunk_info.payload)
+                        .read_acknowledgement()?;
                 return Ok(Some(RtmpMessageData::Acknowledgement { sequence_number }));
             }
             msg_type_id::WIN_ACKNOWLEDGEMENT_SIZE => {
-                let size =
-                    ProtocolControlMessageReader::new(reader).read_window_acknowledgement_size()?;
+                let size = ProtocolControlMessageReader::new(&self.chunk_info.payload)
+                    .read_window_acknowledgement_size()?;
                 return Ok(Some(RtmpMessageData::WindowAcknowledgementSize { size }));
             }
             msg_type_id::SET_PEER_BANDWIDTH => {
-                let properties =
-                    ProtocolControlMessageReader::new(reader).read_set_peer_bandwidth()?;
+                let properties = ProtocolControlMessageReader::new(&self.chunk_info.payload)
+                    .read_set_peer_bandwidth()?;
                 return Ok(Some(RtmpMessageData::SetPeerBandwidth { properties }));
             }
             msg_type_id::DATA_AMF0 | msg_type_id::DATA_AMF3 => {
-                //let values = Amf0Reader::new(reader).read_all()?;
                 return Ok(Some(RtmpMessageData::AmfData {
-                    raw_data: reader.extract_remaining_bytes(),
+                    raw_data: self.chunk_info.payload,
                 }));
             }
 
@@ -126,24 +126,23 @@ impl MessageParser {
 
 #[cfg(test)]
 mod tests {
-
     use super::MessageParser;
-    use crate::chunk::unpacketizer::ChunkUnpacketizer;
-    use crate::chunk::unpacketizer::UnpackResult;
+    use crate::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
+    use crate::messages::define::RtmpMessageData;
 
     #[test]
     fn test_message_parse() {
         let mut unpacker = ChunkUnpacketizer::new();
 
         let data: [u8; 205] = [
-            2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0, 16, 0, //set chunk size
-            //connect
-            3, //|format+csid|
-            0, 0, 0, //timestamp
-            0, 0, 177, //msg_length
-            20,  //msg_type_id 0x14
-            0, 0, 0, 0, //msg_stream_id
-            2, 0, 7, 99, 111, 110, 110, 101, 99, 116, 0, 63, 240, 0, 0, 0, 0, 0, 0, //body
+            2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0, 16, 0, // set chunk size = 4096
+            // connect
+            3, // |format+csid|
+            0, 0, 0, // timestamp
+            0, 0, 177, // msg_length
+            20,  // msg_type_id 0x14
+            0, 0, 0, 0, // msg_stream_id
+            2, 0, 7, 99, 111, 110, 110, 101, 99, 116, 0, 63, 240, 0, 0, 0, 0, 0, 0, // body
             3, 0, 3, 97, 112, 112, 2, 0, 6, 104, 97, 114, 108, 97, 110, 0, 4, 116, 121, 112, 101,
             2, 0, 10, 110, 111, 110, 112, 114, 105, 118, 97, 116, 101, 0, 8, 102, 108, 97, 115,
             104, 86, 101, 114, 2, 0, 31, 70, 77, 76, 69, 47, 51, 46, 48, 32, 40, 99, 111, 109, 112,
@@ -156,24 +155,21 @@ mod tests {
 
         unpacker.extend_data(&data[..]);
 
+        let mut parsed_count = 0;
         loop {
-            let result = unpacker.read_chunk();
-
-            let rv = match result {
+            let rv = match unpacker.read_chunk() {
+                Ok(UnpackResult::NotEnoughBytes) | Err(_) => break,
                 Ok(val) => val,
-                Err(_) => {
-                    print!("end-----------");
-                    return;
-                }
             };
 
             if let UnpackResult::ChunkInfo(chunk_info) = rv {
-                let _ = chunk_info.message_header.msg_streamd_id;
-                let _ = chunk_info.message_header.timestamp;
-
-                let message_parser = MessageParser::new(chunk_info);
-                let _ = message_parser.parse();
+                let msg = MessageParser::new(chunk_info).parse().unwrap().unwrap();
+                if let RtmpMessageData::SetChunkSize { chunk_size } = &msg {
+                    unpacker.update_max_chunk_size(*chunk_size as usize);
+                }
+                parsed_count += 1;
             }
         }
+        assert_eq!(parsed_count, 2);
     }
 }

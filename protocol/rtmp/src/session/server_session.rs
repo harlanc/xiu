@@ -55,8 +55,8 @@ pub struct ServerSession {
     handshaker: HandshakeServer,
     unpacketizer: ChunkUnpacketizer,
     state: ServerSessionState,
-    bytesio_data: BytesMut,
-    has_remaing_data: bool,
+    read_buf: BytesMut,
+    has_remaining_data: bool,
     connect_properties: ConnectProperties,
     client_caps: EnhancedCapabilities,
     hub: Arc<Hub>,
@@ -105,8 +105,8 @@ impl ServerSession {
             publisher: None,
             play_target: None,
             remote_addr,
-            bytesio_data: BytesMut::with_capacity(8192),
-            has_remaing_data: false,
+            read_buf: BytesMut::with_capacity(8192),
+            has_remaining_data: false,
             connect_properties: ConnectProperties::default(),
             client_caps: EnhancedCapabilities::default(),
             gop_num,
@@ -130,9 +130,9 @@ impl ServerSession {
     }
 
     async fn read_into_buf(&mut self, timeout_dur: Duration) -> Result<(), SessionError> {
-        self.bytesio_data.clear();
+        self.read_buf.clear();
         let read_fut =
-            tokio::time::timeout(timeout_dur, self.reader.read_buf(&mut self.bytesio_data));
+            tokio::time::timeout(timeout_dur, self.reader.read_buf(&mut self.read_buf));
         let mut shutdown_rx = self.shutdown.clone();
         let res = match &self.publisher {
             Some(pub_ctx) => {
@@ -209,12 +209,15 @@ impl ServerSession {
     }
 
     async fn handshake(&mut self) -> Result<(), SessionError> {
-        let mut bytes_len = 0;
+        let needed = match self.handshaker.state() {
+            ServerHandshakeState::ReadC0C1 => 1 + handshake::define::RTMP_HANDSHAKE_SIZE,
+            ServerHandshakeState::ReadC2 => handshake::define::RTMP_HANDSHAKE_SIZE,
+            ServerHandshakeState::WriteS0S1S2 | ServerHandshakeState::Finish => 0,
+        };
 
-        while bytes_len < handshake::define::RTMP_HANDSHAKE_SIZE {
+        while self.handshaker.buffered_len() < needed {
             self.read_into_buf(Duration::from_secs(10)).await?;
-            bytes_len += self.bytesio_data.len();
-            self.handshaker.extend_data(&self.bytesio_data[..]);
+            self.handshaker.extend_data(&self.read_buf[..]);
         }
 
         self.handshaker.handshake(&mut self.writer).await?;
@@ -224,7 +227,7 @@ impl ServerSession {
             let left_bytes = self.handshaker.get_remaining_bytes();
             if !left_bytes.is_empty() {
                 self.unpacketizer.extend_data(&left_bytes[..]);
-                self.has_remaing_data = true;
+                self.has_remaining_data = true;
             }
             self.send_set_chunk_size().await?;
         }
@@ -233,12 +236,12 @@ impl ServerSession {
     }
 
     async fn read_parse_chunks(&mut self) -> Result<(), SessionError> {
-        if !self.has_remaing_data {
+        if !self.has_remaining_data {
             self.read_into_buf(Duration::from_secs(30)).await?;
-            self.unpacketizer.extend_data(&self.bytesio_data[..]);
+            self.unpacketizer.extend_data(&self.read_buf[..]);
         }
 
-        self.has_remaing_data = false;
+        self.has_remaining_data = false;
 
         loop {
             match self.unpacketizer.read_chunks() {
@@ -253,14 +256,14 @@ impl ServerSession {
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    if let UnpackErrorValue::CannotParse = err.value {
+                Ok(_) => break,
+                Err(err) => match err.value {
+                    UnpackErrorValue::NeedMoreData(_) | UnpackErrorValue::EmptyChunks => break,
+                    UnpackErrorValue::CannotParse | UnpackErrorValue::UnknowReadState => {
                         self.publisher = None;
                         return Err(err.into());
                     }
-                    break;
-                }
+                },
             }
         }
         Ok(())

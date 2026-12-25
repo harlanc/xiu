@@ -1,11 +1,11 @@
 use {
-    bytesio::bytes_errors::{BytesReadError, BytesWriteError},
+    bytes::TryGetError,
     std::{fmt, io},
 };
 
 #[derive(Debug)]
 pub enum UnpackErrorValue {
-    BytesReadError(BytesReadError),
+    NeedMoreData(TryGetError),
     UnknowReadState,
     EmptyChunks,
     CannotParse,
@@ -14,7 +14,7 @@ pub enum UnpackErrorValue {
 impl fmt::Display for UnpackErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BytesReadError(e) => write!(f, "bytes read error: {e}"),
+            Self::NeedMoreData(e) => write!(f, "need more data: {e}"),
             Self::UnknowReadState => f.write_str("unknow read state"),
             Self::EmptyChunks => f.write_str("empty chunks"),
             Self::CannotParse => f.write_str("cannot parse"),
@@ -33,10 +33,10 @@ impl From<UnpackErrorValue> for UnpackError {
     }
 }
 
-impl From<BytesReadError> for UnpackError {
-    fn from(error: BytesReadError) -> Self {
+impl From<TryGetError> for UnpackError {
+    fn from(error: TryGetError) -> Self {
         Self {
-            value: UnpackErrorValue::BytesReadError(error),
+            value: UnpackErrorValue::NeedMoreData(error),
         }
     }
 }
@@ -45,7 +45,6 @@ impl From<BytesReadError> for UnpackError {
 pub enum PackErrorValue {
     NotExistHeader,
     UnknowReadState,
-    BytesWriteError(BytesWriteError),
     Io(io::Error),
 }
 
@@ -54,7 +53,6 @@ impl fmt::Display for PackErrorValue {
         match self {
             Self::NotExistHeader => f.write_str("not exist header"),
             Self::UnknowReadState => f.write_str("unknow read state"),
-            Self::BytesWriteError(e) => write!(f, "bytes writer error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -68,14 +66,6 @@ pub struct PackError {
 impl From<PackErrorValue> for PackError {
     fn from(value: PackErrorValue) -> Self {
         Self { value }
-    }
-}
-
-impl From<BytesWriteError> for PackError {
-    fn from(error: BytesWriteError) -> Self {
-        Self {
-            value: PackErrorValue::BytesWriteError(error),
-        }
     }
 }
 

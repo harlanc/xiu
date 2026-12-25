@@ -3,8 +3,6 @@ pub mod errors;
 pub mod packetizer;
 pub mod unpacketizer;
 
-// pub use chunk::{ChunkBasicHeader, ChunkHeader, ChunkInfo, ChunkMessageHeader};
-
 use bytes::BytesMut;
 use std::fmt;
 

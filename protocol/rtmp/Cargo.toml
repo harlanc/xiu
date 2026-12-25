@@ -15,7 +15,6 @@ default = ["audio-transcode"]
 audio-transcode = ["xiu-codec/audio-transcode"]
 
 [dependencies]
-byteorder = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
@@ -29,7 +28,6 @@ smallvec = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
-bytesio = { workspace = true }
 commonlib = { workspace = true }
 xflv = { workspace = true }
 xiu-codec = { workspace = true }

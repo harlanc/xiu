@@ -8,7 +8,6 @@ use {
         protocol_control_messages::errors::ControlMessagesError,
         user_control_messages::errors::EventMessagesError,
     },
-    bytesio::bytes_errors::BytesWriteError,
     commonlib::errors::AuthError,
     std::{fmt, io},
     xflv::amf0::errors::Amf0WriteError,
@@ -22,7 +21,6 @@ pub struct SessionError {
 #[derive(Debug)]
 pub enum SessionErrorValue {
     Amf0WriteError(Amf0WriteError),
-    BytesWriteError(BytesWriteError),
     UnPackError(UnpackError),
     MessageError(MessageError),
     ControlMessagesError(ControlMessagesError),
@@ -46,7 +44,6 @@ impl fmt::Display for SessionErrorValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Amf0WriteError(e) => write!(f, "amf0 write error: {e}"),
-            Self::BytesWriteError(e) => write!(f, "bytes write error: {e}"),
             Self::UnPackError(e) => write!(f, "unpack error: {e}"),
             Self::MessageError(e) => write!(f, "message error: {e}"),
             Self::ControlMessagesError(e) => write!(f, "control message error: {e}"),
@@ -72,14 +69,6 @@ impl From<Amf0WriteError> for SessionError {
     fn from(error: Amf0WriteError) -> Self {
         Self {
             value: SessionErrorValue::Amf0WriteError(error),
-        }
-    }
-}
-
-impl From<BytesWriteError> for SessionError {
-    fn from(error: BytesWriteError) -> Self {
-        Self {
-            value: SessionErrorValue::BytesWriteError(error),
         }
     }
 }

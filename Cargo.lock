@@ -821,16 +821,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bytesio"
-version = "0.4.0"
-dependencies = [
- "byteorder",
- "bytes",
- "rand 0.10.5",
- "tracing",
-]
-
-[[package]]
 name = "cc"
 version = "1.2.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2974,9 +2964,7 @@ dependencies = [
 name = "rtmp"
 version = "0.7.2"
 dependencies = [
- "byteorder",
  "bytes",
- "bytesio",
  "chrono",
  "commonlib",
  "hex",

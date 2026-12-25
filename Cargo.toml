@@ -10,7 +10,6 @@ members = [
   "protocol/webrtc",
   "protocol/srt",
   "protocol/moq",
-  "library/bytesio",
   "application/xiu",
   "application/http-server",
   "application/pprtmp",
@@ -28,7 +27,6 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal workspace crates (single source of truth for version + path)
-bytesio = { version = "0.4.0", path = "library/bytesio" }
 commonlib = { version = "0.2.0", path = "library/common" }
 hls = { version = "0.6.2", path = "protocol/hls", default-features = false }
 httpflv = { version = "0.5.2", path = "protocol/httpflv", default-features = false }
@@ -52,7 +50,6 @@ aws-credential-types = "1.2.13"
 aws-sdk-s3 = "1.124.0"
 axum = "0.8.8"
 base64 = "0.22.1"
-byteorder = "1.5.0"
 bytes = "1.11.1"
 chrono = "0.4"
 clap = "4.5.60"
