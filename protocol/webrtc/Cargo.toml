@@ -1,6 +1,6 @@
 [package]
 name = "xwebrtc"
-version = "0.5.0"
+version = "0.5.1"
 description = "Zero-copy Sans-IO WHIP/WHEP WebRTC server with single-UDP-port multiplexing backed by xiu-core GopRingBuffer."
 authors.workspace = true
 repository.workspace = true

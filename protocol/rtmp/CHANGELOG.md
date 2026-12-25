@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.8.0](https://github.com/harlanc/xiu/compare/rtmp-v0.7.2...rtmp-v0.8.0) - 2026-12-25
+
+### Added
+
+- *(xiu,log)* replace env_logger_extend with non-blocking tracing, hot-reload /api/log, and trace_id spans across core/rtmp/httpflv
+
+### Other
+
+- *(rtmp,workspace)* migrate rtmp to native bytes, fix header framing, and retire bytesio/byteorder
+- *(mpegts,flv)* migrate container layer to zero-copy bytes and drop bytesio/byteorder deps
+
 ## [0.7.2](https://github.com/harlanc/xiu/compare/rtmp-v0.7.1...rtmp-v0.7.2) - 2026-12-15
 
 ### Other

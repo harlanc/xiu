@@ -1,6 +1,6 @@
 [package]
 name = "xrtp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Stateless zero-copy RTP/RTCP packetizers, depacketizers, and statistics for xiu."
 authors.workspace = true
 repository.workspace = true

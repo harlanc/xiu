@@ -1,6 +1,6 @@
 [package]
 name = "httpflv"
-version = "0.5.2"
+version = "0.6.0"
 description = "Zero-copy HTTP-FLV server with vectored writes."
 authors.workspace = true
 repository.workspace = true

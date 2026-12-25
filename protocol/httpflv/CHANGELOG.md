@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.0](https://github.com/harlanc/xiu/compare/httpflv-v0.5.2...httpflv-v0.6.0) - 2026-12-25
+
+### Added
+
+- *(xiu,log)* replace env_logger_extend with non-blocking tracing, hot-reload /api/log, and trace_id spans across core/rtmp/httpflv
+
 ## [0.5.2](https://github.com/harlanc/xiu/compare/httpflv-v0.5.1...httpflv-v0.5.2) - 2026-12-15
 
 ### Other

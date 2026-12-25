@@ -27,20 +27,20 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal workspace crates (single source of truth for version + path)
-commonlib = { version = "0.2.0", path = "library/common" }
-hls = { version = "0.6.2", path = "protocol/hls", default-features = false }
-httpflv = { version = "0.5.2", path = "protocol/httpflv", default-features = false }
-rtmp = { version = "0.7.2", path = "protocol/rtmp", default-features = false }
-xflv = { version = "0.5.2", path = "library/container/flv" }
-xfmp4 = { version = "0.1.1", path = "library/container/fmp4" }
+commonlib = { version = "0.3.0", path = "library/common" }
+hls = { version = "0.6.3", path = "protocol/hls", default-features = false }
+httpflv = { version = "0.6.0", path = "protocol/httpflv", default-features = false }
+rtmp = { version = "0.8.0", path = "protocol/rtmp", default-features = false }
+xflv = { version = "0.5.3", path = "library/container/flv" }
+xfmp4 = { version = "0.1.2", path = "library/container/fmp4" }
 xiu-codec = { version = "0.2.0", path = "library/codec", default-features = false }
-xiu-core = { version = "0.2.0", path = "library/core" }
-xmpegts = { version = "0.3.2", path = "library/container/mpegts" }
-xmoq = { version = "0.1.0", path = "protocol/moq", default-features = false }
-xrtp = { version = "0.1.0", path = "protocol/rtp" }
-xrtsp = { version = "0.4.0", path = "protocol/rtsp", default-features = false }
-xsrt = { version = "0.2.2", path = "protocol/srt", default-features = false }
-xwebrtc = { version = "0.5.0", path = "protocol/webrtc", default-features = false }
+xiu-core = { version = "0.3.0", path = "library/core" }
+xmpegts = { version = "0.3.3", path = "library/container/mpegts" }
+xmoq = { version = "0.1.1", path = "protocol/moq", default-features = false }
+xrtp = { version = "0.1.1", path = "protocol/rtp" }
+xrtsp = { version = "0.4.1", path = "protocol/rtsp", default-features = false }
+xsrt = { version = "0.2.3", path = "protocol/srt", default-features = false }
+xwebrtc = { version = "0.5.1", path = "protocol/webrtc", default-features = false }
 
 # Shared external dependencies
 anyhow = "1.0"

@@ -1,6 +1,6 @@
 [package]
 name = "xfmp4"
-version = "0.1.1"
+version = "0.1.2"
 description = "Stateless ISO BMFF / CMAF fMP4 initialization and media fragment packer for xiu"
 authors.workspace = true
 repository.workspace = true

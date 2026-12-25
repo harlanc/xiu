@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.3](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.2...pprtmp-v0.2.3) - 2026-12-25
+
+### Other
+
+- *(log)* complete cross-task trace_id spans across webrtc/rtsp/srt/moq/hls and drop legacy log deps
+
 ## [0.2.2](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.1...pprtmp-v0.2.2) - 2026-12-15
 
 ### Other

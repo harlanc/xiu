@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.1](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.0...xrtsp-v0.4.1) - 2026-12-25
+
+### Other
+
+- *(log)* complete cross-task trace_id spans across webrtc/rtsp/srt/moq/hls and drop legacy log deps
+- *(rtp,rtsp)* extract stateless zero-copy xrtp crate, drop bytesio from xrtsp, and add RTSP AV1 support
+
 ## [0.4.0](https://github.com/harlanc/xiu/compare/xrtsp-v0.3.2...xrtsp-v0.4.0) - 2026-12-06
 
 ### Added

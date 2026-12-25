@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.1](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.0...xwebrtc-v0.5.1) - 2026-12-25
+
+### Other
+
+- *(log)* complete cross-task trace_id spans across webrtc/rtsp/srt/moq/hls and drop legacy log deps
+- *(webrtc)* migrate xwebrtc to Sans-IO rtc single-UDP-port mux and drop webrtc 0.17
+
 ## [0.5.0](https://github.com/harlanc/xiu/compare/xwebrtc-v0.4.0...xwebrtc-v0.5.0) - 2026-12-15
 
 ### Added
