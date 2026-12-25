@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.4](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.3...pprtmp-v0.2.4) - 2026-12-25
+
+### Other
+
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.2.3](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.2...pprtmp-v0.2.3) - 2026-12-25
 
 ### Other

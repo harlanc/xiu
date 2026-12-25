@@ -1,6 +1,6 @@
 [package]
 name = "xflv"
-version = "0.5.3"
+version = "0.5.4"
 description = "flv library."
 authors.workspace = true
 repository.workspace = true

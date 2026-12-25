@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.4](https://github.com/harlanc/xiu/compare/xflv-v0.5.3...xflv-v0.5.4) - 2026-12-25
+
+### Other
+
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.5.3](https://github.com/harlanc/xiu/compare/xflv-v0.5.2...xflv-v0.5.3) - 2026-12-25
 
 ### Other

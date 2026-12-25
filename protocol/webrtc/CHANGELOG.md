@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.2](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.1...xwebrtc-v0.5.2) - 2026-12-25
+
+### Other
+
+- updated the following local packages: commonlib, xiu-core, xiu-codec, xrtp
+
 ## [0.5.1](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.0...xwebrtc-v0.5.1) - 2026-12-25
 
 ### Other

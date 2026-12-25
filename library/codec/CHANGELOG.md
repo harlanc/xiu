@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.1](https://github.com/harlanc/xiu/compare/xiu-codec-v0.2.0...xiu-codec-v0.2.1) - 2026-12-25
+
+### Other
+
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.2.0](https://github.com/harlanc/xiu/compare/xiu-codec-v0.1.1...xiu-codec-v0.2.0) - 2026-12-06
 
 ### Added

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.1](https://github.com/harlanc/xiu/compare/xiu-core-v0.3.0...xiu-core-v0.3.1) - 2026-12-25
+
+### Other
+
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.3.0](https://github.com/harlanc/xiu/compare/xiu-core-v0.2.0...xiu-core-v0.3.0) - 2026-12-25
 
 ### Added

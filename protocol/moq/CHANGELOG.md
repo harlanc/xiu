@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/harlanc/xiu/compare/xmoq-v0.1.1...xmoq-v0.1.2) - 2026-12-25
+
+### Other
+
+- updated the following local packages: commonlib, xiu-core, xiu-codec
+
 ## [0.1.1](https://github.com/harlanc/xiu/compare/xmoq-v0.1.0...xmoq-v0.1.1) - 2026-12-25
 
 ### Other

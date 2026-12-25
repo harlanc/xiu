@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.1](https://github.com/harlanc/xiu/compare/httpflv-v0.6.0...httpflv-v0.6.1) - 2026-12-25
+
+### Other
+
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.6.0](https://github.com/harlanc/xiu/compare/httpflv-v0.5.2...httpflv-v0.6.0) - 2026-12-25
 
 ### Added

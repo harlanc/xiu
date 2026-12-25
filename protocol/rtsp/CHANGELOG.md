@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.2](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.1...xrtsp-v0.4.2) - 2026-12-25
+
+### Other
+
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.4.1](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.0...xrtsp-v0.4.1) - 2026-12-25
 
 ### Other
