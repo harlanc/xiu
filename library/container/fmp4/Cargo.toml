@@ -14,4 +14,9 @@ edition = "2021"
 bytes = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 xiu-codec = { workspace = true }
+
+[[bench]]
+name = "fmp4_pack"
+harness = false

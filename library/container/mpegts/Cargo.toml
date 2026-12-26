@@ -12,3 +12,10 @@ edition = "2018"
 
 [dependencies]
 bytes = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "mpegts_mux_demux"
+harness = false

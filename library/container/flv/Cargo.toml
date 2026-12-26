@@ -21,3 +21,10 @@ tracing = { workspace = true }
 
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "flv_remux"
+harness = false

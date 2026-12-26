@@ -43,4 +43,9 @@ xiu-core = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+criterion = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[bench]]
+name = "moq_wire_loc"
+harness = false

@@ -37,7 +37,12 @@ xiu-core = { workspace = true }
 xmpegts = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
+
+[[bench]]
+name = "llhls_playlist"
+harness = false

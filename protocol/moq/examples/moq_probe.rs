@@ -6,10 +6,10 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -181,6 +181,31 @@ async fn main() -> Result<()> {
                 ),
         )
         .subcommand(
+            Command::new("subscribe-load")
+                .about("Multi-client concurrent MoQ (Raw QUIC or WebTransport) subscriber load generator")
+                .arg(Arg::new("url").long("url").required(true))
+                .arg(Arg::new("fingerprint").long("fingerprint"))
+                .arg(Arg::new("namespace").long("namespace"))
+                .arg(
+                    Arg::new("conns")
+                        .long("conns")
+                        .default_value("10")
+                        .value_parser(value_parser!(usize)),
+                )
+                .arg(
+                    Arg::new("duration_secs")
+                        .long("duration-secs")
+                        .default_value("60")
+                        .value_parser(value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("ramp_ms")
+                        .long("ramp-ms")
+                        .default_value("15")
+                        .value_parser(value_parser!(u64)),
+                ),
+        )
+        .subcommand(
             Command::new("selftest")
                 .about("Run in-process dual-transport (http->WebTransport + moqt Raw QUIC) E2E self-test"),
         );
@@ -229,6 +254,15 @@ async fn main() -> Result<()> {
             let timeout_ms = *m.get_one::<u64>("timeout_ms").unwrap();
             let found = run_discover(url, fp, prefix, expect, timeout_ms).await?;
             println!("{}", serde_json::to_string(&found)?);
+        }
+        Some(("subscribe-load", m)) => {
+            let url = m.get_one::<String>("url").unwrap().clone();
+            let fp = m.get_one::<String>("fingerprint").cloned();
+            let ns = parse_opt_ns(m.get_one::<String>("namespace"));
+            let conns = *m.get_one::<usize>("conns").unwrap();
+            let dur = *m.get_one::<u64>("duration_secs").unwrap();
+            let ramp_ms = *m.get_one::<u64>("ramp_ms").unwrap();
+            run_subscribe_load(url, fp, ns, conns, dur, ramp_ms).await?;
         }
         Some(("selftest", _)) => {
             run_selftest().await?;
@@ -1017,6 +1051,253 @@ async fn run_subscribe(args: SubscribeArgs) -> Result<SubscribeSummary> {
         video_keyframes,
         audio_frames,
     })
+}
+
+fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((p / 100.0) * (sorted.len().saturating_sub(1) as f64)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+async fn run_subscribe_load(
+    url_tpl: String,
+    explicit_fp: Option<String>,
+    explicit_ns: Option<Vec<String>>,
+    conns: usize,
+    duration_secs: u64,
+    ramp_ms: u64,
+) -> Result<()> {
+    // Bootstrap SHA-256 certificate fingerprint once over TCP before spawning N QUIC clients
+    let sample_url_str = url_tpl.replace("{i}", "1");
+    let sample_url = Url::parse(&sample_url_str)?;
+    let host = sample_url
+        .host_str()
+        .ok_or_else(|| anyhow!("URL missing host"))?
+        .to_owned();
+    let port = sample_url.port().unwrap_or(4443);
+    let shared_fp_hex = match explicit_fp {
+        Some(h) => h,
+        None => hex::encode(fetch_http_fingerprint(&host, port).await?),
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connected = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let video_objs = Arc::new(AtomicU64::new(0));
+    let audio_objs = Arc::new(AtomicU64::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let ttff_samples = Arc::new(Mutex::new(Vec::<f64>::with_capacity(conns)));
+
+    let mut handles = Vec::with_capacity(conns);
+    for idx in 1..=conns {
+        let raw_url = if url_tpl.contains("{i}") {
+            url_tpl.replace("{i}", &idx.to_string())
+        } else {
+            url_tpl.clone()
+        };
+        let fp_hex = shared_fp_hex.clone();
+        let ns_opt = explicit_ns.clone();
+        let mut rx_stop = stop_rx.clone();
+        let connected = Arc::clone(&connected);
+        let failed = Arc::clone(&failed);
+        let video_objs = Arc::clone(&video_objs);
+        let audio_objs = Arc::clone(&audio_objs);
+        let total_bytes = Arc::clone(&total_bytes);
+        let ttff_samples = Arc::clone(&ttff_samples);
+
+        handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let mut req_ids = RequestIdAllocator::new(PeerRole::Client);
+            let Ok((probe, ns, alias_map, alias_notify)) =
+                connect_subscriber_with_uni_router(&raw_url, Some(&fp_hex), ns_opt).await
+            else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+
+            // 1. Subscribe to MSF catalog
+            let (cat_tx, mut cat_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let Ok(mut cat_bi) = probe.session.open_bi().await else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "abort");
+                return;
+            };
+            let Ok(cid) = req_ids.next_id() else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if write_req_msg(
+                &mut cat_bi.send,
+                &RequestMessage::Subscribe(Subscribe::new(
+                    cid,
+                    ns.clone(),
+                    DEFAULT_CATALOG_TRACK_NAME,
+                )),
+            )
+            .await
+            .is_err()
+            {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "abort");
+                return;
+            }
+            let Ok(Some(RequestMessage::SubscribeOk(cat_ok))) =
+                read_req_msg(&mut cat_bi.recv).await
+            else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "catalog rejected");
+                return;
+            };
+            alias_map.lock().insert(cat_ok.track_alias, cat_tx);
+            alias_notify.notify_waiters();
+
+            let Ok(Some(cat_json)) =
+                tokio::time::timeout(Duration::from_secs(5), cat_rx.recv()).await
+            else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "catalog timeout");
+                return;
+            };
+            let Ok(msf) = MsfCatalog::from_json_bytes(&cat_json) else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "bad catalog");
+                return;
+            };
+            let Ok(resolved) = msf.resolve_tracks() else {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "bad tracks");
+                return;
+            };
+
+            let (v_tx, mut v_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let mut _v_bi = None;
+            let mut has_v = false;
+            if let Some(vt) = &resolved.video {
+                if let Ok(mut bi) = probe.session.open_bi().await {
+                    if let Ok(rid) = req_ids.next_id() {
+                        if write_req_msg(
+                            &mut bi.send,
+                            &RequestMessage::Subscribe(Subscribe::new(
+                                rid,
+                                ns.clone(),
+                                &vt.track_name,
+                            )),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            if let Ok(Some(RequestMessage::SubscribeOk(ok))) =
+                                read_req_msg(&mut bi.recv).await
+                            {
+                                alias_map.lock().insert(ok.track_alias, v_tx);
+                                alias_notify.notify_waiters();
+                                has_v = true;
+                                _v_bi = Some(bi);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let mut _a_bi = None;
+            let mut has_a = false;
+            if let Some(at) = &resolved.audio {
+                if let Ok(mut bi) = probe.session.open_bi().await {
+                    if let Ok(rid) = req_ids.next_id() {
+                        if write_req_msg(
+                            &mut bi.send,
+                            &RequestMessage::Subscribe(Subscribe::new(
+                                rid,
+                                ns.clone(),
+                                &at.track_name,
+                            )),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            if let Ok(Some(RequestMessage::SubscribeOk(ok))) =
+                                read_req_msg(&mut bi.recv).await
+                            {
+                                alias_map.lock().insert(ok.track_alias, a_tx);
+                                alias_notify.notify_waiters();
+                                has_a = true;
+                                _a_bi = Some(bi);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !has_v && !has_a {
+                failed.fetch_add(1, Ordering::Relaxed);
+                probe.session.close(0, "no media tracks subscribed");
+                return;
+            }
+            connected.fetch_add(1, Ordering::Relaxed);
+
+            let mut got_first = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx_stop.changed() => {
+                        if *rx_stop.borrow() {
+                            break;
+                        }
+                    }
+                    Some(raw_v) = v_rx.recv(), if has_v => {
+                        if !got_first {
+                            got_first = true;
+                            ttff_samples.lock().push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        video_objs.fetch_add(1, Ordering::Relaxed);
+                        total_bytes.fetch_add(raw_v.len() as u64, Ordering::Relaxed);
+                    }
+                    Some(raw_a) = a_rx.recv(), if has_a => {
+                        if !got_first {
+                            got_first = true;
+                            ttff_samples.lock().push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        audio_objs.fetch_add(1, Ordering::Relaxed);
+                        total_bytes.fetch_add(raw_a.len() as u64, Ordering::Relaxed);
+                    }
+                    else => break,
+                }
+            }
+
+            probe.session.close(0, "load complete");
+        }));
+
+        if ramp_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ramp_ms)).await;
+        }
+    }
+
+    tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+    let _ = stop_tx.send(true);
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
+
+    let mut ttff = ttff_samples.lock().clone();
+    ttff.sort_by(|a, b| a.total_cmp(b));
+    let mb = total_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    println!(
+        "MOQ_LOAD_SUMMARY conns={} connected={} failed={} ttff_samples={} ttff_p50_ms={:.2} ttff_p95_ms={:.2} ttff_p99_ms={:.2} video_objs={} audio_objs={} total_mb={:.2}",
+        conns,
+        connected.load(Ordering::Relaxed),
+        failed.load(Ordering::Relaxed),
+        ttff.len(),
+        percentile_f64(&ttff, 50.0),
+        percentile_f64(&ttff, 95.0),
+        percentile_f64(&ttff, 99.0),
+        video_objs.load(Ordering::Relaxed),
+        audio_objs.load(Ordering::Relaxed),
+        mb
+    );
+    Ok(())
 }
 
 type AliasChannelMap = Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Bytes>>>>;

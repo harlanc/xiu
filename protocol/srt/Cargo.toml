@@ -43,4 +43,9 @@ xiu-core = { workspace = true }
 xmpegts = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 httpflv = { workspace = true }
+
+[[bench]]
+name = "srt_crypto"
+harness = false

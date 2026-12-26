@@ -38,3 +38,10 @@ commonlib = { workspace = true }
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
 xrtp = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "rtsp_rtp"
+harness = false

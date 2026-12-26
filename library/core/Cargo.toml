@@ -30,4 +30,9 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util", "time", "sync"] }
+
+[[bench]]
+name = "core_hotpaths"
+harness = false
