@@ -43,8 +43,16 @@ pub struct LiveSender {
 
 impl LiveSender {
     pub fn new(session: &NegotiatedSession) -> Self {
+        // Bound the circular retransmission ring by latency tier so high-concurrency
+        // live fan-out does not pre-allocate 8192+ empty slots per subscriber (~1 MB/conn).
+        // 1024 * 1316B = 1.35 MiB in-flight covers >40 Mbps at <=250ms SRT latency.
+        let max_slots = if session.send_latency_ms <= 250 {
+            1024
+        } else {
+            4096
+        };
         let cap = (session.max_flow_window as usize)
-            .clamp(64, 32_768)
+            .clamp(64, max_slots)
             .next_power_of_two();
         let slots = (0..cap)
             .map(|_| None)

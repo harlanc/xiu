@@ -16,7 +16,7 @@ use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
     AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodecConfig,
 };
-use xiu_core::ring::{ReadBatch, RingReader, TrackCatalog};
+use xiu_core::ring::{default_merged_write_window, ReadBatch, RingReader, TrackCatalog};
 
 use super::errors::SessionError;
 use crate::chunk::{
@@ -71,6 +71,7 @@ pub async fn stream_rtmp_session_with_pref(
     let mut parts: SmallVec<[Bytes; 16]> = SmallVec::new();
     let mut catalog = Arc::new(TrackCatalog::default());
     let mut inbound_buf = [0u8; 512];
+    let mw_window = default_merged_write_window();
 
     loop {
         tokio::select! {
@@ -93,7 +94,7 @@ pub async fn stream_rtmp_session_with_pref(
                     }
                 }
             }
-            batch = reader.next_batch(32) => {
+            batch = reader.next_batch_coalesced(32, mw_window, 32 * 1024) => {
                 match batch {
                     ReadBatch::TracksUpdated(new_cat) => {
                         let meta_changed = match (&new_cat.metadata, &catalog.metadata) {

@@ -1,14 +1,30 @@
 use anyhow::{bail, Result};
 use clap::{value_parser, Arg, Command};
 use std::env;
+use std::time::Duration;
 use xiu::{
-    config::{self, Config, LogConfig},
+    config::{self, Config, LogConfig, RuntimeMode},
     logger,
     service::Service,
 };
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn parse_env_bool(key: &str) -> Option<bool> {
+    match env::var(key).ok()?.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+fn parse_runtime_mode(raw: &str) -> Option<RuntimeMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "current" | "single" | "current_thread" => Some(RuntimeMode::Current),
+        "multi" | "multi_thread" => Some(RuntimeMode::Multi),
+        _ => None,
+    }
+}
+
+fn main() -> Result<()> {
     let mut cmd = Command::new("XIU")
         .bin_name("xiu")
         .version(env!("CARGO_PKG_VERSION"))
@@ -24,6 +40,13 @@ async fn main() -> Result<()> {
                 .conflicts_with_all([
                     "rtmp", "rtsp", "webrtc", "srt", "moq", "httpflv", "hls", "api", "log",
                 ]),
+        )
+        .arg(
+            Arg::new("runtime")
+                .long("runtime")
+                .value_name("mode")
+                .help("Tokio runtime mode: 'multi' (default) or 'current' (single-thread).")
+                .value_parser(["multi", "current", "single"]),
         )
         .arg(
             Arg::new("rtmp")
@@ -140,6 +163,51 @@ async fn main() -> Result<()> {
         )
     };
 
+    // Precedence: ENV > CLI --runtime > config.toml [runtime] > defaults
+    let runtime_mode = env::var("XIU_RUNTIME")
+        .ok()
+        .and_then(|v| parse_runtime_mode(&v))
+        .or_else(|| {
+            matches
+                .get_one::<String>("runtime")
+                .and_then(|v| parse_runtime_mode(v))
+        })
+        .unwrap_or(config.runtime.mode);
+
+    let worker_threads = env::var("XIU_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .or(config.runtime.worker_threads);
+
+    let merged_write_ms = env::var("XIU_MERGED_WRITE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(config.runtime.merged_write_ms);
+
+    let gop_cache = parse_env_bool("XIU_GOP_CACHE").unwrap_or(config.runtime.gop_cache);
+
+    xiu_core::ring::configure_merged_write_window(Duration::from_millis(merged_write_ms));
+    xiu_core::ring::configure_gop_cache(gop_cache);
+
+    let rt = match runtime_mode {
+        RuntimeMode::Current => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+        RuntimeMode::Multi => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.enable_all();
+            if let Some(n) = worker_threads {
+                builder.worker_threads(n);
+            }
+            builder.build()?
+        }
+    };
+
+    rt.block_on(async_main(config))
+}
+
+async fn async_main(config: Config) -> Result<()> {
     let default_log = LogConfig::default();
     let _log_guard = logger::init(config.log.as_ref().unwrap_or(&default_log))?;
 

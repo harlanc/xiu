@@ -29,7 +29,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 use tracing::Instrument;
 
-const SESSION_CHANNEL_CAPACITY: usize = 512;
+const SESSION_CHANNEL_CAPACITY: usize = 128;
 const MAX_STUN_CHECKS_PER_SEC: u32 = 512;
 const MAX_LEARNED_ADDRS_PER_SESSION: usize = 16;
 const RECV_SLAB_CAPACITY: usize = 64 * 1024;

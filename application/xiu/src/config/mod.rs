@@ -8,7 +8,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use xiu_core::hub::WebhookConfig;
-use xiu_core::ring::DEFAULT_RING_CAPACITY;
+use xiu_core::ring::{DEFAULT_MERGED_WRITE_MS, DEFAULT_RING_CAPACITY};
 use xmoq::config::{MoqServerConfig, DEFAULT_MOQ_PORT};
 use xsrt::config::{
     DEFAULT_LATENCY_MS as DEFAULT_SRT_LATENCY_MS,
@@ -81,6 +81,10 @@ fn default_ring_capacity() -> usize {
     DEFAULT_RING_CAPACITY
 }
 
+fn default_merged_write_ms() -> u64 {
+    DEFAULT_MERGED_WRITE_MS
+}
+
 fn default_idle_timeout_secs() -> u64 {
     15
 }
@@ -109,9 +113,55 @@ fn default_log_prefix() -> String {
     String::from("xiu")
 }
 
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    #[default]
+    #[serde(alias = "multi_thread")]
+    Multi,
+    #[serde(alias = "single", alias = "current_thread")]
+    Current,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    pub mode: RuntimeMode,
+    pub worker_threads: Option<usize>,
+    #[serde(default = "default_merged_write_ms")]
+    pub merged_write_ms: u64,
+    #[serde(default = "default_true")]
+    pub gop_cache: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::Multi,
+            worker_threads: None,
+            merged_write_ms: default_merged_write_ms(),
+            gop_cache: true,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.worker_threads == Some(0) {
+            return Err(ConfigError::Invalid(
+                "runtime.worker_threads must be >= 1 when set".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     pub rtmp: Option<RtmpConfig>,
     pub rtsp: Option<RtspConfig>,
     pub webrtc: Option<WebRtcConfig>,
@@ -140,6 +190,7 @@ impl Config {
         log_level: String,
     ) -> Self {
         Self {
+            runtime: RuntimeConfig::default(),
             rtmp: rtmp_port.filter(|&p| p > 0).map(|port| RtmpConfig {
                 enabled: true,
                 bind: default_bind_any(),
@@ -230,6 +281,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.runtime.validate()?;
         let mut tcp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(8);
         let mut udp_listeners: Vec<(&'static str, IpAddr, u16)> = Vec::with_capacity(4);
         let check_port = |proto: &'static str,
@@ -919,4 +971,60 @@ pub fn load(cfg_path: &str) -> Result<Config, ConfigError> {
     let cfg: Config = toml::from_str(&content)?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_defaults_when_omitted() {
+        let cfg: Config = toml::from_str("[rtmp]\nport = 1935\n").expect("parse config");
+        cfg.validate().expect("valid config");
+        assert_eq!(cfg.runtime, RuntimeConfig::default());
+        assert_eq!(cfg.runtime.mode, RuntimeMode::Multi);
+        assert_eq!(cfg.runtime.worker_threads, None);
+        assert_eq!(cfg.runtime.merged_write_ms, DEFAULT_MERGED_WRITE_MS);
+        assert!(cfg.runtime.gop_cache);
+    }
+
+    #[test]
+    fn runtime_custom_current_mode_and_options() {
+        let toml_str = r#"
+[runtime]
+mode = "current"
+merged_write_ms = 0
+gop_cache = false
+
+[rtmp]
+port = 1935
+"#;
+        let cfg: Config = toml::from_str(toml_str).expect("parse config");
+        cfg.validate().expect("valid config");
+        assert_eq!(cfg.runtime.mode, RuntimeMode::Current);
+        assert_eq!(cfg.runtime.merged_write_ms, 0);
+        assert!(!cfg.runtime.gop_cache);
+    }
+
+    #[test]
+    fn runtime_rejects_zero_worker_threads() {
+        let toml_str = r#"
+[runtime]
+mode = "multi"
+worker_threads = 0
+
+[rtmp]
+port = 1935
+"#;
+        let cfg: Config = toml::from_str(toml_str).expect("parse config");
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let content = include_str!("examples/config.toml");
+        let cfg: Config = toml::from_str(content).expect("parse example config");
+        cfg.validate().expect("validate example config");
+        assert_eq!(cfg.runtime.mode, RuntimeMode::Multi);
+    }
 }

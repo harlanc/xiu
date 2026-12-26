@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use rtc::crypto::{RTCCrypto, RTCCryptoProvider, SignatureScheme};
 use rtc::dtls::cipher_suite::CipherSuiteId;
 use rtc::ice::mdns::MulticastDnsMode;
-use rtc::interceptor::Registry;
+use rtc::interceptor::{NackResponderBuilder, Registry, SenderReportBuilder, Slot};
 use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtc::peer_connection::configuration::media_engine::{
@@ -122,7 +122,19 @@ impl SharedWebRtcContext {
     ) -> Result<RTCPeerConnection, WebRTCError> {
         let (mut media_engine, answering_role) =
             build_media_engine_for_offer(offer, whep_video_codec)?;
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        let registry = if whep_video_codec.is_some() {
+            // Send-only WHEP: use a compact 256-packet NACK retransmission buffer (~4x less RSS
+            // than the default 1024-packet buffer) plus Sender Reports, skipping inbound-only
+            // NackGenerator / ReceiverReport / TWCC overhead.
+            Registry::new()
+                .with(
+                    Slot::NackResponder,
+                    NackResponderBuilder::new().with_size(256).build(),
+                )
+                .with(Slot::SenderReport, SenderReportBuilder::new().build())
+        } else {
+            register_default_interceptors(Registry::new(), &mut media_engine)?
+        };
 
         let setting_engine = SettingEngineBuilder::new()
             .with_crypto_provider(Arc::clone(&self.crypto))
