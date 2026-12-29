@@ -116,12 +116,21 @@ pub fn rfc6381_codec(asc: &[u8]) -> String {
     format!("mp4a.40.{aot}")
 }
 
-/// Wraps a raw AAC-LC frame in the 7-byte ADTS header required by MPEG-TS.
+/// Wraps a raw AAC-LC, HE-AAC or HE-AACv2 frame in the 7-byte ADTS header required by MPEG-TS.
+///
+/// ADTS has no object type for SBR and PS: such a stream is labelled as AAC-LC with the sampling
+/// rate and channels of its core, and decoders detect the extensions in the payload.
 pub fn adts_frame(config: &[u8], frame: &[u8]) -> Result<BytesMut, AacError> {
     if config.len() < 2 {
         return Err(AacError::UnsupportedConfig);
     }
-    let object_type = config[0] >> 3;
+    let object_type = match config[0] >> 3 {
+        // SBR / PS: the object type of the core follows the 4-bit extension sampling rate index.
+        5 | 29 if (config[1] & 7) != 7 || config.get(2).is_some_and(|b| b & 0x80 == 0) => {
+            config.get(2).map_or(0, |b| (b >> 2) & 0x1F)
+        }
+        object_type => object_type,
+    };
     let frequency_index = ((config[0] & 7) << 1) | (config[1] >> 7);
     let ch_cfg = (config[1] >> 3) & 0x0F;
     if object_type != 2 || frequency_index > 12 || !(1..=7).contains(&ch_cfg) {
@@ -218,6 +227,16 @@ mod tests {
         assert_eq!(&frame[7..], &[1, 2, 3]);
         assert_eq!(
             adts_frame(&[0x29, 0x90], &[1]),
+            Err(AacError::UnsupportedConfig)
+        );
+        // HE-AAC (24 kHz stereo core, 48 kHz output) and HE-AACv2 (24 kHz mono core).
+        let he_aac = adts_frame(&[0x2B, 0x11, 0x88, 0x00], &[1, 2, 3]).unwrap();
+        assert_eq!(&he_aac[..7], &[0xFF, 0xF1, 0x58, 0x80, 0x01, 0x5F, 0xFC]);
+        let he_aac_v2 = adts_frame(&[0xEB, 0x09, 0x88, 0x00], &[1, 2, 3]).unwrap();
+        assert_eq!(&he_aac_v2[..7], &[0xFF, 0xF1, 0x58, 0x40, 0x01, 0x5F, 0xFC]);
+        // HE-AAC with a core other than AAC-LC cannot be expressed.
+        assert_eq!(
+            adts_frame(&[0x2B, 0x11, 0x84, 0x00], &[1]),
             Err(AacError::UnsupportedConfig)
         );
         assert_eq!(
