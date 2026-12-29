@@ -200,6 +200,103 @@ async fn hls_eager_record_slices_without_viewers_and_writes_vod() {
 }
 
 #[tokio::test]
+async fn hls_ts_discontinuity_marks_first_segment_after_gap() {
+    let dir = TestDir::new("discontinuity");
+    let hub = Hub::new();
+    let cfg = HlsRemuxerConfig {
+        mode: HlsTriggerMode::EagerRecord,
+        need_record: true,
+        path: Some(dir.path().to_string_lossy().into_owned()),
+        fragment: Some(1),
+        live_ts_count: Some(3),
+        ..Default::default()
+    };
+    let _mgr = HlsManager::new(Arc::clone(&hub), cfg, None);
+
+    let key = StreamKey::new("live", "gap").unwrap();
+    let guard = hub
+        .publish(key.clone(), "rtmp", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    guard.stream.ring.set_video_config(VideoCodecConfig::H264 {
+        sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f]),
+        pps: Bytes::from_static(&[0x68, 0xce, 0x3c, 0x80]),
+        width: 64,
+        height: 64,
+    });
+
+    let folder = dir.path().join("live/gap");
+    let m3u8_path = folder.join("gap.m3u8");
+    let wait_for = |marker: &'static str| {
+        let m3u8_path = m3u8_path.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let playlist = std::fs::read_to_string(&m3u8_path).unwrap_or_default();
+                    if playlist.contains(marker) {
+                        return playlist;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("live playlist should advance")
+        }
+    };
+    // Tags and segments of a playlist: 'D' = EXT-X-DISCONTINUITY, 'S' = segment.
+    let layout = |playlist: &str| -> String {
+        playlist
+            .lines()
+            .filter_map(|l| match l {
+                "#EXT-X-DISCONTINUITY" => Some('D'),
+                l if l.starts_with("#EXTINF") => Some('S'),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Wait until the remuxer reads the stream, so that it sees every GOP.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while guard.stream.reader_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("eager_record should subscribe");
+
+    // The timestamps jump from 1s to 60s, so the third segment is the first one after the gap.
+    for start_sec in [0, 1, 60, 61] {
+        push_test_gop(&guard.stream.ring, start_sec);
+    }
+    let playlist = wait_for("2.ts").await;
+    assert_eq!(layout(&playlist), "SSDS", "{playlist}");
+    assert!(!playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE"));
+
+    // Push the discontinuity out of the live window.
+    for start_sec in 62..65 {
+        push_test_gop(&guard.stream.ring, start_sec);
+    }
+    let playlist = wait_for("#EXT-X-MEDIA-SEQUENCE:3\n").await;
+    assert_eq!(layout(&playlist), "SSS", "{playlist}");
+    assert!(
+        playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"),
+        "{playlist}"
+    );
+
+    drop(guard);
+    let vod_path = folder.join("vod_gap.m3u8");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !vod_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("vod playlist should be written");
+    let vod = std::fs::read_to_string(&vod_path).unwrap();
+    assert_eq!(layout(&vod), "SSDSSSSS", "{vod}");
+}
+
+#[tokio::test]
 async fn hls_h265_segment_mux_and_ts_demux_roundtrip() {
     let dir = TestDir::new("h265");
     let hub = Hub::new();
