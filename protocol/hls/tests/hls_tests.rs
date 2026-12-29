@@ -164,7 +164,8 @@ async fn hls_eager_record_slices_without_viewers_and_writes_vod() {
     });
 
     push_test_gop(&guard.stream.ring, 0);
-    push_test_gop(&guard.stream.ring, 1);
+    // The keyframe interval is longer than the configured 1s fragment.
+    push_test_gop(&guard.stream.ring, 4);
 
     let m3u8_path = dir.path().join("live/eager/eager.m3u8");
     let vod_path = dir.path().join("live/eager/vod_eager.m3u8");
@@ -195,7 +196,10 @@ async fn hls_eager_record_slices_without_viewers_and_writes_vod() {
     .expect("eager_record with need_record=true should finalize vod playlist");
 
     let vod = std::fs::read_to_string(&vod_path).unwrap();
+    assert!(vod.starts_with("#EXTM3U\n"));
     assert!(vod.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
+    assert!(vod.contains("#EXTINF:4.000,"), "{vod}");
+    assert!(vod.contains("#EXT-X-TARGETDURATION:4\n"), "{vod}");
     assert!(vod.contains("#EXT-X-ENDLIST"));
 }
 

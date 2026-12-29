@@ -26,6 +26,8 @@ pub struct M3u8 {
     live_m3u8_name: String,
     ts_handler: Ts,
     need_record: bool,
+    /// Segment entries of the VOD playlist. The header is written when the recording ends, because
+    /// EXT-X-TARGETDURATION depends on the longest segment.
     vod_m3u8_content: String,
     vod_m3u8_name: String,
     prefix: Option<String>,
@@ -66,7 +68,7 @@ impl M3u8 {
             .map(|p| format!("{}/{}/{}/", p.trim_end_matches('/'), app_name, stream_name));
 
         let target_duration_ms = target_duration_secs.max(1) * 1_000;
-        let mut m3u8 = Self {
+        Ok(Self {
             version: 3,
             sequence_no: 0,
             target_duration_ms,
@@ -79,12 +81,7 @@ impl M3u8 {
             vod_m3u8_content: String::new(),
             vod_m3u8_name,
             prefix,
-        };
-
-        if need_record {
-            m3u8.vod_m3u8_content = m3u8.generate_m3u8_header(true);
-        }
-        Ok(m3u8)
+        })
     }
 
     pub async fn add_segment(
@@ -127,7 +124,8 @@ impl M3u8 {
         if self.need_record && !self.segments.is_empty() {
             fs::create_dir_all(&self.m3u8_folder)?;
             let vod_path = self.m3u8_folder.join(&self.vod_m3u8_name);
-            let mut content = self.vod_m3u8_content.clone();
+            let mut content = self.generate_m3u8_header(true);
+            content.push_str(&self.vod_m3u8_content);
             content.push_str("#EXT-X-ENDLIST\n");
             let mut f = File::create(&vod_path)?;
             f.write_all(content.as_bytes())?;
