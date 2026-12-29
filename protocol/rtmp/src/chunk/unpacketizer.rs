@@ -13,6 +13,8 @@ use {
 };
 
 const PARSE_ERROR_NUMVER: usize = 5;
+/// Upper bound for messages that are partially received on other chunk streams at the same time.
+const MAX_PENDING_MESSAGES: usize = 16;
 
 #[derive(Eq, PartialEq, Debug)]
 pub enum UnpackResult {
@@ -66,6 +68,9 @@ pub struct ChunkUnpacketizer {
     //                   the whole payload will be split into several chunks.
     pub current_chunk_info: ChunkInfo,
     chunk_message_headers: HashMap<u32, ChunkMessageHeader>,
+    // Payloads of partially received messages whose chunk stream is not the current one.
+    // Chunks of messages on different chunk streams can be interleaved (5.3).
+    pending_payloads: HashMap<u32, BytesMut>,
     chunk_read_state: ChunkReadState,
     msg_header_read_state: MessageHeaderReadState,
     max_chunk_size: usize,
@@ -86,6 +91,7 @@ impl ChunkUnpacketizer {
             buf: BytesMut::new(),
             current_chunk_info: ChunkInfo::default(),
             chunk_message_headers: HashMap::new(),
+            pending_payloads: HashMap::new(),
             chunk_read_state: ChunkReadState::ReadBasicHeader,
             msg_header_read_state: MessageHeaderReadState::ReadTimeStamp,
             max_chunk_size: define::INIT_CHUNK_SIZE as usize,
@@ -221,6 +227,7 @@ impl ChunkUnpacketizer {
                 self.current_chunk_info.basic_header.chunk_stream_id,
                 byte
             );
+            self.switch_payload(csid)?;
             match self.chunk_message_headers.get_mut(&csid) {
                 Some(header) => {
                     self.current_chunk_info.message_header = header.clone();
@@ -259,6 +266,26 @@ impl ChunkUnpacketizer {
         Ok(UnpackResult::ChunkBasicHeaderResult(ChunkBasicHeader::new(
             format_id, csid,
         )))
+    }
+
+    /// Parks the partially received message of the current chunk stream and resumes the one of
+    /// `new_csid`, if any.
+    fn switch_payload(&mut self, new_csid: u32) -> Result<(), UnpackError> {
+        let resumed = self.pending_payloads.remove(&new_csid).unwrap_or_default();
+        let payload = std::mem::replace(&mut self.current_chunk_info.payload, resumed);
+        if !payload.is_empty() {
+            if self.pending_payloads.len() >= MAX_PENDING_MESSAGES {
+                tracing::warn!("too many interleaved partial messages");
+                return Err(UnpackError {
+                    value: UnpackErrorValue::CannotParse,
+                });
+            }
+            let old_csid = self.current_chunk_info.basic_header.chunk_stream_id;
+            self.pending_payloads.insert(old_csid, payload);
+            self.chunk_message_headers
+                .insert(old_csid, self.current_chunk_info.message_header.clone());
+        }
+        Ok(())
     }
 
     fn current_message_header(&mut self) -> &mut ChunkMessageHeader {
@@ -486,6 +513,13 @@ impl ChunkUnpacketizer {
             self.chunk_message_headers
                 .insert(csid, self.current_chunk_info.message_header.clone());
 
+            // 5.4.2. Abort Message: discard the partially received message of the given chunk stream.
+            if chunk_info.message_header.msg_type_id == msg_type_id::ABORT {
+                if let Some(aborted) = chunk_info.payload.first_chunk::<4>() {
+                    self.pending_payloads.remove(&u32::from_be_bytes(*aborted));
+                }
+            }
+
             return Ok(UnpackResult::ChunkInfo(chunk_info));
         }
 
@@ -527,5 +561,92 @@ mod tests {
             UnpackResult::ChunkInfo(expected),
             "not correct"
         );
+    }
+
+    fn chunk(fmt: u8, csid: u8, header: Option<(u32, u32, u8)>, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![fmt << 6 | csid];
+        if let Some((timestamp, msg_length, msg_type_id)) = header {
+            out.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+            out.extend_from_slice(&msg_length.to_be_bytes()[1..]);
+            out.push(msg_type_id);
+            if fmt == 0 {
+                out.extend_from_slice(&1_u32.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn read_messages(data: &[u8]) -> Vec<(u32, u8, u32, Vec<u8>)> {
+        let mut unpacker = ChunkUnpacketizer::new();
+        unpacker.extend_data(data);
+        let Ok(UnpackResult::Chunks(chunks)) = unpacker.read_chunks() else {
+            return Vec::new();
+        };
+        chunks
+            .into_iter()
+            .map(|c| {
+                (
+                    c.basic_header.chunk_stream_id,
+                    c.message_header.msg_type_id,
+                    c.message_header.timestamp,
+                    c.payload.to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_messages_on_different_chunk_streams() {
+        let video = [0xAA_u8; 300];
+        let audio = [0xBB_u8; 200];
+        let data = [
+            chunk(0, 6, Some((1_000, 300, 9)), &video[..128]),
+            chunk(0, 4, Some((1_010, 200, 8)), &audio[..128]),
+            chunk(3, 6, None, &video[128..256]),
+            chunk(3, 4, None, &audio[128..]),
+            chunk(3, 6, None, &video[256..]),
+            // Both streams continue with a delta relative to their own previous message.
+            chunk(1, 6, Some((40, 200, 9)), &video[..128]),
+            chunk(1, 4, Some((23, 5, 8)), &audio[..5]),
+            chunk(3, 6, None, &video[128..200]),
+        ]
+        .concat();
+
+        assert_eq!(
+            read_messages(&data),
+            vec![
+                (4, 8, 1_010, audio.to_vec()),
+                (6, 9, 1_000, video.to_vec()),
+                (4, 8, 1_033, audio[..5].to_vec()),
+                (6, 9, 1_040, video[..200].to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn abort_message_discards_partial_message() {
+        let data = [
+            chunk(0, 6, Some((0, 300, 9)), &[0xAA; 128]),
+            chunk(0, 2, Some((0, 4, 2)), &6_u32.to_be_bytes()),
+            chunk(0, 6, Some((40, 3, 9)), &[1, 2, 3]),
+        ]
+        .concat();
+
+        let messages = read_messages(&data);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1], (6, 9, 40, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn too_many_interleaved_messages_are_rejected() {
+        let mut unpacker = ChunkUnpacketizer::new();
+        for csid in 3..=60 {
+            unpacker.extend_data(&chunk(0, csid, Some((0, 300, 9)), &[0; 128]));
+        }
+        assert!(matches!(
+            unpacker.read_chunks().unwrap_err().value,
+            super::UnpackErrorValue::CannotParse
+        ));
     }
 }
