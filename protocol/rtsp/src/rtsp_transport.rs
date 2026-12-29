@@ -33,25 +33,28 @@ impl Unmarshal for RtspTransport {
 
         let param_parts: Vec<&str> = raw_data.split(';').collect();
         for part in param_parts {
-            let kv: Vec<&str> = part.split('=').collect();
-            match kv[0] {
-                "RTP/AVP/TCP" => {
+            let (name, value) = match part.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (part, None),
+            };
+            match (name, value) {
+                ("RTP/AVP/TCP", _) => {
                     rtsp_transport.protocol_type = ProtocolType::TCP;
                 }
-                "RTP/AVP/UDP" | "RTP/AVP" => {
+                ("RTP/AVP/UDP" | "RTP/AVP", _) => {
                     rtsp_transport.protocol_type = ProtocolType::UDP;
                 }
-                "unicast" => {
+                ("unicast", _) => {
                     rtsp_transport.cast_type = CastType::Unicast;
                 }
-                "multicast" => {
+                ("multicast", _) => {
                     rtsp_transport.cast_type = CastType::Multicast;
                 }
-                "mode" => {
-                    rtsp_transport.transport_mod = Some(kv[1].to_string());
+                ("mode", Some(value)) => {
+                    rtsp_transport.transport_mod = Some(value.to_string());
                 }
-                "client_port" => {
-                    let ports = scanf!(kv[1], '-', u16, u16);
+                ("client_port", Some(value)) => {
+                    let ports = scanf!(value, '-', u16, u16);
 
                     let mut client_ports: [u16; 2] = [0, 0];
                     if let Some(port) = ports.0 {
@@ -63,8 +66,8 @@ impl Unmarshal for RtspTransport {
 
                     rtsp_transport.client_port = Some(client_ports);
                 }
-                "server_port" => {
-                    let ports = scanf!(kv[1], '-', u16, u16);
+                ("server_port", Some(value)) => {
+                    let ports = scanf!(value, '-', u16, u16);
 
                     let mut server_ports: [u16; 2] = [0, 0];
                     if let Some(port) = ports.0 {
@@ -76,8 +79,8 @@ impl Unmarshal for RtspTransport {
 
                     rtsp_transport.server_port = Some(server_ports);
                 }
-                "interleaved" => {
-                    let vals = scanf!(kv[1], '-', u8, u8);
+                ("interleaved", Some(value)) => {
+                    let vals = scanf!(value, '-', u8, u8);
 
                     let mut interleaveds: [u8; 2] = [0, 0];
                     if let Some(val) = vals.0 {
@@ -89,8 +92,8 @@ impl Unmarshal for RtspTransport {
 
                     rtsp_transport.interleaved = Some(interleaveds);
                 }
-                "ssrc" => {
-                    if let Ok(ssrc) = kv[1].parse::<u32>() {
+                ("ssrc", Some(value)) => {
+                    if let Ok(ssrc) = value.parse::<u32>() {
                         rtsp_transport.ssrc = Some(ssrc);
                     }
                 }
@@ -174,5 +177,14 @@ mod tests {
         // assert_eq!(parser.ssrc.unwrap(), 1234);
 
         println!("marshal reslut: {}", parser.marshal());
+    }
+
+    #[test]
+    fn parameters_without_value_are_ignored() {
+        for name in ["mode", "client_port", "server_port", "interleaved", "ssrc"] {
+            let transport =
+                RtspTransport::unmarshal(&format!("RTP/AVP/TCP;unicast;{name}")).unwrap();
+            assert_eq!(transport.marshal(), "RTP/AVP/TCP;unicast;");
+        }
     }
 }
