@@ -574,16 +574,9 @@ impl Sdp {
                         attributes: m_attrs,
                     });
                 }
-                AudioCodecConfig::Opus {
-                    sample_rate,
-                    channels,
-                } => {
-                    let sr = if *sample_rate > 0 {
-                        *sample_rate
-                    } else {
-                        48_000
-                    };
-                    let ch = (*channels).max(1);
+                AudioCodecConfig::Opus { .. } => {
+                    // RFC 7587, section 7: the RTP clock rate MUST be 48000 and the number of
+                    // channels MUST be 2, whatever the original sample rate and channels are.
                     medias.push(SdpMediaInfo {
                         media_type: "audio".to_string(),
                         port: 0,
@@ -593,8 +586,8 @@ impl Sdp {
                         rtpmap: RtpMap {
                             payload_type: 111,
                             encoding_name: "opus".to_string(),
-                            clock_rate: sr,
-                            encoding_param: ch.to_string(),
+                            clock_rate: 48_000,
+                            encoding_param: "2".to_string(),
                         },
                         fmtp: None,
                         attributes: m_attrs,
@@ -648,5 +641,17 @@ mod tests {
         let marshaled = rebuilt.marshal();
         let reparsed = Sdp::unmarshal(&marshaled).unwrap();
         assert_eq!(reparsed.medias.len(), 2);
+    }
+
+    #[test]
+    fn opus_rtpmap_is_always_48000_2() {
+        for (sample_rate, channels) in [(48_000, 2), (48_000, 1), (16_000, 1), (44_100, 2)] {
+            let cfg = xiu_core::media::AudioCodecConfig::Opus {
+                sample_rate,
+                channels,
+            };
+            let sdp = Sdp::from_track_catalog(None, Some(&cfg)).marshal();
+            assert!(sdp.contains("a=rtpmap:111 opus/48000/2\r\n"), "{sdp}");
+        }
     }
 }
