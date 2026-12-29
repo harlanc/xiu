@@ -166,7 +166,10 @@ impl RtspServerSession {
                     }
                 };
                 unpacked.clear();
-                track.rtp_channel.unpack_packet(&pkt, unpacked)?;
+                if let Err(err) = track.rtp_channel.unpack_packet(&pkt, unpacked) {
+                    tracing::debug!("tcp unpack error: {err}");
+                    return Ok(());
+                }
                 track.rtcp_channel.on_rtp(&pkt);
                 if let Some(pub_guard) = &self.publisher {
                     push_unpacked_to_ring(unpacked.drain(..), &pub_guard.stream.ring);

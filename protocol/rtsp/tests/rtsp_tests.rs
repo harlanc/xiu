@@ -2,7 +2,8 @@ use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use xiu_codec::av1::{
     build_av1c_from_seq_header, write_uleb128, OBU_FRAME, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER,
     OBU_TILE_GROUP,
@@ -535,4 +536,82 @@ async fn rtsp_pull_relay_manager_reconnects_and_stops_cleanly() {
 
     assert!(manager.stop_pull("relay-1"));
     drop(up_pub2);
+}
+
+#[tokio::test]
+async fn rtsp_tcp_publish_survives_malformed_rtp_payload() {
+    async fn request(conn: &mut TcpStream, request: String) {
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+            .await
+            .expect("rtsp response")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("RTSP/1.0 200 "), "{resp}");
+    }
+    fn interleaved_rtp(seq: u16, timestamp: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![b'$', 0];
+        out.extend_from_slice(&(12 + payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0x80, 0x80 | 96]);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&timestamp.to_be_bytes());
+        out.extend_from_slice(&1_u32.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let hub = Hub::new();
+    let addr = spawn_test_rtsp_server(Arc::clone(&hub)).await;
+    let uri = format!("rtsp://{addr}/live/cam");
+    let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+        m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n\
+        a=control:streamid=0\r\n";
+
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+    request(
+        &mut conn,
+        format!(
+            "ANNOUNCE {uri} RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        ),
+    )
+    .await;
+    request(
+        &mut conn,
+        format!(
+            "SETUP {uri}/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=record\r\n\r\n"
+        ),
+    )
+    .await;
+    request(
+        &mut conn,
+        format!("RECORD {uri} RTSP/1.0\r\nCSeq: 3\r\n\r\n"),
+    )
+    .await;
+
+    let key = StreamKey::new("live", "cam").unwrap();
+    let (_stream, mut reader) = hub
+        .subscribe(&key, LagPolicy::LiveSmooth { initial_gops: 1 })
+        .unwrap();
+
+    // A STAP-A whose NAL unit is longer than the packet, followed by a valid IDR slice.
+    conn.write_all(&interleaved_rtp(1, 0, &[24, 0xFF, 0xFF, 0x67]))
+        .await
+        .unwrap();
+    conn.write_all(&interleaved_rtp(2, 3_000, &[0x65, 0x88, 0x80]))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match reader.next_batch(8).await {
+                ReadBatch::Frames { items, .. } if !items.is_empty() => break,
+                ReadBatch::Closed => panic!("publish session was closed"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("frame after the malformed packet");
 }
