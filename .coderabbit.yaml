@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        Check task cancellation, resource cleanup on disconnect, locks held across
+        await points, unbounded queues, and backwards compatibility of public APIs.
+    - path: "protocol/**/*.rs"
+      instructions: |
+        Check timestamp units and rollover, codec negotiation, buffering under
+        slow subscribers, and interoperability across ingest and playback protocols.
+    - path: "library/**/*.rs"
+      instructions: |
+        Check truncated inputs, length validation, audio/video synchronization,
+        and unnecessary copies of media payloads in hot paths.
+    - path: "scripts/*.py"
+      instructions: |
+        Check that protocol tests verify decoded output, bound wait times,
+        and clean up servers and publishers even on failure.

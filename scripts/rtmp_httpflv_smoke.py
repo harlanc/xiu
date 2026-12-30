@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from rtsp_httpflv_hls_smoke import FFMPEG, XIU, decode, free_ports, stop, wait_for_listener
+from rtsp_httpflv_hls_smoke import FFMPEG, XIU, decode, free_ports, stop, wait_for_flv, wait_for_listener
 
 rtmp, flv = free_ports(2)
 with tempfile.TemporaryDirectory(prefix="xiu-rtmp-httpflv-") as folder:
@@ -49,9 +49,7 @@ with tempfile.TemporaryDirectory(prefix="xiu-rtmp-httpflv-") as folder:
                     stderr=subprocess.STDOUT,
                 )
                 try:
-                    time.sleep(2)
-                    if push.poll() is not None:
-                        raise RuntimeError(f"round {round_number} RTMP publisher exited with {push.returncode}")
+                    wait_for_flv(flv_url, push)
                     decode(flv_url, f"round {round_number} RTMP -> Hub -> HTTP-FLV")
                 finally:
                     stop(push)

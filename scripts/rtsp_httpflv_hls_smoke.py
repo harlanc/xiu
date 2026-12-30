@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -53,6 +54,25 @@ def wait_for_listener(port, process):
         except OSError:
             time.sleep(0.1)
     raise RuntimeError(f"listener on port {port} did not start")
+
+
+def wait_for_flv(url, publisher):
+    # A listening server can still return 404 while FFmpeg starts publishing.
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if publisher.poll() is not None:
+            raise RuntimeError(f"publisher exited with {publisher.returncode} before {url} was ready")
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                if response.read(3) != b"FLV":
+                    raise RuntimeError(f"invalid FLV header from {url}")
+                return
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+            err.close()
+            time.sleep(0.1)
+    raise RuntimeError(f"stream did not become available at {url}")
 
 
 def decode(url, label, input_options=()):
@@ -137,9 +157,7 @@ level = "info"
                             stdout=push_log, stderr=subprocess.STDOUT,
                         )
                         try:
-                            time.sleep(2)
-                            if push.poll() is not None:
-                                raise RuntimeError(f"RTSP publisher exited with {push.returncode}")
+                            wait_for_flv(flv_url, push)
                             decode(flv_url, f"round {round_number} HTTP-FLV")
                             if args.with_rtsp_playback:
                                 decode(f"rtsp://127.0.0.1:{rtsp}/live/test", f"round {round_number} RTSP", ("-rtsp_transport", "tcp"))
