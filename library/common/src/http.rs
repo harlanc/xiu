@@ -47,6 +47,18 @@ pub struct Uri {
     pub query: Option<String>,
 }
 
+/// Splits `host[:port]`. The colons inside of a bracketed IPv6 host (`[::1]:5544`) are not separators.
+fn split_host_port(host_with_port: &str) -> (&str, Option<u16>) {
+    let host_len = host_with_port.find(']').map_or(0, |i| i + 1);
+    match host_with_port[host_len..].find(':') {
+        Some(i) => {
+            let (host, port) = host_with_port.split_at(host_len + i);
+            (host, port[1..].parse().ok())
+        }
+        None => (host_with_port, None),
+    }
+}
+
 impl Unmarshal for Uri {
     /*
     RTSP HTTP header : "ANNOUNCE rtsp://127.0.0.1:5544/stream RTSP/1.0\r\n\
@@ -83,13 +95,9 @@ impl Unmarshal for Uri {
                             let path_with_query = &rtsp_url_without_prefix[index + 1..];
                             /*parse host and port*/
                             let host_with_port = &rtsp_url_without_prefix[..index];
-                            let (host_val, port_val) = scanf!(host_with_port, ':', String, u16);
-                            if let Some(host) = host_val {
-                                uri.host = host;
-                            }
-                            if let Some(port) = port_val {
-                                uri.port = Some(port);
-                            }
+                            let (host, port) = split_host_port(host_with_port);
+                            uri.host = host.to_string();
+                            uri.port = port;
 
                             path_with_query
                         } else {
@@ -216,10 +224,8 @@ impl Unmarshal for HttpRequest {
                 let value = line[index + 2..].to_string();
                 /*for schema: webrtc*/
                 if name == "Host" {
-                    let (address_val, port_val) = scanf!(value, ':', String, u16);
-                    if let Some(address) = address_val {
-                        http_request.uri.host = address;
-                    }
+                    let (address, port_val) = split_host_port(&value);
+                    http_request.uri.host = address.to_string();
                     if let Some(port) = port_val {
                         http_request.uri.port = Some(port);
                     }
@@ -748,5 +754,27 @@ mod tests {
             print!("marshal result: =={marshal_result}==");
             assert_eq!(data2, marshal_result);
         }
+    }
+
+    #[test]
+    fn rtsp_uri_host_and_port() {
+        for (url, host, port) in [
+            ("rtsp://127.0.0.1:5544/live/cam", "127.0.0.1", Some(5544)),
+            ("rtsp://example.com/live/cam", "example.com", None),
+            ("rtsp://[::1]:5544/live/cam?token=x", "[::1]", Some(5544)),
+            ("rtsp://[2001:db8::1]/live/cam", "[2001:db8::1]", None),
+        ] {
+            let uri = super::Uri::unmarshal(url).unwrap();
+            assert_eq!(uri.host, host);
+            assert_eq!(uri.port, port);
+            assert_eq!(uri.path, "live/cam");
+            assert_eq!(uri.marshal(), url);
+        }
+
+        let request = HttpRequest::unmarshal(
+            "DESCRIBE rtsp://[::1]:5544/live/cam RTSP/1.0\r\nHost: [::1]:5544\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(request.uri.marshal(), "rtsp://[::1]:5544/live/cam");
     }
 }
