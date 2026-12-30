@@ -5,6 +5,7 @@
 
 ![XIU](https://img.shields.io/:XIU-blue.svg)[![crates.io](https://img.shields.io/crates/v/xiu.svg)](https://crates.io/crates/xiu)
 [![crates.io](https://img.shields.io/crates/d/xiu.svg)](https://crates.io/crates/xiu) [![](https://img.shields.io/docker/pulls/openmediars/xiu)](https://hub.docker.com/r/openmediars/xiu/tags) [![](https://app.travis-ci.com/harlanc/xiu.svg?branch=master)](https://app.travis-ci.com/github/harlanc/xiu)
+[![Streaming E2E](https://github.com/harlanc/xiu/actions/workflows/e2e.yml/badge.svg)](https://github.com/harlanc/xiu/actions/workflows/e2e.yml) [![codecov](https://codecov.io/gh/harlanc/xiu/branch/master/graph/badge.svg)](https://app.codecov.io/gh/harlanc/xiu)
 [![](https://img.shields.io/discord/894502149764034560?logo=discord)](https://discord.gg/gS5wBRtpcB)
 ![wechat](https://img.shields.io/:微信-harlancc-blue.svg)
 
