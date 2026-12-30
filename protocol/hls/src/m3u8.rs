@@ -19,6 +19,7 @@ pub struct Segment {
 pub struct M3u8 {
     version: u16,
     sequence_no: u64,
+    discontinuity_sequence_no: u64,
     target_duration_ms: i64,
     live_ts_count: usize,
     pub segments: VecDeque<Segment>,
@@ -71,6 +72,7 @@ impl M3u8 {
         Ok(Self {
             version: 3,
             sequence_no: 0,
+            discontinuity_sequence_no: 0,
             target_duration_ms,
             live_ts_count,
             segments: VecDeque::new(),
@@ -97,6 +99,9 @@ impl M3u8 {
                     self.ts_handler.delete(&evicted.path).await;
                 }
                 self.sequence_no += 1;
+                if evicted.discontinuity {
+                    self.discontinuity_sequence_no += 1;
+                }
             }
         }
         self.target_duration_ms = self.target_duration_ms.max(duration_ms);
@@ -154,6 +159,12 @@ impl M3u8 {
             );
         } else {
             hdr.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.sequence_no));
+            if self.discontinuity_sequence_no > 0 {
+                hdr.push_str(&format!(
+                    "#EXT-X-DISCONTINUITY-SEQUENCE:{}\n",
+                    self.discontinuity_sequence_no
+                ));
+            }
         }
         hdr
     }

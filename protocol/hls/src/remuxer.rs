@@ -621,6 +621,8 @@ struct StreamSegmenter {
     seg_start_dts_us: Option<i64>,
     last_dts_us: i64,
     has_packets_in_seg: bool,
+    /// The segment being muxed starts after a gap.
+    seg_discontinuity: bool,
     has_seen_video: bool,
     fragment_us: i64,
     aof_ratio: i64,
@@ -657,6 +659,7 @@ impl StreamSegmenter {
             seg_start_dts_us: None,
             last_dts_us: 0,
             has_packets_in_seg: false,
+            seg_discontinuity: false,
             has_seen_video: false,
             fragment_us: fragment_secs * 1_000_000,
             aof_ratio,
@@ -880,7 +883,10 @@ impl StreamSegmenter {
     ) -> Result<(), MediaError> {
         let seg_start = self.seg_start_dts_us.unwrap_or(next_dts_us);
         let duration_ms = ((next_dts_us - seg_start) / 1_000).max(100);
-        let discontinuity = force_discontinuity || (next_dts_us - seg_start > 15_000_000);
+        // The gap lies between this segment and the next one, so it is the next segment that has to
+        // be marked with EXT-X-DISCONTINUITY.
+        let next_discontinuity = force_discontinuity || (next_dts_us - seg_start > 15_000_000);
+        let discontinuity = std::mem::replace(&mut self.seg_discontinuity, next_discontinuity);
         let ts_data = self.ts_muxer.get_data();
 
         if !ts_data.is_empty() {
