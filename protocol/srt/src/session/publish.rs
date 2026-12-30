@@ -25,7 +25,8 @@ pub struct SrtPublisher {
     guard: PublisherGuard,
     demuxer: TsDemuxer,
     normalizer: TimelineNormalizer,
-    last_dts_us: i64,
+    last_video_dts_us: i64,
+    last_audio_dts_us: i64,
     h264_sps: Option<Bytes>,
     h264_pps: Option<Bytes>,
     h265_vps: Option<Bytes>,
@@ -40,7 +41,8 @@ impl SrtPublisher {
             guard,
             demuxer: TsDemuxer::new(),
             normalizer: TimelineNormalizer::new(),
-            last_dts_us: 0,
+            last_video_dts_us: 0,
+            last_audio_dts_us: 0,
             h264_sps: None,
             h264_pps: None,
             h265_vps: None,
@@ -97,7 +99,11 @@ impl SrtPublisher {
     }
 
     fn on_es_packet(&mut self, es: DemuxedEsPacket) {
-        let (dts_us, pts_us) = self.normalize_90k(es.dts_90k, es.pts_90k);
+        let is_audio = matches!(
+            es.stream_type,
+            epsi_stream_type::PSI_STREAM_AAC | epsi_stream_type::PSI_STREAM_MPEG4_AAC
+        );
+        let (dts_us, pts_us) = self.normalize_90k(is_audio, es.dts_90k, es.pts_90k);
 
         match es.stream_type {
             epsi_stream_type::PSI_STREAM_H264 => {
@@ -113,12 +119,27 @@ impl SrtPublisher {
         }
     }
 
-    fn normalize_90k(&mut self, dts_90k: Option<i64>, pts_90k: Option<i64>) -> (i64, i64) {
-        let Some(raw_dts) = dts_90k.or(pts_90k) else {
-            return (self.last_dts_us, self.last_dts_us);
+    /// Maps both tracks onto one timeline. Muxers interleave audio and video with an offset, so
+    /// DTS is only kept monotonic within a track, not across tracks.
+    fn normalize_90k(
+        &mut self,
+        is_audio: bool,
+        dts_90k: Option<i64>,
+        pts_90k: Option<i64>,
+    ) -> (i64, i64) {
+        let last_dts_us = if is_audio {
+            &mut self.last_audio_dts_us
+        } else {
+            &mut self.last_video_dts_us
         };
-        let dts_us = self.normalizer.normalize_monotonic(raw_dts as u32, 90_000);
-        self.last_dts_us = dts_us;
+        let Some(raw_dts) = dts_90k.or(pts_90k) else {
+            return (*last_dts_us, *last_dts_us);
+        };
+        let dts_us = self
+            .normalizer
+            .normalize(raw_dts as u32, 90_000)
+            .max(*last_dts_us);
+        *last_dts_us = dts_us;
         let cts_90k = pts_90k.unwrap_or(raw_dts) - raw_dts;
         let cts_us = Rational::rescale(cts_90k, Rational::MPEG_90K, Rational::US);
         let pts_us = (dts_us + cts_us).max(0);

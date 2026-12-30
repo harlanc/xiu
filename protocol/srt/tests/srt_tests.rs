@@ -987,6 +987,93 @@ fn build_h264_aac_ts_sample(frame_count: usize) -> Bytes {
     muxer.get_data().freeze()
 }
 
+#[tokio::test]
+async fn interleaved_tracks_keep_their_own_timestamps() {
+    use std::sync::Arc;
+    use xiu_codec::aac::{aac_lc_audio_specific_config, adts_frame};
+    use xiu_core::hub::Hub;
+    use xiu_core::media::{FramePayload, StreamKey};
+    use xiu_core::ring::{LagPolicy, ReadBatch, DEFAULT_RING_CAPACITY};
+    use xmpegts::define::{epsi_stream_type, MPEG_FLAG_IDR_FRAME};
+    use xmpegts::ts::TsMuxer;
+    use xsrt::session::publish::SrtPublisher;
+
+    const START_90K: i64 = 90_000;
+    const FRAME_90K: i64 = 3_600; // 40ms
+    const AUDIO_LAG_90K: i64 = 9_000; // 100ms
+
+    let asc = aac_lc_audio_specific_config(48_000, 2).unwrap();
+    let mut muxer = TsMuxer::new();
+    let v_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_H264, BytesMut::new())
+        .unwrap();
+    let a_pid = muxer
+        .add_stream(epsi_stream_type::PSI_STREAM_AAC, BytesMut::new())
+        .unwrap();
+
+    // Every audio packet is muxed after a video packet with a DTS 100ms ahead of it.
+    for i in 0..20_i64 {
+        let v_dts = START_90K + i * FRAME_90K;
+        let flags = if i == 0 { MPEG_FLAG_IDR_FRAME } else { 0 };
+        let nalu_header = if i == 0 { 0x65 } else { 0x41 };
+        muxer
+            .write(
+                v_pid,
+                v_dts,
+                v_dts,
+                flags,
+                BytesMut::from(&[0, 0, 0, 1, nalu_header, 0x88, 0x80][..]),
+            )
+            .unwrap();
+        let a_dts = v_dts - AUDIO_LAG_90K;
+        if a_dts >= START_90K {
+            let adts = adts_frame(&asc, &[0x21, 0x10, 0x04, 0x60]).unwrap();
+            muxer.write(a_pid, a_dts, a_dts, 0, adts).unwrap();
+        }
+    }
+
+    let hub = Hub::new();
+    let key = StreamKey::new("live", "interleaved").unwrap();
+    let guard = hub
+        .publish(key, "srt", DEFAULT_RING_CAPACITY, None)
+        .await
+        .unwrap();
+    let stream = Arc::clone(&guard.stream);
+    let mut reader = stream
+        .ring
+        .subscribe(LagPolicy::LiveSmooth { initial_gops: 1 });
+
+    let mut publisher = SrtPublisher::new(guard);
+    publisher.on_ts_chunk(&muxer.get_data());
+    publisher.flush();
+    drop(publisher);
+
+    let (mut video, mut audio) = (Vec::new(), Vec::new());
+    loop {
+        match reader.next_batch(32).await {
+            ReadBatch::Frames { items, .. } => {
+                for frame in items {
+                    match frame.payload {
+                        FramePayload::Video { .. } => video.push((frame.dts_us, frame.pts_us)),
+                        FramePayload::Audio { .. } => audio.push((frame.dts_us, frame.pts_us)),
+                        _ => {}
+                    }
+                }
+            }
+            ReadBatch::TracksUpdated(_) => {}
+            ReadBatch::Closed => break,
+        }
+    }
+
+    let expected_video: Vec<_> = (0..20).map(|i| (i * 40_000, i * 40_000)).collect();
+    let expected_audio: Vec<_> = (0..17)
+        .map(|i| i * 40_000 + 20_000)
+        .map(|t| (t, t))
+        .collect();
+    assert_eq!(video, expected_video);
+    assert_eq!(audio, expected_audio);
+}
+
 /// Spawns a bidirectional UDP proxy between Caller and `server_addr` that deterministically drops
 /// ~25% of initial DataPackets (`retransmitted == false`) in both directions, forcing live NAK ARQ recovery!
 async fn spawn_lossy_udp_proxy(
