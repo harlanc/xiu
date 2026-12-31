@@ -236,7 +236,7 @@ pub(crate) async fn start_whep_with_trace(
     }
 
     let (local_desc, mux_handle, udp_rx) =
-        ctx.finalize_answer_and_register_mux(&mut pc, signaling_local_ip, now)?;
+        ctx.finalize_answer_and_register_mux(&mut pc, signaling_local_ip, false, now)?;
 
     let video_sender = video_sender_id
         .and_then(|id| resolve_video_sender(&mut pc, id, video_codec, video_mime, init_v_seq));

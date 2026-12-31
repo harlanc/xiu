@@ -657,9 +657,8 @@ fn handle_inbound_packet(
                 last_seq,
                 ..
             } => {
-                if let Some(rx) = receiver.as_mut() {
-                    rx.on_drop_req(first_seq, last_seq, ready_app_data);
-                }
+                let rx = receiver.get_or_insert_with(|| LiveReceiver::new(start_time, session));
+                rx.on_drop_req(first_seq, last_seq, ready_app_data);
                 false
             }
             ControlType::Srt(SrtControlPacket::KeyRefreshRequest(km_req)) => {

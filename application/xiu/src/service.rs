@@ -61,6 +61,21 @@ impl Service {
     pub async fn run(&mut self) -> Result<()> {
         self.cfg.validate()?;
 
+        let merged_write_ms = std::env::var("XIU_MERGED_WRITE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(self.cfg.runtime.merged_write_ms);
+        let gop_cache = std::env::var("XIU_GOP_CACHE")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => Some(false),
+                "1" | "true" | "on" | "yes" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(self.cfg.runtime.gop_cache);
+        xiu_core::ring::configure_merged_write_window(Duration::from_millis(merged_write_ms));
+        xiu_core::ring::configure_gop_cache(gop_cache);
+
         let hub = match &self.cfg.webhooks {
             Some(w) if w.enabled => Hub::with_webhooks(w.to_hub_config()),
             _ => Hub::new(),

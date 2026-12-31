@@ -11,6 +11,8 @@ use crate::media::{AudioCodecConfig, SharedFrame, VideoCodecConfig};
 pub const DEFAULT_RING_CAPACITY: usize = 2048;
 pub const DEFAULT_MERGED_WRITE_MS: u64 = 100;
 const IDLE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const IDLE_RETAINED_GOPS: usize = 3;
+const ACTIVE_TRACKED_GOPS: usize = 8;
 const GOP_CACHE_UNINIT: u8 = 2;
 const MERGED_WRITE_UNINIT: u64 = u64::MAX;
 
@@ -141,9 +143,17 @@ impl GopRingBuffer {
             .fetch_add(frame.byte_len() as u64, Ordering::Relaxed);
         self.in_frames.fetch_add(1, Ordering::Relaxed);
 
-        let no_readers = self.reader_count() == 0;
-        if no_readers && !default_gop_cache_enabled() {
-            // 0-GOP cache mode: drop idle frames immediately without retaining payloads.
+        if self.reader_count() == 0 && !default_gop_cache_enabled() {
+            // 0-GOP cache mode: drop idle frames immediately and purge any leftover history.
+            if self.evicted_seq.load(Ordering::Relaxed) < seq {
+                let mut gops = self.recent_gop_seqs.write();
+                if self.reader_count() == 0 {
+                    gops.clear();
+                    drop(gops);
+                    self.evict_up_to(seq);
+                }
+            }
+            self.evicted_seq.fetch_max(seq + 1, Ordering::AcqRel);
             self.write_seq.store(seq + 1, Ordering::Release);
             return;
         }
@@ -151,18 +161,29 @@ impl GopRingBuffer {
         let mut evict_before: Option<u64> = None;
         if frame.is_video_keyframe() {
             let mut gops = self.recent_gop_seqs.write();
-            if gops.len() >= 4 {
-                gops.remove(0);
+            let no_readers = self.reader_count() == 0;
+            if no_readers && !default_gop_cache_enabled() {
+                gops.clear();
+                drop(gops);
+                self.evict_up_to(seq);
+                self.evicted_seq.fetch_max(seq + 1, Ordering::AcqRel);
+                self.write_seq.store(seq + 1, Ordering::Release);
+                return;
+            }
+            let max_gops = if no_readers {
+                IDLE_RETAINED_GOPS
+            } else {
+                ACTIVE_TRACKED_GOPS
+            };
+            if gops.len() >= max_gops {
+                let drop_count = gops.len() + 1 - max_gops;
+                gops.drain(..drop_count);
             }
             gops.push(seq);
-            // Release aged frame payloads promptly so multi-stream ingest does not retain
-            // 20-30s of history per idle stream:
-            // - When no readers are attached, retain only the current GOP (starting at `seq`),
-            //   matching SRS `gop_cache on` (1 GOP).
-            // - When readers are attached, retain up to 4 GOPs (~8s) and evict anything older.
+            // Release aged frame payloads promptly when idle so multi-stream ingest does not
+            // retain 20-30s of history per idle stream, while keeping 3 GOPs so on-demand /
+            // eager HLS can cut its first segment immediately without waiting for another IDR.
             if no_readers {
-                evict_before = Some(seq);
-            } else if gops.len() >= 4 {
                 evict_before = Some(gops[0]);
             }
         }
@@ -171,20 +192,44 @@ impl GopRingBuffer {
         self.notify.notify_waiters();
 
         if let Some(target) = evict_before {
-            let min_live = (seq + 1).saturating_sub(self.capacity as u64);
-            let mut cur = self.evicted_seq.load(Ordering::Relaxed).max(min_live);
-            if target > cur {
-                while cur < target {
-                    let mut slot = self.slots[(cur as usize) & self.mask].write();
-                    if let Some((slot_seq, _)) = *slot {
-                        if slot_seq < target {
-                            *slot = None;
-                        }
-                    }
-                    cur += 1;
+            self.evict_up_to(target);
+        }
+    }
+
+    fn evict_up_to(&self, target: u64) {
+        let prev = self.evicted_seq.fetch_max(target, Ordering::AcqRel);
+        if target <= prev {
+            return;
+        }
+        let min_scan = target.saturating_sub(self.capacity as u64);
+        let mut cur = prev.max(min_scan);
+        while cur < target {
+            let mut slot = self.slots[(cur as usize) & self.mask].write();
+            if let Some((slot_seq, _)) = *slot {
+                if slot_seq < target {
+                    *slot = None;
                 }
-                self.evicted_seq.store(target, Ordering::Relaxed);
             }
+            cur += 1;
+        }
+    }
+
+    fn on_became_idle(&self) {
+        let mut gops = self.recent_gop_seqs.write();
+        if self.reader_count() != 0 {
+            return;
+        }
+        if !default_gop_cache_enabled() {
+            let head = self.write_seq.load(Ordering::Acquire);
+            gops.clear();
+            drop(gops);
+            self.evict_up_to(head);
+        } else if gops.len() > IDLE_RETAINED_GOPS {
+            let drop_count = gops.len() - IDLE_RETAINED_GOPS;
+            gops.drain(..drop_count);
+            let target = gops[0];
+            drop(gops);
+            self.evict_up_to(target);
         }
     }
 
@@ -246,16 +291,22 @@ impl GopRingBuffer {
 
     fn build_reader(self: &Arc<Self>, policy: LagPolicy, track_egress: bool) -> RingReader {
         let head = self.write_seq.load(Ordering::Acquire);
-        let min_valid = head.saturating_sub(self.capacity as u64);
+        let evicted = self.evicted_seq.load(Ordering::Acquire);
+        let min_valid = head.saturating_sub(self.capacity as u64).max(evicted);
         let gops = self.recent_gop_seqs.read();
         let start_seq = match policy {
-            LagPolicy::LiveSmooth { initial_gops } if initial_gops > 0 && !gops.is_empty() => {
-                gops[gops.len().saturating_sub(initial_gops)].max(min_valid)
-            }
+            LagPolicy::LiveSmooth { initial_gops } if initial_gops > 0 => gops
+                .iter()
+                .rev()
+                .take(initial_gops)
+                .rev()
+                .copied()
+                .find(|&s| s >= min_valid)
+                .unwrap_or(head),
             _ => gops
                 .last()
                 .copied()
-                .map(|s| s.max(min_valid))
+                .filter(|&s| s >= min_valid)
                 .unwrap_or(head),
         };
         drop(gops);
@@ -266,6 +317,8 @@ impl GopRingBuffer {
             policy,
             track_egress,
             delivered_any_batch: false,
+            pending_skipped: 0,
+            coalesce: None,
         }
     }
 }
@@ -281,14 +334,14 @@ pub enum ReadBatch {
     Closed,
 }
 
-/// Sets whether `GopRingBuffer` retains the latest GOP when no readers are attached.
+/// Sets whether `GopRingBuffer` retains recent GOPs when no readers are attached.
 ///
 /// Typically called once at process startup from `[runtime].gop_cache` / `XIU_GOP_CACHE`.
 pub fn configure_gop_cache(enabled: bool) {
     GOP_CACHE_STATE.store(u8::from(enabled), Ordering::Relaxed);
 }
 
-/// Controls whether `GopRingBuffer` retains the latest GOP when no readers are attached.
+/// Controls whether `GopRingBuffer` retains recent GOPs when no readers are attached.
 ///
 /// Defaults to `true` unless overridden via [`configure_gop_cache`] or `XIU_GOP_CACHE=0|false|off|no`.
 pub fn default_gop_cache_enabled() -> bool {
@@ -347,6 +400,13 @@ pub fn default_merged_write_window() -> Duration {
     Duration::from_millis(MERGED_WRITE_MS_STATE.load(Ordering::Relaxed))
 }
 
+struct CoalesceState {
+    items: SmallVec<[SharedFrame; 32]>,
+    skipped: u64,
+    total_bytes: usize,
+    deadline: tokio::time::Instant,
+}
+
 pub struct RingReader {
     ring: Arc<GopRingBuffer>,
     cursor: u64,
@@ -354,12 +414,15 @@ pub struct RingReader {
     policy: LagPolicy,
     track_egress: bool,
     delivered_any_batch: bool,
+    pending_skipped: u64,
+    coalesce: Option<CoalesceState>,
 }
 
 impl Drop for RingReader {
     fn drop(&mut self) {
         let prev = self.ring.readers.fetch_sub(1, Ordering::AcqRel);
         if (prev & !IDLE_CLOSED_BIT) == 1 {
+            self.ring.on_became_idle();
             self.ring.idle_notify.notify_waiters();
         }
     }
@@ -376,8 +439,14 @@ impl RingReader {
     pub fn resubscribe(&self, policy: LagPolicy) -> Option<RingReader> {
         self.ring.try_subscribe(policy)
     }
+
     pub async fn next_batch(&mut self, max_batch: usize) -> ReadBatch {
-        let batch_cap = max_batch.max(1) as u64;
+        let batch_cap_usize = max_batch.max(1);
+        if let Some(pending) = self.coalesce.take() {
+            return self.finish_coalesced(pending, batch_cap_usize, None);
+        }
+
+        let batch_cap = batch_cap_usize as u64;
         let cap_u64 = self.ring.capacity as u64;
         let margin = (cap_u64 / 8).clamp(1, 32);
         let keep_window = cap_u64.saturating_sub(margin / 2).max(1);
@@ -392,13 +461,13 @@ impl RingReader {
 
             let head = self.ring.write_seq.load(Ordering::Acquire);
             if self.cursor < head {
-                let mut skipped = 0;
+                let evicted = self.ring.evicted_seq.load(Ordering::Acquire);
+                let min_valid = head.saturating_sub(keep_window).max(evicted);
                 let max_lag = match self.policy {
                     LagPolicy::RealTime { max_lag_frames } => max_lag_frames.min(cap_u64 - 1),
                     LagPolicy::LiveSmooth { .. } => cap_u64.saturating_sub(margin),
                 };
                 if head - self.cursor > max_lag {
-                    let min_valid = head.saturating_sub(keep_window);
                     let jump = self
                         .ring
                         .recent_gop_seqs
@@ -406,8 +475,19 @@ impl RingReader {
                         .last()
                         .copied()
                         .filter(|&s| s >= min_valid && s > self.cursor)
+                        .unwrap_or_else(|| min_valid.max(self.cursor));
+                    self.pending_skipped += jump.saturating_sub(self.cursor);
+                    self.cursor = jump;
+                } else if self.cursor < min_valid {
+                    let jump = self
+                        .ring
+                        .recent_gop_seqs
+                        .read()
+                        .iter()
+                        .copied()
+                        .find(|&s| s >= min_valid && s > self.cursor)
                         .unwrap_or(min_valid);
-                    skipped = jump.saturating_sub(self.cursor);
+                    self.pending_skipped += jump.saturating_sub(self.cursor);
                     self.cursor = jump;
                 }
 
@@ -417,7 +497,7 @@ impl RingReader {
                     let slot = self.ring.slots[(self.cursor as usize) & self.ring.mask].read();
                     match *slot {
                         Some((seq, ref f)) if seq == self.cursor => items.push(Arc::clone(f)),
-                        _ => skipped += 1,
+                        _ => self.pending_skipped += 1,
                     }
                     self.cursor += 1;
                 }
@@ -430,7 +510,11 @@ impl RingReader {
                             .fetch_add(items.len() as u64, Ordering::Relaxed);
                     }
                     self.delivered_any_batch = true;
+                    let skipped = std::mem::take(&mut self.pending_skipped);
                     return ReadBatch::Frames { items, skipped };
+                }
+                if self.cursor < head {
+                    continue;
                 }
             }
 
@@ -441,78 +525,167 @@ impl RingReader {
         }
     }
 
-    /// Reads a batch of frames with optional steady-state merged-write coalescing.
+    /// Reads a batch of frames with cancel-safe steady-state merged-write coalescing.
     ///
     /// - Initial GOP / first batch is always returned immediately (zero TTFF penalty).
     /// - `TracksUpdated` and `Closed` are always returned immediately.
     /// - In steady-state live delivery, if the first batch is smaller than `min_bytes` and
-    ///   `max_batch`, sleeps for `window` so subsequent frames accumulate in the ring buffer
-    ///   without per-frame `Notify` wakeups, then drains all newly arrived frames in one batch.
+    ///   `max_batch`, retains the popped batch in `self` across `tokio::select!` cancellations
+    ///   until the coalescing deadline expires, then drains newly arrived frames in one batch.
     pub async fn next_batch_coalesced(
         &mut self,
         max_batch: usize,
         window: Duration,
         min_bytes: usize,
     ) -> ReadBatch {
-        let was_first = !self.delivered_any_batch;
-        let first = self.next_batch(max_batch).await;
-        if was_first || window.is_zero() {
-            return first;
-        }
-
-        let (mut items, mut skipped) = match first {
-            ReadBatch::Frames { items, skipped } => (items, skipped),
-            other => return other,
-        };
-
         let batch_cap = max_batch.max(1);
-        let mut total_bytes: usize = items.iter().map(|f| f.byte_len()).sum();
-        if items.len() >= batch_cap || total_bytes >= min_bytes {
-            return ReadBatch::Frames { items, skipped };
+
+        if self.coalesce.is_none() {
+            let was_first = !self.delivered_any_batch;
+            let first = self.next_batch(batch_cap).await;
+            if was_first || window.is_zero() {
+                return first;
+            }
+            let (items, skipped) = match first {
+                ReadBatch::Frames { items, skipped } => (items, skipped),
+                other => return other,
+            };
+            let total_bytes: usize = items.iter().map(|f| f.byte_len()).sum();
+            if items.len() >= batch_cap || total_bytes >= min_bytes {
+                return ReadBatch::Frames { items, skipped };
+            }
+            self.coalesce = Some(CoalesceState {
+                items,
+                skipped,
+                total_bytes,
+                deadline: tokio::time::Instant::now() + window,
+            });
+        } else if window.is_zero() {
+            let pending = self.coalesce.take().unwrap();
+            return self.finish_coalesced(pending, batch_cap, Some(min_bytes));
         }
 
-        // Sleep briefly to coalesce multiple frames (eliminates per-frame Notify thundering herd).
-        tokio::time::sleep(window).await;
+        let deadline = self.coalesce.as_ref().unwrap().deadline;
+        if self.ring.tracks.load().version == self.seen_version
+            && !self.ring.is_closed()
+            && tokio::time::Instant::now() < deadline
+        {
+            let mut pending = self.coalesce.take().unwrap();
+            self.drain_more_into(
+                &mut pending.items,
+                &mut pending.skipped,
+                &mut pending.total_bytes,
+                batch_cap,
+                Some(min_bytes),
+            );
+            if pending.items.len() >= batch_cap || pending.total_bytes >= min_bytes {
+                return ReadBatch::Frames {
+                    items: pending.items,
+                    skipped: pending.skipped,
+                };
+            }
+            self.coalesce = Some(pending);
+            tokio::time::sleep_until(deadline).await;
+        }
 
-        // If tracks updated while sleeping, flush current items now; next call delivers TracksUpdated.
+        let pending = self.coalesce.take().unwrap();
+        self.finish_coalesced(pending, batch_cap, Some(min_bytes))
+    }
+
+    fn finish_coalesced(
+        &mut self,
+        mut pending: CoalesceState,
+        batch_cap: usize,
+        min_bytes_limit: Option<usize>,
+    ) -> ReadBatch {
+        self.drain_more_into(
+            &mut pending.items,
+            &mut pending.skipped,
+            &mut pending.total_bytes,
+            batch_cap,
+            min_bytes_limit,
+        );
+        ReadBatch::Frames {
+            items: pending.items,
+            skipped: pending.skipped,
+        }
+    }
+
+    fn drain_more_into(
+        &mut self,
+        items: &mut SmallVec<[SharedFrame; 32]>,
+        skipped: &mut u64,
+        total_bytes: &mut usize,
+        batch_cap: usize,
+        min_bytes_limit: Option<usize>,
+    ) {
+        if items.len() >= batch_cap {
+            return;
+        }
+        if let Some(min_b) = min_bytes_limit {
+            if *total_bytes >= min_b {
+                return;
+            }
+        }
+        // Flush pre-change frames immediately; next call will deliver TracksUpdated.
         if self.ring.tracks.load().version != self.seen_version {
-            return ReadBatch::Frames { items, skipped };
+            return;
         }
 
         let head = self.ring.write_seq.load(Ordering::Acquire);
-        if self.cursor < head {
-            let remaining = (batch_cap - items.len()) as u64;
-            let limit = head.min(self.cursor + remaining);
-            let mut added_bytes: u64 = 0;
-            let mut added_frames: u64 = 0;
-            while self.cursor < limit {
-                let slot = self.ring.slots[(self.cursor as usize) & self.ring.mask].read();
-                match *slot {
-                    Some((seq, ref f)) if seq == self.cursor => {
-                        let b = f.byte_len();
-                        added_bytes += b as u64;
-                        total_bytes += b;
-                        added_frames += 1;
-                        items.push(Arc::clone(f));
-                    }
-                    _ => skipped += 1,
+        if self.cursor >= head {
+            return;
+        }
+
+        let cap_u64 = self.ring.capacity as u64;
+        let margin = (cap_u64 / 8).clamp(1, 32);
+        let keep_window = cap_u64.saturating_sub(margin / 2).max(1);
+        let evicted = self.ring.evicted_seq.load(Ordering::Acquire);
+        let min_valid = head.saturating_sub(keep_window).max(evicted);
+        if self.cursor < min_valid {
+            let jump = self
+                .ring
+                .recent_gop_seqs
+                .read()
+                .iter()
+                .copied()
+                .find(|&s| s >= min_valid && s > self.cursor)
+                .unwrap_or(min_valid);
+            *skipped += jump.saturating_sub(self.cursor);
+            self.cursor = jump;
+        }
+
+        let remaining = (batch_cap - items.len()) as u64;
+        let limit = head.min(self.cursor + remaining);
+        let mut added_bytes: u64 = 0;
+        let mut added_frames: u64 = 0;
+        while self.cursor < limit {
+            let slot = self.ring.slots[(self.cursor as usize) & self.ring.mask].read();
+            match *slot {
+                Some((seq, ref f)) if seq == self.cursor => {
+                    let b = f.byte_len();
+                    added_bytes += b as u64;
+                    *total_bytes += b;
+                    added_frames += 1;
+                    items.push(Arc::clone(f));
                 }
-                self.cursor += 1;
-                if total_bytes >= min_bytes {
+                _ => *skipped += 1,
+            }
+            self.cursor += 1;
+            if let Some(min_b) = min_bytes_limit {
+                if *total_bytes >= min_b {
                     break;
                 }
             }
-            if self.track_egress && added_frames > 0 {
-                self.ring
-                    .out_bytes
-                    .fetch_add(added_bytes, Ordering::Relaxed);
-                self.ring
-                    .out_frames
-                    .fetch_add(added_frames, Ordering::Relaxed);
-            }
         }
-
-        ReadBatch::Frames { items, skipped }
+        if self.track_egress && added_frames > 0 {
+            self.ring
+                .out_bytes
+                .fetch_add(added_bytes, Ordering::Relaxed);
+            self.ring
+                .out_frames
+                .fetch_add(added_frames, Ordering::Relaxed);
+        }
     }
 }
 
@@ -521,9 +694,8 @@ mod tests {
     use super::*;
     use crate::media::{FramePayload, MediaFrame, VideoCodec};
     use bytes::Bytes;
-    use parking_lot::Mutex;
 
-    static CONFIG_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static CONFIG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn make_video_frame(dts_us: i64, is_keyframe: bool, payload_len: usize) -> SharedFrame {
         let unit = Bytes::from(vec![0u8; payload_len]);
@@ -540,31 +712,160 @@ mod tests {
     }
 
     #[test]
-    fn gop_ring_evicts_previous_gop_when_idle() {
-        let _guard = CONFIG_TEST_LOCK.lock();
+    fn gop_ring_evicts_aged_gops_beyond_three_when_idle() {
+        let _guard = CONFIG_TEST_LOCK.blocking_lock();
         configure_gop_cache(true);
 
         let ring = GopRingBuffer::new(32);
-        // Push GOP 1: keyframe (seq 0) + 2 inter frames (seq 1, 2)
-        ring.push(make_video_frame(0, true, 128));
-        ring.push(make_video_frame(33_000, false, 64));
-        ring.push(make_video_frame(66_000, false, 64));
+        // Push 3 GOPs (seq 0..3, 3..6, 6..9): all 3 retained for instant HLS first-segment cut.
+        for gop_idx in 0..3_i64 {
+            let base = gop_idx * 100_000;
+            ring.push(make_video_frame(base, true, 128));
+            ring.push(make_video_frame(base + 33_000, false, 64));
+            ring.push(make_video_frame(base + 66_000, false, 64));
+        }
+        assert!(ring.slots[0].read().is_some());
 
-        // Push GOP 2: keyframe (seq 3) -> should evict seq 0..3 since no readers attached
-        ring.push(make_video_frame(100_000, true, 128));
+        // Push GOP 4 keyframe (seq 9) -> should evict GOP 1 (seq 0..3) and prune recent_gop_seqs.
+        ring.push(make_video_frame(300_000, true, 128));
 
         for seq in 0..3 {
             assert!(
                 ring.slots[seq & ring.mask].read().is_none(),
-                "slot {seq} should be evicted when new GOP arrives with 0 readers"
+                "slot {seq} should be evicted once 4th GOP arrives while idle"
             );
         }
-        assert!(ring.slots[3 & ring.mask].read().is_some());
+        for seq in 3..=9 {
+            assert!(
+                ring.slots[seq & ring.mask].read().is_some(),
+                "slot {seq} in latest 3 GOPs should remain cached"
+            );
+        }
+        assert_eq!(ring.recent_gop_seqs.read().as_slice(), &[3, 6, 9]);
+        assert_eq!(ring.evicted_seq.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn idle_gop_eviction_never_stalls_reader_across_batch_boundary() {
+        let _guard = CONFIG_TEST_LOCK.lock().await;
+        configure_gop_cache(true);
+
+        let ring = GopRingBuffer::new(512);
+        // Push 4 GOPs of 64 frames each (exceeding max_batch = 32) with 0 readers.
+        for g in 0..4_i64 {
+            ring.push(make_video_frame(g * 1_000, true, 128));
+            for f in 1..64_i64 {
+                ring.push(make_video_frame(g * 1_000 + f, false, 64));
+            }
+        }
+
+        let mut reader = ring.subscribe(LagPolicy::LiveSmooth { initial_gops: 3 });
+        let batch = tokio::time::timeout(Duration::from_millis(50), reader.next_batch(32))
+            .await
+            .expect("cached GOPs must be readable immediately without waiting for new frames");
+        match batch {
+            ReadBatch::Frames { items, .. } => {
+                assert_eq!(items.len(), 32);
+                assert_eq!(items[0].dts_us, 1_000);
+            }
+            other => panic!("expected cached frames, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_batch_is_cancel_safe_across_select() {
+        let _guard = CONFIG_TEST_LOCK.lock().await;
+        configure_gop_cache(true);
+
+        // 1) Resuming with `next_batch_coalesced` after multiple `select!` cancellations
+        let ring = GopRingBuffer::new(128);
+        let mut reader = ring.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring.push(make_video_frame(0, true, 64));
+        assert!(matches!(reader.next_batch(32).await, ReadBatch::Frames { .. }));
+
+        ring.push(make_video_frame(1, true, 64));
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                _ = reader.next_batch_coalesced(32, Duration::from_millis(100), 32 * 1024) => {
+                    panic!("coalesced read should still be waiting on original deadline");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+        }
+
+        ring.push(make_video_frame(2, false, 64));
+        ring.close();
+
+        match reader.next_batch_coalesced(32, Duration::from_millis(100), 32 * 1024).await {
+            ReadBatch::Frames { items, .. } => {
+                let dts: Vec<i64> = items.iter().map(|f| f.dts_us).collect();
+                assert_eq!(dts, vec![1, 2], "cancelled frame 1 must not be dropped");
+            }
+            other => panic!("expected frames [1, 2], got {other:?}"),
+        }
+        assert!(matches!(reader.next_batch(32).await, ReadBatch::Closed));
+
+        // 2) Resuming with plain `next_batch` after `next_batch_coalesced` cancellation
+        let ring2 = GopRingBuffer::new(128);
+        let mut reader2 = ring2.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring2.push(make_video_frame(0, true, 64));
+        assert!(matches!(reader2.next_batch(32).await, ReadBatch::Frames { .. }));
+        ring2.push(make_video_frame(1, true, 64));
+        tokio::select! {
+            biased;
+            _ = reader2.next_batch_coalesced(32, Duration::from_millis(100), 32 * 1024) => panic!(),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        ring2.push(make_video_frame(2, true, 64));
+        ring2.close();
+        match reader2.next_batch(32).await {
+            ReadBatch::Frames { items, .. } => {
+                let dts: Vec<i64> = items.iter().map(|f| f.dts_us).collect();
+                assert_eq!(dts, vec![1, 2]);
+            }
+            other => panic!("expected frames [1, 2], got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_gop_cache_purges_history_when_last_reader_leaves() {
+        let _guard = CONFIG_TEST_LOCK.lock().await;
+        configure_gop_cache(false);
+
+        // Case 1: idle push arrives after last reader disconnects
+        let ring1 = GopRingBuffer::new(128);
+        let r1 = ring1.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring1.push(make_video_frame(0, true, 128));
+        drop(r1);
+        ring1.push(make_video_frame(1, true, 128));
+        let mut sub1 = ring1.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring1.push(make_video_frame(2, true, 128));
+        match sub1.next_batch(32).await {
+            ReadBatch::Frames { items, .. } => assert_eq!(items[0].dts_us, 2),
+            other => panic!("expected live frame dts=2, got {other:?}"),
+        }
+        drop(sub1);
+
+        // Case 2: new reader reconnects immediately after drop without intermediate push
+        let ring2 = GopRingBuffer::new(128);
+        let r2 = ring2.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring2.push(make_video_frame(0, true, 128));
+        drop(r2);
+        let mut sub2 = ring2.subscribe(LagPolicy::LiveSmooth { initial_gops: 2 });
+        ring2.push(make_video_frame(2, true, 128));
+        match sub2.next_batch(32).await {
+            ReadBatch::Frames { items, .. } => assert_eq!(items[0].dts_us, 2),
+            other => panic!("expected live frame dts=2, got {other:?}"),
+        }
+        drop(sub2);
+
+        configure_gop_cache(true);
     }
 
     #[test]
     fn gop_ring_zero_gop_cache_drops_idle_frames() {
-        let _guard = CONFIG_TEST_LOCK.lock();
+        let _guard = CONFIG_TEST_LOCK.blocking_lock();
         configure_gop_cache(false);
 
         let ring = GopRingBuffer::new(16);
@@ -580,7 +881,7 @@ mod tests {
 
     #[test]
     fn configure_runtime_helpers_override_defaults() {
-        let _guard = CONFIG_TEST_LOCK.lock();
+        let _guard = CONFIG_TEST_LOCK.blocking_lock();
         configure_merged_write_window(Duration::from_millis(25));
         assert_eq!(default_merged_write_window(), Duration::from_millis(25));
         configure_merged_write_window(Duration::from_millis(DEFAULT_MERGED_WRITE_MS));

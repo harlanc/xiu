@@ -37,7 +37,10 @@ use tokio::sync::mpsc;
 use xiu_core::media::VideoCodec;
 
 use crate::errors::WebRTCError;
-use crate::udp_mux::{InboundDatagram, SessionMuxHandle, UdpMuxRouter};
+use crate::udp_mux::{
+    InboundDatagram, SessionMuxHandle, UdpMuxRouter, INGEST_SESSION_CHANNEL_CAPACITY,
+    SESSION_CHANNEL_CAPACITY,
+};
 
 pub const MIME_TYPE_AV1: &str = "video/AV1";
 
@@ -164,6 +167,7 @@ impl SharedWebRtcContext {
         &self,
         pc: &mut RTCPeerConnection,
         signaling_local_ip: Option<IpAddr>,
+        is_ingest: bool,
         now: Instant,
     ) -> Result<
         (
@@ -183,7 +187,14 @@ impl SharedWebRtcContext {
             .local_description()
             .ok_or(WebRTCError::MissingLocalDescription)?;
         let (ufrag, pwd) = extract_ice_credentials(&local_desc)?;
-        let (mux_handle, udp_rx) = self.mux.register_session(ufrag, pwd, candidates)?;
+        let cap = if is_ingest {
+            INGEST_SESSION_CHANNEL_CAPACITY
+        } else {
+            SESSION_CHANNEL_CAPACITY
+        };
+        let (mux_handle, udp_rx) =
+            self.mux
+                .register_session_with_capacity(ufrag, pwd, candidates, cap)?;
         Ok((local_desc, mux_handle, udp_rx))
     }
 }

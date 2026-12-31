@@ -610,7 +610,15 @@ impl RtspServerSession {
         let mut origin_us: Option<i64> = None;
         let mut tcp_queue = VectoredPacketQueue::new();
         let mut pieces: SmallVec<[RtpPiece; 16]> = SmallVec::new();
-        let mw_window = xiu_core::ring::default_merged_write_window();
+        let has_udp_track = self
+            .tracks
+            .values()
+            .any(|t| t.is_setup && t.transport.protocol_type == ProtocolType::UDP);
+        let mw_window = if has_udp_track {
+            Duration::ZERO
+        } else {
+            xiu_core::ring::default_merged_write_window()
+        };
 
         loop {
             tokio::select! {

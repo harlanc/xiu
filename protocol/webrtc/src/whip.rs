@@ -218,7 +218,7 @@ pub(crate) async fn start_whip_with_trace(
     pc.set_remote_description(now, offer)?;
 
     let (local_desc, mux_handle, udp_rx) =
-        ctx.finalize_answer_and_register_mux(&mut pc, signaling_local_ip, now)?;
+        ctx.finalize_answer_and_register_mux(&mut pc, signaling_local_ip, true, now)?;
 
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     tracing::info!("whip publish active for stream: {key}");
