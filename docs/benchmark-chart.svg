@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="3366" viewBox="0 0 960 3366" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="3388" viewBox="0 0 960 3388" role="img" aria-labelledby="title desc">
   <title id="title">XIU v0.18.1 vs. SRS 6.0.196 vs. MediaMTX v1.23.0 — Streaming benchmarks</title>
   <desc id="desc">Average CPU utilization and peak RSS by connection count for live fan-out, and by stream count for concurrent ingest with GOP caching disabled. Bars start at zero and share the labeled scale for each metric within each load group.</desc>
   <style>
@@ -22,8 +22,9 @@
   <text class="title" x="24" y="38">XIU v0.18.1 vs. SRS 6.0.196 vs. MediaMTX v1.23.0</text>
   <text class="info" x="24" y="63">Dual-host benchmark  ·  8 vCPU / 16 GiB per host  ·  Ubuntu 22.04  ·  35–40 s steady state  ·  100% CPU = 1 vCPU</text>
   <text class="info" x="24" y="86">Lower is better. Scales are shared within each load group. Bold values mark the lowest CPU and RSS for each protocol.</text>
-  <path d="M24 105H936" stroke="#2a3543"/>
-  <g id="egress">
+  <text class="info" x="24" y="108">XIU (current): single-thread Tokio runtime (lowest CPU on single-core loads)  ·  XIU (multi, 8T): default 8-thread Tokio runtime (scales across cores).</text>
+  <path d="M24 127H936" stroke="#2a3543"/>
+  <g id="egress" transform="translate(0 22)">
     <text class="index" x="24" y="140">01</text>
     <text class="section" x="59" y="140">1-to-N Live Fan-Out (Egress)</text>
     <rect x="25" y="160" width="11" height="11" rx="2.5" fill="#22d3ee"/>
@@ -683,7 +684,7 @@
       </g>
     </g>
   </g>
-  <g id="ingest">
+  <g id="ingest" transform="translate(0 22)">
     <text class="index" x="24" y="2067">02</text>
     <text class="section" x="59" y="2067">Multi-Stream Concurrent Ingest</text>
     <text class="info" x="934" y="2066" text-anchor="end">GOP cache off for all protocols  ·  HLS off for RTMP</text>
@@ -1112,6 +1113,6 @@
       </g>
     </g>
   </g>
-  <text class="info" x="24" y="3323">L2  ·  720p H.264 at 2 Mbps + AAC at 128 kbps      /      L1  ·  360p H.264 at 500 kbps + AAC at 64 kbps</text>
-  <text class="info" x="24" y="3345">Full report  ·  openmedia.rs/docs/benchmarks</text>
+  <text class="info" x="24" y="3345">L2  ·  720p H.264 at 2 Mbps + AAC at 128 kbps      /      L1  ·  360p H.264 at 500 kbps + AAC at 64 kbps</text>
+  <text class="info" x="24" y="3367">Full report  ·  openmedia.rs/docs/benchmarks</text>
 </svg>

@@ -33,18 +33,6 @@ If you’re looking for a meeting recording API, consider checking out [Recall.a
 
 Xiu is a simple, high-performance, and secure live media server written in pure Rust powered by a zero-copy microkernel. It supports popular live protocols including RTMP, RTSP, WebRTC (WHIP/WHEP), SRT, Media over QUIC (`moqt-22` over HTTP/3 WebTransport & Raw QUIC), HLS / LL-HLS, and HTTP-FLV, with seamless `5×7 = 35` cross-protocol remuxing.
 
-## Protocol Conversion Matrix
-
-Rows are **input (ingest)** protocols and columns are **output (egress)** protocols. Powered by the zero-copy `xiu-core` microkernel, all 5 ingest protocols can be remuxed to any of the 7 egress protocols (`5×7 = 35` routes, with automatic on-demand Opus ↔ AAC audio transcoding when `audio-transcode` is enabled):
-
-| Input \ Output | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS / LL-HLS | MoQ (`moqt-22` + MSF) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **RTMP / E-RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **MoQ (`moqt-22` + MSF)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-
 ## Benchmarks
 
 Real-world dual-host benchmarks comparing **XIU v0.18.1** against **SRS 6.0.196** and **MediaMTX v1.23.0** on identical Alibaba Cloud `ecs.c8i.2xlarge` nodes (8 vCPU / 16 GiB RAM, Ubuntu 22.04, same VPC, dedicated LoadGen + SUT).
@@ -153,6 +141,18 @@ GOP caching and HLS were disabled for all three servers, with a clean process re
 
 - **Memory efficiency**: Zero-copy `GopRingBuffer` fan-out and compact per-session state keep RSS **3.1× lower than SRS** on 2,000-way HTTP-FLV (`36.4 MB` vs `113.4 MB`), **9.1× lower than SRS** on 2,000-stream RTMP ingest (`213 MB` vs `1,941 MB`), and **7.4× lower than MediaMTX** on 500-way WHEP (`296 MB` vs `2,185 MB`).
 - **Throughput & CPU trade-offs**: Single-thread Tokio (`runtime.mode = "current"`) wins every multi-stream ingest benchmark (2.2× lower CPU than SRS and 4.8× lower than MediaMTX at 2,000 RTMP streams) and beats SRS by 60.9% CPU on 500-way SRT fan-out, while SRS remains slightly lower CPU on pure RTMP/HTTP-FLV fan-out (with its default 350 ms merged-write window vs XIU's 100 ms). Multi-thread (`runtime.mode = "multi"`) scales across all 8 cores for crypto-heavy workloads.
+
+## Protocol Conversion Matrix
+
+Rows are **input (ingest)** protocols and columns are **output (egress)** protocols. Powered by the zero-copy `xiu-core` microkernel, all 5 ingest protocols can be remuxed to any of the 7 egress protocols (`5×7 = 35` routes, with automatic on-demand Opus ↔ AAC audio transcoding when `audio-transcode` is enabled):
+
+| Input \ Output | RTMP | RTSP | WebRTC (WHEP) | SRT | HTTP-FLV | HLS / LL-HLS | MoQ (`moqt-22` + MSF) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTMP / E-RTMP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **RTSP** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebRTC (WHIP)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **SRT** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **MoQ (`moqt-22` + MSF)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ## Features
 - [x] Support multiple platforms (Linux/macOS/Windows).
