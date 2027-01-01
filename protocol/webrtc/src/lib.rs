@@ -638,3 +638,28 @@ fn build_media_engine_for_offer(
 
     Ok((media_engine, answering_role))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn renews_expired_certificate_and_reuses_valid_replacement() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctx = SharedWebRtcContext::new(Arc::new(socket), vec![]).unwrap();
+        ctx.certificate.write().expires = SystemTime::UNIX_EPOCH;
+        let expires = ctx.valid_certificate().unwrap().expires;
+        assert!(expires > SystemTime::now() + Duration::from_secs(3600));
+        assert_eq!(ctx.valid_certificate().unwrap().expires, expires);
+        ctx.mux().close();
+    }
+
+    #[test]
+    fn passive_video_offer_supports_av1_fallback_without_payload_advertisement() {
+        let offer = RTCSessionDescription::offer(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=setup:passive\r\na=rtpmap:96 H264/90000\r\na=fmtp:96\r\n".into(),
+        ).unwrap();
+        let (_, role) = build_media_engine_for_offer(&offer, Some(VideoCodec::Av1)).unwrap();
+        assert_eq!(role, RTCDtlsRole::Client);
+    }
+}

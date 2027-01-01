@@ -2436,3 +2436,113 @@ async fn api_log_hot_reload_validation_and_x_trace_id_echo() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
 }
+
+#[tokio::test]
+async fn management_api_open_mode_filters_streams_and_rejects_invalid_requests() {
+    let hub = xiu_core::hub::Hub::new();
+    let rtsp_pulls = xrtsp::relay::pull_client_manager::RtspPullClientManager::new(hub.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let state = xiu::api::ApiState {
+        hub: hub.clone(),
+        rtsp_pulls,
+        token: None,
+    };
+    let task = tokio::spawn(xiu::api::serve_listener(listener, state, rx));
+    let _live = hub
+        .publish(StreamKey::new("live", "cam").unwrap(), "rtmp", 8, None)
+        .await
+        .unwrap();
+    let _other = hub
+        .publish(StreamKey::new("remote", "cam").unwrap(), "rtsp", 8, None)
+        .await
+        .unwrap();
+    let (code, health) = http_request(port, "GET", "/healthz", None, None).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&health).unwrap()["status"],
+        "ok"
+    );
+    let (code, list) = http_request(port, "GET", "/api/streams?app=live", None, None).await;
+    assert_eq!(code, 200);
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(list["streams"][0]["app"], "live");
+
+    for (method, path, status) in [
+        ("GET", "/api/streams/live/bad%20name", 400),
+        ("DELETE", "/api/streams/live/bad%20name", 400),
+        ("DELETE", "/api/streams/live/missing", 404),
+        ("DELETE", "/api/relays/rtsp-pull/missing", 404),
+    ] {
+        let (code, body) = http_request(port, method, path, None, None).await;
+        assert_eq!(code, status, "{body}");
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string());
+    }
+    let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (id, stream, status) in [
+        ("local", "bad name", 400),
+        (" ", "cam", 400),
+        ("local", "pulled", 201),
+        ("local", "pulled", 409),
+    ] {
+        let request = serde_json::json!({"id":id,"app":"live","stream":stream,"server_address": source.local_addr().unwrap().to_string()});
+        let (code, body) = http_request(
+            port,
+            "POST",
+            "/api/relays/rtsp-pull",
+            None,
+            Some(&request.to_string()),
+        )
+        .await;
+        assert_eq!(code, status, "{body}");
+    }
+    assert_eq!(
+        http_request(port, "DELETE", "/api/relays/rtsp-pull/local", None, None)
+            .await
+            .0,
+        200
+    );
+    drop(shutdown);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn span_rules_apply_to_existing_spans_after_reload() {
+    use xiu::{
+        config::LogFormat,
+        logger::{build_writer_subscriber, HotFilter},
+    };
+    let writer = SharedMemWriter::default();
+    let (sub, reload) =
+        build_writer_subscriber("info", LogFormat::Text, false, writer.clone()).unwrap();
+    tracing::subscriber::with_default(sub, || {
+        let span = tracing::info_span!(
+            "session",
+            stream = "pending",
+            active = false,
+            offset = -1i64
+        );
+        let _entered = span.enter();
+        span.record("stream", "live");
+        span.record("active", true);
+        let rules = "info,[other]=debug,elsewhere[session]=trace,video[session{stream=live}]=debug";
+        reload.reload(HotFilter::try_new(rules).unwrap()).unwrap();
+        tracing::debug!(target:"video","active stream");
+        tracing::trace!(target:"video","not enabled");
+        tracing::debug!(target:"audio","not enabled");
+        span.record("stream", "closed");
+        tracing::debug!(target:"video","closed stream");
+        let logs = writer.take_string();
+        assert!(logs.contains("active stream"), "{logs}");
+        assert!(
+            !logs.contains("not enabled") && !logs.contains("closed stream"),
+            "{logs}"
+        );
+    });
+}

@@ -571,3 +571,48 @@ impl ClientSession {
         self.sub_stream_name = Some(stream_name);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn pull_reader_releases_local_stream_on_cancel_timeout_and_eof() {
+        let hub = Hub::new();
+        for mode in ["cancel", "timeout", "eof"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut client = ClientSession::new(
+                listener.accept().await.unwrap().0,
+                ClientSessionType::Pull,
+                "localhost".into(),
+                "app".into(),
+                "stream".into(),
+                hub.clone(),
+                1,
+            );
+            let key = StreamKey::new("app", "stream").unwrap();
+            client.publisher = Some(
+                RtmpPublisher::start(&hub, "app", "stream", 64, None)
+                    .await
+                    .unwrap(),
+            );
+            match mode {
+                "eof" => drop(peer),
+                "cancel" => assert!(hub.kick(&key)),
+                _ => client.set_timeout(Duration::ZERO),
+            }
+            let err = tokio::time::timeout(Duration::from_secs(3), client.read_into_buf(None))
+                .await
+                .unwrap()
+                .unwrap_err();
+            if mode == "timeout" {
+                assert!(matches!(err.value, SessionErrorValue::Timeout))
+            } else {
+                assert!(matches!(err.value, SessionErrorValue::Finish))
+            }
+            assert!(hub.get(&key).is_none());
+        }
+    }
+}

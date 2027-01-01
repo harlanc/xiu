@@ -367,7 +367,6 @@ mod tests {
 
     use indexmap::IndexMap;
     use std::io::BufRead;
-    #[allow(dead_code)]
     fn read_headers(reader: &mut dyn BufRead) -> Option<IndexMap<String, String>> {
         let mut headers = IndexMap::new();
         loop {
@@ -385,6 +384,23 @@ mod tests {
             }
         }
         Some(headers)
+    }
+
+    #[test]
+    fn serialized_response_has_one_computed_content_length() {
+        let mut response = HttpResponse::default();
+        response.headers.insert("Content-Length".into(), "0".into());
+        response
+            .headers
+            .insert("Content-Type".into(), "application/sdp".into());
+        response.body = Some("v=0\r\n".into());
+        let raw = response.marshal();
+        let (block, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(block.matches("Content-Length:").count(), 1);
+        let headers = read_headers(&mut block.as_bytes()).unwrap();
+        assert_eq!(headers["Content-Length"], body.len().to_string());
+        assert_eq!(headers["Content-Type"], "application/sdp");
+        assert!(read_headers(&mut &b"Invalid: \xff"[..]).is_none());
     }
 
     #[test]

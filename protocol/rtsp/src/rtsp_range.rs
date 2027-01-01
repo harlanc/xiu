@@ -101,6 +101,17 @@ mod tests {
     use crate::global_trait::Unmarshal;
 
     #[test]
+    fn parse_bounded_npt_and_missing_separator() {
+        assert!(RtspRange::unmarshal("npt").is_none());
+        let playback = RtspRange::unmarshal("npt=01:02:03.004-02:03:04").unwrap();
+        assert_eq!(playback.begin, 3_723_004);
+        assert_eq!(playback.end, Some(7_384_000));
+        let clock = RtspRange::unmarshal("clock=19700101T000000Z-19700101T000002Z").unwrap();
+        assert_eq!(clock.begin, 0);
+        assert_eq!(clock.end, Some(2));
+    }
+
+    #[test]
     fn test_parse_transport() {
         //a=range:
         //a=range:npt=now-

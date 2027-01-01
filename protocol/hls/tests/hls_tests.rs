@@ -1219,3 +1219,6 @@ async fn llhls_av1_av01_master_codecs_init_and_part_streaming() {
 
     let _ = shutdown_tx.send(true);
 }
+
+#[path = "hls_tests/boundaries.rs"]
+mod boundaries;

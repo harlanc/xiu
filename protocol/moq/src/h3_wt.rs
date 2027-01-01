@@ -2062,3 +2062,6 @@ mod tests {
         buf.extend_from_slice(&h);
     }
 }
+
+#[cfg(test)]
+mod conformance;
