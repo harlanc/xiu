@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.4](https://github.com/harlanc/xiu/compare/xsrt-v0.2.3...xsrt-v0.2.4) - 2027-01-01
+
+### Fixed
+
+- *(srt)* grow sender ring lazily up to flow window and refine README/chart
+- harden coalesced ring reads, GOP eviction, RTSP-UDP, SRT DropReq, and WHIP mux capacity
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- add configurable runtime/merged-write, GOP ring eviction, and SRT/WHEP/MoQ memory tuning
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.2.3](https://github.com/harlanc/xiu/compare/xsrt-v0.2.2...xsrt-v0.2.3) - 2026-12-25
 
 ### Other

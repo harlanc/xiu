@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.4](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.3...xmpegts-v0.3.4) - 2027-01-01
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.3.3](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.2...xmpegts-v0.3.3) - 2026-12-25
 
 ### Other

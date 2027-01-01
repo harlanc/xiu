@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.2...xfmp4-v0.1.3) - 2027-01-01
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+
 ## [0.1.2](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.1...xfmp4-v0.1.2) - 2026-12-25
 
 ### Other
