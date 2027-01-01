@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.2](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.1...xwebrtc-v0.5.2) - 2027-01-01
+
+### Fixed
+
+- harden coalesced ring reads, GOP eviction, RTSP-UDP, SRT DropReq, and WHIP mux capacity
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- add configurable runtime/merged-write, GOP ring eviction, and SRT/WHEP/MoQ memory tuning
+
 ## [0.5.1](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.0...xwebrtc-v0.5.1) - 2026-12-25
 
 ### Other

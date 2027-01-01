@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/harlanc/xiu/compare/xmoq-v0.1.1...xmoq-v0.1.2) - 2027-01-01
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- add configurable runtime/merged-write, GOP ring eviction, and SRT/WHEP/MoQ memory tuning
+
 ## [0.1.1](https://github.com/harlanc/xiu/compare/xmoq-v0.1.0...xmoq-v0.1.1) - 2026-12-25
 
 ### Other

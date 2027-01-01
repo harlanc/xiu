@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.2](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.1...xrtsp-v0.4.2) - 2027-01-01
+
+### Fixed
+
+- harden coalesced ring reads, GOP eviction, RTSP-UDP, SRT DropReq, and WHIP mux capacity
+- *(rtsp)* always announce Opus as opus/48000/2
+- *(rtsp)* do not panic on Transport parameters without a value
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- add configurable runtime/merged-write, GOP ring eviction, and SRT/WHEP/MoQ memory tuning
+- Merge pull request #221 from marco8154/fix-rtsp-opus-sdp
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.4.1](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.0...xrtsp-v0.4.1) - 2026-12-25
 
 ### Other

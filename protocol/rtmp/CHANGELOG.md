@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.8.1](https://github.com/harlanc/xiu/compare/rtmp-v0.8.0...rtmp-v0.8.1) - 2027-01-01
+
+### Other
+
+- add Criterion microbenchmark suites and protocol load probe examples
+- add configurable runtime/merged-write, GOP ring eviction, and SRT/WHEP/MoQ memory tuning
+- Merge pull request #212 from harlanc/refactor
+- *(release)* sync docs, author email, release checklist, and skip redundant release-plz PR
+
 ## [0.8.0](https://github.com/harlanc/xiu/compare/rtmp-v0.7.2...rtmp-v0.8.0) - 2026-12-25
 
 ### Added

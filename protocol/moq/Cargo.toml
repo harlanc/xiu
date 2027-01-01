@@ -1,6 +1,6 @@
 [package]
 name = "xmoq"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure Safe Rust Media over QUIC (moqt-22 + MSF + LOC) protocol library for xiu."
 authors.workspace = true
 repository.workspace = true
