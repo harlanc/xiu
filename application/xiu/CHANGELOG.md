@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.18.2](https://github.com/harlanc/xiu/compare/v0.18.1...v0.18.2) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.18.1](https://github.com/harlanc/xiu/compare/v0.18.0...v0.18.1) - 2027-01-01
 
 ### Fixed

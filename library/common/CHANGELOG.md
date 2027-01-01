@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.2](https://github.com/harlanc/xiu/compare/commonlib-v0.3.1...commonlib-v0.3.2) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.3.1](https://github.com/harlanc/xiu/compare/commonlib-v0.3.0...commonlib-v0.3.1) - 2027-01-01
 
 ### Fixed

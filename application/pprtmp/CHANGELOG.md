@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.2.5](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.4...pprtmp-v0.2.5) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.2.4](https://github.com/harlanc/xiu/compare/pprtmp-v0.2.3...pprtmp-v0.2.4) - 2027-01-01
 
 ### Other

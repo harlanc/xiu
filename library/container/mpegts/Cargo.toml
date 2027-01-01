@@ -1,6 +1,6 @@
 [package]
 name = "xmpegts"
-version = "0.3.4"
+version = "0.3.5"
 description = "mpegts library."
 authors.workspace = true
 repository.workspace = true

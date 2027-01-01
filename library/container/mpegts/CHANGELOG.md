@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.3.5](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.4...xmpegts-v0.3.5) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.3.4](https://github.com/harlanc/xiu/compare/xmpegts-v0.3.3...xmpegts-v0.3.4) - 2027-01-01
 
 ### Other

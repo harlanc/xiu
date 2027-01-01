@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.4.3](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.2...xrtsp-v0.4.3) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.4.2](https://github.com/harlanc/xiu/compare/xrtsp-v0.4.1...xrtsp-v0.4.2) - 2027-01-01
 
 ### Fixed

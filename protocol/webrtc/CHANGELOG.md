@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.5.3](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.2...xwebrtc-v0.5.3) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.5.2](https://github.com/harlanc/xiu/compare/xwebrtc-v0.5.1...xwebrtc-v0.5.2) - 2027-01-01
 
 ### Fixed

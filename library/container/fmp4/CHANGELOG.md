@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.3...xfmp4-v0.1.4) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.1.3](https://github.com/harlanc/xiu/compare/xfmp4-v0.1.2...xfmp4-v0.1.3) - 2027-01-01
 
 ### Other

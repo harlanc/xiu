@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.6.2](https://github.com/harlanc/xiu/compare/httpflv-v0.6.1...httpflv-v0.6.2) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.6.1](https://github.com/harlanc/xiu/compare/httpflv-v0.6.0...httpflv-v0.6.1) - 2027-01-01
 
 ### Other
