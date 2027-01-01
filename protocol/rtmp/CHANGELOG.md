@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] - ReleaseDate
 
+## [0.8.2](https://github.com/harlanc/xiu/compare/rtmp-v0.8.1...rtmp-v0.8.2) - 2027-01-01
+
+### Other
+
+- expand workspace coverage across streaming protocols, media formats and service lifecycle
+
 ## [0.8.1](https://github.com/harlanc/xiu/compare/rtmp-v0.8.0...rtmp-v0.8.1) - 2027-01-01
 
 ### Other
