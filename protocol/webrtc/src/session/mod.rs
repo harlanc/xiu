@@ -587,6 +587,89 @@ async fn serve_get_request(
     }
 }
 
+/// Percent-decode a query key or value. Invalid escape sequences are left as-is.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                (Some(hi), Some(lo)) => Some((hi * 16 + lo) as u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_pairs(query: &str) -> HashMap<String, String> {
+    // Some WHIP clients cannot send a literal '&' in the endpoint URL and
+    // percent-encode the separator instead, e.g. ?app=live%26stream=test.
+    // When there is no literal separator, treat %26 as one so those clients
+    // can still publish. Encoded '&' inside a value keeps working whenever
+    // the query also contains a literal separator.
+    let normalized;
+    let query = if !query.contains('&') && query.to_ascii_lowercase().contains("%26") {
+        normalized = query.replace("%26", "&");
+        &normalized
+    } else {
+        query
+    };
+
+    let mut pairs = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            pairs.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    pairs
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::parse_query_pairs;
+
+    #[test]
+    fn plain_pairs() {
+        let pairs = parse_query_pairs("app=live&stream=test");
+        assert_eq!(pairs.get("app").map(String::as_str), Some("live"));
+        assert_eq!(pairs.get("stream").map(String::as_str), Some("test"));
+    }
+
+    #[test]
+    fn encoded_separator_without_literal_ampersand() {
+        let pairs = parse_query_pairs("app=live%26stream=test");
+        assert_eq!(pairs.get("app").map(String::as_str), Some("live"));
+        assert_eq!(pairs.get("stream").map(String::as_str), Some("test"));
+    }
+
+    #[test]
+    fn encoded_ampersand_inside_value_is_kept() {
+        let pairs = parse_query_pairs("app=live&stream=a%26b");
+        assert_eq!(pairs.get("stream").map(String::as_str), Some("a&b"));
+    }
+
+    #[test]
+    fn percent_decodes_values_and_leaves_invalid_escapes() {
+        let pairs = parse_query_pairs("app=my%20app&stream=100%zz");
+        assert_eq!(pairs.get("app").map(String::as_str), Some("my app"));
+        assert_eq!(pairs.get("stream").map(String::as_str), Some("100%zz"));
+    }
+}
+
 async fn read_http_request(
     read_half: &mut OwnedReadHalf,
     write_half: &mut OwnedWriteHalf,
@@ -678,14 +761,10 @@ async fn read_http_request(
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (target, None),
         };
-        let mut query_pairs = HashMap::new();
-        if let Some(q) = &raw_query {
-            for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    query_pairs.insert(k.to_owned(), v.to_owned());
-                }
-            }
-        }
+        let query_pairs = raw_query
+            .as_deref()
+            .map(parse_query_pairs)
+            .unwrap_or_default();
 
         Ok(ParsedSignalingRequest {
             method,
