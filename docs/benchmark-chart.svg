@@ -1,0 +1,1118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="3388" viewBox="0 0 960 3388" role="img" aria-labelledby="title desc">
+  <title id="title">XIU v0.18.1 vs. SRS 6.0.196 vs. MediaMTX v1.23.0 — Streaming benchmarks</title>
+  <desc id="desc">Average CPU utilization and peak RSS by connection count for live fan-out, and by stream count for concurrent ingest with GOP caching disabled. Bars start at zero and share the labeled scale for each metric within each load group.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #eff5fc; }
+    .title { font-size: 24px; font-weight: 700; }
+    .info { font-size: 13px; fill: #a9b9cb; }
+    .key { font-size: 14px; font-weight: 600; fill: #dae5f1; }
+    .section { font-size: 20px; font-weight: 700; }
+    .index { font-size: 16px; font-weight: 700; fill: #64dced; }
+    .load { font-size: 16px; font-weight: 700; }
+    .profile { font-size: 13px; fill: #aec2d8; }
+    .metric { font-size: 14px; font-weight: 600; fill: #dce7f4; }
+    .protocol { font-size: 14px; font-weight: 600; }
+    .server { font-size: 12.5px; fill: #c2cddb; }
+    .num, .low { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 13px; fill: #c7d3e1; }
+    .low { fill: #fff; font-weight: 700; }
+    .missing { font-size: 13px; font-style: italic; fill: #a3b2c6; }
+    .note { font-size: 12.5px; fill: #c4d2e1; }
+  </style>
+  <rect width="960" height="100%" fill="#0d1117" rx="12"/>
+  <text class="title" x="24" y="38">XIU v0.18.1 vs. SRS 6.0.196 vs. MediaMTX v1.23.0</text>
+  <text class="info" x="24" y="63">Dual-host benchmark  ·  8 vCPU / 16 GiB per host  ·  Ubuntu 22.04  ·  35–40 s steady state  ·  100% CPU = 1 vCPU</text>
+  <text class="info" x="24" y="86">Lower is better. Scales are shared within each load group. Bold values mark the lowest CPU and RSS for each protocol.</text>
+  <text class="info" x="24" y="108">XIU (current): single-thread Tokio runtime (lowest CPU on single-core loads)  ·  XIU (multi, 8T): default 8-thread Tokio runtime (scales across cores).</text>
+  <path d="M24 127H936" stroke="#2a3543"/>
+  <g id="egress" transform="translate(0 22)">
+    <text class="index" x="24" y="140">01</text>
+    <text class="section" x="59" y="140">1-to-N Live Fan-Out (Egress)</text>
+    <rect x="25" y="160" width="11" height="11" rx="2.5" fill="#22d3ee"/>
+    <text class="key" x="44" y="170">XIU (current)</text>
+    <rect x="186" y="160" width="11" height="11" rx="2.5" fill="#818cf8"/>
+    <text class="key" x="205" y="170">XIU (multi, 8T)</text>
+    <rect x="365" y="160" width="11" height="11" rx="2.5" fill="#f59e0b"/>
+    <text class="key" x="384" y="170">SRS 6.0.196</text>
+    <rect x="504" y="160" width="11" height="11" rx="2.5" fill="#fb7185"/>
+    <text class="key" x="523" y="170">MediaMTX v1.23.0</text>
+    <g transform="translate(22 190)" aria-label="100 Conns">
+      <rect width="916" height="628" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">100 Conns</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–50%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–1,000 MB</text>
+      <g transform="translate(0 40)" aria-label="HTTP-FLV">
+        <text class="protocol" x="17" y="47">HTTP-FLV</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="4.91" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">1.09%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="6.55" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">29.1</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="10.04" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">2.23%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="6.3" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">28.0</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="5" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">1.11%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="6.97" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">31.0</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">unsupported</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="RTMP">
+        <text class="protocol" x="17" y="47">RTMP</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="5.13" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">1.14%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="6.97" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">31.0</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="10.53" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">2.34%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="6.53" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">29.0</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="4.1" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">0.91%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="7.22" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">32.1</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="68.76" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">15.28%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="14.06" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">62.5</text>
+      </g>
+      <path d="M17 208H899" stroke="#2a3543"/>
+      <g transform="translate(0 208)" aria-label="RTSP (TCP)">
+        <text class="protocol" x="17" y="47">RTSP (TCP)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="5.67" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">1.26%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="7.38" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">32.8</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="12.46" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">2.77%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="7.06" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">31.4</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="76.36" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">16.97%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="14.09" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">62.6</text>
+      </g>
+      <path d="M17 292H899" stroke="#2a3543"/>
+      <g transform="translate(0 292)" aria-label="SRT">
+        <text class="protocol" x="17" y="47">SRT</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="32.72" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">7.27%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="9.52" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">42.3</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="69.3" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">15.40%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="9.18" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">40.8</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="71.73" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">15.94%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="23.92" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">106.3</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="181.62" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">40.36%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="17.1" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">76.0</text>
+      </g>
+      <path d="M17 376H899" stroke="#2a3543"/>
+      <g transform="translate(0 376)" aria-label="WebRTC (WHEP)">
+        <text class="protocol" x="17" y="47">WebRTC (WHEP)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="35.28" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">7.84%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="17.21" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">76.5</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="66.47" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">14.77%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="17.46" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">77.6</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="31.05" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">6.90%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="18.2" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">80.9</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="92.79" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">20.62%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="108.9" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">484.0</text>
+      </g>
+      <path d="M17 460H899" stroke="#2a3543"/>
+      <g transform="translate(0 460)" aria-label="MoQ (Raw QUIC)">
+        <text class="protocol" x="17" y="47">MoQ (Raw QUIC)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="40.81" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">9.07%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="10.35" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">46.0</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="86.62" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">19.25%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="10.55" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">46.9</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">draft mismatch</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 544H899" stroke="#2a3543"/>
+      <g transform="translate(0 544)" aria-label="MoQ-WT (H3)">
+        <text class="protocol" x="17" y="47">MoQ-WT (H3)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="40.95" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">9.10%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="10.51" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">46.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="87.3" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">19.40%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="10.53" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">46.8</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">draft mismatch</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+    </g>
+    <g transform="translate(22 832)" aria-label="300 Conns">
+      <rect width="916" height="208" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">300 Conns</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–75%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–1,000 MB</text>
+      <g transform="translate(0 40)" aria-label="MoQ (Raw QUIC)">
+        <text class="protocol" x="17" y="47">MoQ (Raw QUIC)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="82.29" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">27.43%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="17.26" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">76.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="170.46" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">56.82%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="17.17" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">76.3</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">draft mismatch</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="MoQ-WT (H3)">
+        <text class="protocol" x="17" y="47">MoQ-WT (H3)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="81.6" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">27.20%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="17.46" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">77.6</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="170.82" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">56.94%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="17.55" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">78.0</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">draft mismatch</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+    </g>
+    <g transform="translate(22 1054)" aria-label="500 Conns">
+      <rect width="916" height="490" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">500 Conns</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–250%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–2,200 MB</text>
+      <g transform="translate(0 40)" aria-label="HTTP-FLV">
+        <text class="protocol" x="17" y="47">HTTP-FLV</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="4.19" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">4.65%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="3.39" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">33.1</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="8.47" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">9.41%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="3.29" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">32.2</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="4.1" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">4.56%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="4.97" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">48.6</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">unsupported</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="RTMP">
+        <text class="protocol" x="17" y="47">RTMP</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="4.46" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">4.96%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="4.2" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">41.1</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="9.44" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">10.49%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="4.05" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">39.6</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="3.23" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">3.59%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="5.43" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">53.1</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="62.98" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">69.98%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="13.75" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">134.4</text>
+      </g>
+      <path d="M17 208H899" stroke="#2a3543"/>
+      <g transform="translate(0 208)" aria-label="RTSP (TCP)">
+        <text class="protocol" x="17" y="47">RTSP (TCP)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="5.21" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">5.79%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="4.78" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">46.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="11.06" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">12.29%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="4.64" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">45.4</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="94.27" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">104.74%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="12.31" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">120.4</text>
+      </g>
+      <path d="M17 292H899" stroke="#2a3543"/>
+      <g transform="translate(0 292)" aria-label="SRT">
+        <text class="protocol" x="17" y="47">SRT</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="30.34" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">33.71%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="11.64" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">113.8</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="59.36" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">65.96%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="11.87" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">116.1</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="77.68" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">86.31%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="43.78" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">428.1</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="170.84" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">189.82%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="18.25" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">178.4</text>
+      </g>
+      <path d="M17 376H899" stroke="#2a3543"/>
+      <g transform="translate(0 376)" aria-label="WebRTC (WHEP)">
+        <text class="protocol" x="17" y="47">WebRTC (WHEP)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="36.95" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">41.06%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="30.24" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">295.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="60.3" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">67.00%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="30.77" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">300.9</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="31.74" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">35.27%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="29.76" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="898" y="55" text-anchor="end">291.0</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="92.79" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">103.10%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="223.5" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">2,185.3</text>
+        <text class="note" x="17" y="99">Throughput</text>
+        <rect x="159" y="91" width="7" height="7" rx="1.5" fill="#22d3ee"/>
+        <text class="note" x="173" y="99">XIU current · 598 Mbps</text>
+        <rect x="347" y="91" width="7" height="7" rx="1.5" fill="#818cf8"/>
+        <text class="note" x="361" y="99">XIU multi · 598 Mbps</text>
+        <rect x="535" y="91" width="7" height="7" rx="1.5" fill="#f59e0b"/>
+        <text class="note" x="549" y="99">SRS · 573 Mbps</text>
+        <rect x="723" y="91" width="7" height="7" rx="1.5" fill="#fb7185"/>
+        <text class="note" x="737" y="99">MediaMTX · 586 Mbps</text>
+      </g>
+    </g>
+    <g transform="translate(22 1558)" aria-label="1,000 Conns">
+      <rect width="916" height="208" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">1,000 Conns</text>
+      <text class="profile" x="155" y="25">L1  ·  360p / 500 kbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–100%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–450 MB</text>
+      <g transform="translate(0 40)" aria-label="HTTP-FLV">
+        <text class="protocol" x="17" y="47">HTTP-FLV</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="15.32" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">6.81%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="13.35" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">26.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="32.02" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">14.23%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="12.6" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">25.2</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="13.41" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">5.96%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="34.9" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">69.8</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">unsupported</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="RTMP">
+        <text class="protocol" x="17" y="47">RTMP</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="15.39" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">6.84%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="20.8" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">41.6</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="36.45" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">16.20%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="19.6" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">39.2</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="10.26" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">4.56%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="39.65" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">79.3</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="167.53" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">74.46%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="93.4" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">186.8</text>
+      </g>
+    </g>
+    <g transform="translate(22 1780)" aria-label="2,000 Conns">
+      <rect width="916" height="238" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">2,000 Conns</text>
+      <text class="profile" x="155" y="25">L1  ·  360p / 500 kbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–225%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–500 MB</text>
+      <g transform="translate(0 40)" aria-label="HTTP-FLV">
+        <text class="protocol" x="17" y="47">HTTP-FLV</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="13.36" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">13.36%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="16.38" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">36.4</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="28.04" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">28.04%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="15.66" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">34.8</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="12.08" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">12.08%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="51.03" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">113.4</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">unsupported</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="RTMP">
+        <text class="protocol" x="17" y="47">RTMP</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="13.81" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="583" y="19" text-anchor="end">13.81%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="30.06" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">66.8</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="33.47" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">33.47%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="29.16" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">64.8</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="9.4" height="8" rx="2" fill="#f59e0b"/>
+        <text class="low" x="583" y="55" text-anchor="end">9.40%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="58.68" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">130.4</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="150.98" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">150.98%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="146.47" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">325.5</text>
+        <rect x="159" y="91" width="7" height="7" rx="1.5" fill="#fb7185"/>
+        <text class="note" x="173" y="99">MediaMTX recorded 829 TCP retransmissions.</text>
+      </g>
+    </g>
+  </g>
+  <g id="ingest" transform="translate(0 22)">
+    <text class="index" x="24" y="2067">02</text>
+    <text class="section" x="59" y="2067">Multi-Stream Concurrent Ingest</text>
+    <text class="info" x="934" y="2066" text-anchor="end">GOP cache off for all protocols  ·  HLS off for RTMP</text>
+    <rect x="25" y="2087" width="11" height="11" rx="2.5" fill="#22d3ee"/>
+    <text class="key" x="44" y="2097">XIU (current)</text>
+    <rect x="186" y="2087" width="11" height="11" rx="2.5" fill="#818cf8"/>
+    <text class="key" x="205" y="2097">XIU (multi, 8T)</text>
+    <rect x="365" y="2087" width="11" height="11" rx="2.5" fill="#f59e0b"/>
+    <text class="key" x="384" y="2097">SRS 6.0.196</text>
+    <rect x="504" y="2087" width="11" height="11" rx="2.5" fill="#fb7185"/>
+    <text class="key" x="523" y="2097">MediaMTX v1.23.0</text>
+    <g transform="translate(22 2117)" aria-label="50 Streams">
+      <rect width="916" height="292" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">50 Streams</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–25%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–150 MB</text>
+      <g transform="translate(0 40)" aria-label="WebRTC (WHIP)">
+        <text class="protocol" x="17" y="38">WebRTC (WHIP)</text>
+        <text class="info" x="17" y="58">60 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="39.24" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">4.36%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="46.35" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">30.9</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="59.31" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">6.59%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="44.7" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">29.8</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="43.65" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">4.85%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="199.8" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">133.2</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="143.37" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">15.93%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="155.1" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">103.4</text>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="RTSP (TCP)">
+        <text class="protocol" x="17" y="38">RTSP (TCP)</text>
+        <text class="info" x="17" y="58">110 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="21.33" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">2.37%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="30.3" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">20.2</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="23.31" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">2.59%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="27.15" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">18.1</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="96.66" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">10.74%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="86.7" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">57.8</text>
+      </g>
+      <path d="M17 208H899" stroke="#2a3543"/>
+      <g transform="translate(0 208)" aria-label="MoQ (Raw QUIC)">
+        <text class="protocol" x="17" y="38">MoQ (Raw QUIC)</text>
+        <text class="info" x="17" y="58">110 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="16.74" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">1.86%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="36.45" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">24.3</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="37.71" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">4.19%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="33.45" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">22.3</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <text class="missing" x="287" y="73">draft mismatch</text>
+        <path d="M406 69H898" stroke="#27313e"/>
+      </g>
+    </g>
+    <g transform="translate(22 2423)" aria-label="100 Streams">
+      <rect width="916" height="292" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">100 Streams</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–75%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–550 MB</text>
+      <g transform="translate(0 40)" aria-label="RTMP">
+        <text class="protocol" x="17" y="38">RTMP</text>
+        <text class="info" x="17" y="58">219 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="8.64" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">2.88%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="9.65" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">23.6</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="9.15" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">3.05%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="8.59" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">21.0</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="10.86" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">3.62%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="50.11" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">122.5</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="41.34" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">13.78%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="40.75" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">99.6</text>
+      </g>
+      <path d="M17 124H899" stroke="#2a3543"/>
+      <g transform="translate(0 124)" aria-label="SRT">
+        <text class="protocol" x="17" y="38">SRT</text>
+        <text class="info" x="17" y="58">230 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="34.92" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">11.64%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="31.79" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">77.7</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="59.61" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">19.87%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="31.99" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">78.2</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="49.26" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">16.42%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="44.8" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">109.5</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="170.82" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">56.94%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="39.11" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">95.6</text>
+      </g>
+      <path d="M17 208H899" stroke="#2a3543"/>
+      <g transform="translate(0 208)" aria-label="RTSP (TCP)">
+        <text class="protocol" x="17" y="38">RTSP (TCP)</text>
+        <text class="info" x="17" y="58">220 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="13.95" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">4.65%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="10.96" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">26.8</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="15.48" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">5.16%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="10.02" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">24.5</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <text class="missing" x="287" y="55">unsupported</text>
+        <path d="M406 51H898" stroke="#27313e"/>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="66.3" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">22.10%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="27.7" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">67.7</text>
+      </g>
+    </g>
+    <g transform="translate(22 2729)" aria-label="200 Streams">
+      <rect width="916" height="154" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">200 Streams</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–80%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–500 MB</text>
+      <g transform="translate(0 40)" aria-label="WebRTC (WHIP)">
+        <text class="protocol" x="17" y="47">WebRTC (WHIP)</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="46.74" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">16.62%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="34.56" height="8" rx="2" fill="#22d3ee"/>
+        <text class="num" x="898" y="19" text-anchor="end">76.8</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="84.43" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">30.02%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="34.42" height="8" rx="2" fill="#818cf8"/>
+        <text class="low" x="898" y="37" text-anchor="end">76.5</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="51.55" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">18.33%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="205.11" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">455.8</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="165.04" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">58.68%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="115.65" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">257.0</text>
+        <text class="note" x="17" y="99">Throughput</text>
+        <rect x="159" y="91" width="7" height="7" rx="1.5" fill="#22d3ee"/>
+        <text class="note" x="173" y="99">XIU current · 244 Mbps</text>
+        <rect x="347" y="91" width="7" height="7" rx="1.5" fill="#818cf8"/>
+        <text class="note" x="361" y="99">XIU multi · 244 Mbps</text>
+        <rect x="535" y="91" width="7" height="7" rx="1.5" fill="#f59e0b"/>
+        <text class="note" x="549" y="99">SRS · 242 Mbps</text>
+        <rect x="723" y="91" width="7" height="7" rx="1.5" fill="#fb7185"/>
+        <text class="note" x="737" y="99">MediaMTX · 244 Mbps</text>
+      </g>
+    </g>
+    <g transform="translate(22 2897)" aria-label="500 Streams">
+      <rect width="916" height="124" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">500 Streams</text>
+      <text class="profile" x="155" y="25">L2  ·  720p / 2 Mbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–90%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–550 MB</text>
+      <g transform="translate(0 40)" aria-label="RTMP">
+        <text class="protocol" x="17" y="38">RTMP</text>
+        <text class="info" x="17" y="58">1.09 Gbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="35.88" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">14.35%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="25.9" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">63.3</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="38.73" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">15.49%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="25.98" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">63.5</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="52.02" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">20.81%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="208.64" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">510.0</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="170.47" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">68.19%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="81.94" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">200.3</text>
+      </g>
+    </g>
+    <g transform="translate(22 3035)" aria-label="1,000 Streams">
+      <rect width="916" height="124" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">1,000 Streams</text>
+      <text class="profile" x="155" y="25">L1  ·  360p / 500 kbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–80%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–1,100 MB</text>
+      <g transform="translate(0 40)" aria-label="RTMP">
+        <text class="protocol" x="17" y="38">RTMP</text>
+        <text class="info" x="17" y="58">596 Mbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="38.53" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">13.70%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="23.15" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">113.2</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="48.35" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">17.19%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="24.26" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">118.6</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="84.4" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">30.01%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="201.66" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">985.9</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="173.11" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">61.55%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="55.92" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">273.4</text>
+      </g>
+    </g>
+    <g transform="translate(22 3173)" aria-label="2,000 Streams">
+      <rect width="916" height="124" rx="9" fill="#161d27" stroke="#2d3949"/>
+      <path d="M0 9Q0 0 9 0H907Q916 0 916 9V40H0Z" fill="#202c3b"/>
+      <text class="load" x="17" y="26">2,000 Streams</text>
+      <text class="profile" x="155" y="25">L1  ·  360p / 500 kbps</text>
+      <text class="metric" x="323" y="25">Average CPU</text>
+      <text class="profile" x="440" y="25">0–175%</text>
+      <text class="metric" x="631" y="25">Peak RSS</text>
+      <text class="profile" x="725" y="25">0–2,100 MB</text>
+      <g transform="translate(0 40)" aria-label="RTMP">
+        <text class="protocol" x="17" y="38">RTMP</text>
+        <text class="info" x="17" y="58">1.19 Gbps</text>
+        <rect x="159" y="12" width="6" height="6" rx="1.5" fill="#22d3ee"/>
+        <text class="server" x="172" y="19">XIU current</text>
+        <rect x="287" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="11" width="34.28" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="583" y="19" text-anchor="end">26.66%</text>
+        <rect x="602" y="11" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="11" width="22.82" height="8" rx="2" fill="#22d3ee"/>
+        <text class="low" x="898" y="19" text-anchor="end">213.0</text>
+        <rect x="159" y="30" width="6" height="6" rx="1.5" fill="#818cf8"/>
+        <text class="server" x="172" y="37">XIU multi 8T</text>
+        <rect x="287" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="29" width="43.25" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="583" y="37" text-anchor="end">33.64%</text>
+        <rect x="602" y="29" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="29" width="23.81" height="8" rx="2" fill="#818cf8"/>
+        <text class="num" x="898" y="37" text-anchor="end">222.2</text>
+        <rect x="159" y="48" width="6" height="6" rx="1.5" fill="#f59e0b"/>
+        <text class="server" x="172" y="55">SRS</text>
+        <rect x="287" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="47" width="76.67" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="583" y="55" text-anchor="end">59.63%</text>
+        <rect x="602" y="47" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="47" width="208" height="8" rx="2" fill="#f59e0b"/>
+        <text class="num" x="898" y="55" text-anchor="end">1,941.3</text>
+        <rect x="159" y="66" width="6" height="6" rx="1.5" fill="#fb7185"/>
+        <text class="server" x="172" y="73">MediaMTX</text>
+        <rect x="287" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="287" y="65" width="165.07" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="583" y="73" text-anchor="end">128.39%</text>
+        <rect x="602" y="65" width="225" height="8" rx="2" fill="#253140"/>
+        <rect x="602" y="65" width="53.08" height="8" rx="2" fill="#fb7185"/>
+        <text class="num" x="898" y="73" text-anchor="end">495.4</text>
+      </g>
+    </g>
+  </g>
+  <text class="info" x="24" y="3345">L2  ·  720p H.264 at 2 Mbps + AAC at 128 kbps      /      L1  ·  360p H.264 at 500 kbps + AAC at 64 kbps</text>
+  <text class="info" x="24" y="3367">Full report  ·  openmedia.rs/docs/benchmarks</text>
+</svg>

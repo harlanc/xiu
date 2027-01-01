@@ -14,7 +14,9 @@
 use std::env;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use xiu_codec::aac::{aac_lc_audio_specific_config, adts_frame};
@@ -39,6 +41,8 @@ struct ProbeArgs {
     pace_ms: u64,
     duration_ms: Option<u64>,
     min_es_frames: Option<usize>,
+    conns: usize,
+    ramp_ms: u64,
 }
 
 fn print_usage() {
@@ -56,7 +60,9 @@ fn print_usage() {
          \x20 --frames <n>                Synthetic video frame count (default: 50)\n\
          \x20 --pace-ms <ms>              Inter-frame pacing in ms for synthetic/file input (default: 10)\n\
          \x20 --duration-ms <ms>          Max play duration before clean exit\n\
-         \x20 --min-es-frames <n>         Exit play cleanly once >= n demuxed ES packets arrive"
+         \x20 --min-es-frames <n>         Exit play cleanly once >= n demuxed ES packets arrive\n\
+         \x20 --conns <n>                 Concurrent play clients in one process (default: 1)\n\
+         \x20 --ramp-ms <ms>              Pacing delay between concurrent play clients (default: 5)"
     );
 }
 
@@ -73,6 +79,8 @@ fn parse_args() -> Result<ProbeArgs, String> {
     let mut pace_ms: u64 = 10;
     let mut duration_ms: Option<u64> = None;
     let mut min_es_frames: Option<usize> = None;
+    let mut conns: usize = 1;
+    let mut ramp_ms: u64 = 5;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -148,6 +156,21 @@ fn parse_args() -> Result<ProbeArgs, String> {
                         .map_err(|e| format!("invalid --min-es-frames '{val}': {e}"))?,
                 );
             }
+            "--conns" => {
+                let val = args.next().ok_or("missing value for --conns")?;
+                conns = val
+                    .parse()
+                    .map_err(|e| format!("invalid --conns '{val}': {e}"))?;
+                if conns == 0 {
+                    return Err("--conns must be >= 1".to_string());
+                }
+            }
+            "--ramp-ms" => {
+                let val = args.next().ok_or("missing value for --ramp-ms")?;
+                ramp_ms = val
+                    .parse()
+                    .map_err(|e| format!("invalid --ramp-ms '{val}': {e}"))?;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -171,6 +194,8 @@ fn parse_args() -> Result<ProbeArgs, String> {
         pace_ms,
         duration_ms,
         min_es_frames,
+        conns,
+        ramp_ms,
     })
 }
 
@@ -454,6 +479,107 @@ async fn run_play(args: ProbeArgs, mut conn: SrtConnection) -> Result<(), SrtErr
     Ok(())
 }
 
+fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((p / 100.0) * (sorted.len().saturating_sub(1) as f64)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+async fn wait_load_duration(duration_ms: Option<u64>) {
+    let ms = duration_ms.unwrap_or(60_000);
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+async fn run_play_load(args: ProbeArgs) -> Result<(), SrtError> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let connected = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let ttff_samples = Arc::new(std::sync::Mutex::new(Vec::<f64>::with_capacity(args.conns)));
+
+    let mut handles = Vec::with_capacity(args.conns);
+    for _ in 0..args.conns {
+        let addr = args.addr;
+        let latency_ms = args.latency_ms;
+        let sid = args.stream_id.clone();
+        let passphrase = args.passphrase.clone();
+        let mut rx_stop = stop_rx.clone();
+        let connected = Arc::clone(&connected);
+        let failed = Arc::clone(&failed);
+        let total_bytes = Arc::clone(&total_bytes);
+        let ttff_samples = Arc::clone(&ttff_samples);
+
+        handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let mut conn =
+                match SrtConnection::connect(addr, latency_ms, Some(sid), passphrase).await {
+                    Ok(c) => c,
+                    Err(_) => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                };
+            connected.fetch_add(1, Ordering::Relaxed);
+            let mut got_first = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx_stop.changed() => {
+                        if *rx_stop.borrow() {
+                            break;
+                        }
+                    }
+                    item = conn.recv_data() => {
+                        let Some((_ts_us, chunk)) = item else {
+                            break;
+                        };
+                        if !got_first {
+                            got_first = true;
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if let Ok(mut guard) = ttff_samples.lock() {
+                                guard.push(ms);
+                            }
+                        }
+                        total_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+            conn.close().await;
+        }));
+
+        if args.ramp_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(args.ramp_ms)).await;
+        }
+    }
+
+    wait_load_duration(args.duration_ms).await;
+    let _ = stop_tx.send(true);
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+
+    let mut ttff = ttff_samples.lock().unwrap().clone();
+    ttff.sort_by(|a, b| a.total_cmp(b));
+    let conn_ok = connected.load(Ordering::Relaxed);
+    let conn_fail = failed.load(Ordering::Relaxed);
+    let mb = total_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    println!(
+        "SRT_LOAD_SUMMARY conns={} connected={} failed={} ttff_samples={} ttff_p50_ms={:.2} ttff_p95_ms={:.2} ttff_p99_ms={:.2} total_mb={:.2}",
+        args.conns,
+        conn_ok,
+        conn_fail,
+        ttff.len(),
+        percentile_f64(&ttff, 50.0),
+        percentile_f64(&ttff, 95.0),
+        percentile_f64(&ttff, 99.0),
+        mb
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
@@ -464,6 +590,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    if matches!(args.mode, SrtStreamMode::Play) && args.conns > 1 {
+        if let Err(err) = run_play_load(args).await {
+            eprintln!("srt_probe load error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let conn = match SrtConnection::connect(
         args.addr,

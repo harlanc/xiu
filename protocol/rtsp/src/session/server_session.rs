@@ -610,10 +610,19 @@ impl RtspServerSession {
         let mut origin_us: Option<i64> = None;
         let mut tcp_queue = VectoredPacketQueue::new();
         let mut pieces: SmallVec<[RtpPiece; 16]> = SmallVec::new();
+        let has_udp_track = self
+            .tracks
+            .values()
+            .any(|t| t.is_setup && t.transport.protocol_type == ProtocolType::UDP);
+        let mw_window = if has_udp_track {
+            Duration::ZERO
+        } else {
+            xiu_core::ring::default_merged_write_window()
+        };
 
         loop {
             tokio::select! {
-                batch = reader.next_batch(32) => {
+                batch = reader.next_batch_coalesced(32, mw_window, 32 * 1024) => {
                     match batch {
                         ReadBatch::Closed => return Ok(()),
                         ReadBatch::TracksUpdated(snap) => {

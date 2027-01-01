@@ -32,3 +32,10 @@ commonlib = { workspace = true }
 xflv = { workspace = true }
 xiu-codec = { workspace = true }
 xiu-core = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "rtmp_chunk"
+harness = false

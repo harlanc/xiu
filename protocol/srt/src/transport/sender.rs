@@ -27,6 +27,7 @@ struct SentEntry {
 pub struct LiveSender {
     peer_sockid: u32,
     capacity: usize,
+    max_capacity: usize,
     mask: usize,
     slots: Box<[Option<SentEntry>]>,
     max_payload_size: usize,
@@ -43,9 +44,19 @@ pub struct LiveSender {
 
 impl LiveSender {
     pub fn new(session: &NegotiatedSession) -> Self {
-        let cap = (session.max_flow_window as usize)
+        // Honor the full negotiated flow window as `max_capacity`, but start with a compact
+        // ring so high-concurrency live fan-out does not pre-allocate 8192+ empty slots per
+        // subscriber (~1 MB/conn). Bursts (e.g., cached GOPs or large `send_data` payloads)
+        // lazily double the ring up to `max_capacity` without dropping unexpired packets.
+        let max_capacity = (session.max_flow_window as usize)
             .clamp(64, 32_768)
             .next_power_of_two();
+        let initial_cap = if session.send_latency_ms <= 250 {
+            1024
+        } else {
+            4096
+        };
+        let cap = max_capacity.min(initial_cap);
         let slots = (0..cap)
             .map(|_| None)
             .collect::<Vec<_>>()
@@ -58,6 +69,7 @@ impl LiveSender {
         Self {
             peer_sockid: session.peer_socket_id,
             capacity: cap,
+            max_capacity,
             mask: cap - 1,
             slots,
             max_payload_size: session.max_ts_payload_size.max(188),
@@ -125,7 +137,11 @@ impl LiveSender {
             offset = end;
 
             if self.in_flight() >= self.capacity {
-                self.evict_expired(now, ts_us, true, out_ctrl);
+                if self.capacity < self.max_capacity {
+                    self.grow_ring();
+                } else {
+                    self.evict_expired(now, ts_us, true, out_ctrl);
+                }
             }
 
             let seq = self.next_seq.increment();
@@ -331,5 +347,112 @@ impl LiveSender {
                 },
             });
         }
+    }
+
+    fn grow_ring(&mut self) {
+        let new_cap = (self.capacity * 2).min(self.max_capacity);
+        debug_assert!(new_cap.is_power_of_two() && new_cap > self.capacity);
+        let new_mask = new_cap - 1;
+        let mut new_slots = (0..new_cap)
+            .map(|_| None)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let mut seq = self.oldest_unacked_seq;
+        while seq.offset_from(self.next_seq) < 0 {
+            let old_idx = self.slot_index(seq);
+            if let Some(entry) = self.slots[old_idx].take() {
+                let new_idx = (entry.pkt.seq_number.as_raw() as usize) & new_mask;
+                new_slots[new_idx] = Some(entry);
+            }
+            seq += 1;
+        }
+        self.slots = new_slots;
+        self.capacity = new_cap;
+        self.mask = new_mask;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn make_session(max_flow_window: u32, send_latency_ms: u16) -> NegotiatedSession {
+        NegotiatedSession {
+            local_socket_id: 1,
+            peer_socket_id: 2,
+            peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000),
+            init_send_seq: SeqNumber::new(100).unwrap(),
+            init_recv_seq: SeqNumber::new(200).unwrap(),
+            max_packet_size: 1500,
+            max_flow_window,
+            max_ts_payload_size: 1316,
+            recv_latency_ms: send_latency_ms,
+            send_latency_ms,
+            peer_flags: SrtShakeFlags::REXMITFLG,
+            raw_stream_id: None,
+            stream_id: None,
+            crypto: None,
+        }
+    }
+
+    #[test]
+    fn sender_grows_lazily_up_to_negotiated_flow_window_without_dropping_unexpired() {
+        let session = make_session(8192, 120);
+        let mut sender = LiveSender::new(&session);
+        assert_eq!(sender.capacity, 1024);
+        assert_eq!(sender.max_capacity, 8192);
+
+        let now = Instant::now();
+        let payload = Bytes::from(vec![0xAB; 1025 * 1316]);
+        let mut out_data = Vec::new();
+        let mut out_ctrl = Vec::new();
+
+        sender
+            .send_payload(now, 1_000, payload, &session, &mut out_data, &mut out_ctrl)
+            .expect("send_payload must succeed");
+
+        assert_eq!(out_data.len(), 1025);
+        assert!(out_ctrl.is_empty(), "must not emit premature DropReq");
+        assert_eq!(sender.dropped_packets(), 0);
+        assert_eq!(sender.in_flight(), 1025);
+        assert_eq!(sender.capacity, 2048);
+
+        // Verify packet 1 (seq 100) is still retained and retransmittable via NAK
+        let mut rexmit_data = Vec::new();
+        let mut rexmit_ctrl = Vec::new();
+        sender.on_nak(
+            2_000,
+            &[LossRange {
+                first: SeqNumber::new(100).unwrap(),
+                last: SeqNumber::new(100).unwrap(),
+            }],
+            &mut rexmit_data,
+            &mut rexmit_ctrl,
+        );
+        assert_eq!(rexmit_data.len(), 1);
+        assert!(rexmit_ctrl.is_empty());
+    }
+
+    #[test]
+    fn sender_evicts_only_after_reaching_negotiated_max_flow_window() {
+        let session = make_session(64, 120);
+        let mut sender = LiveSender::new(&session);
+        assert_eq!(sender.capacity, 64);
+        assert_eq!(sender.max_capacity, 64);
+
+        let now = Instant::now();
+        let payload = Bytes::from(vec![0xCD; 65 * 1316]);
+        let mut out_data = Vec::new();
+        let mut out_ctrl = Vec::new();
+
+        sender
+            .send_payload(now, 1_000, payload, &session, &mut out_data, &mut out_ctrl)
+            .expect("send_payload must succeed");
+
+        assert_eq!(out_data.len(), 65);
+        assert_eq!(sender.dropped_packets(), 1);
+        assert_eq!(sender.in_flight(), 64);
+        assert_eq!(out_ctrl.len(), 1);
     }
 }

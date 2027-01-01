@@ -39,4 +39,9 @@ xrtp = { workspace = true }
 
 [dev-dependencies]
 audiopus = { workspace = true }
+criterion = { workspace = true }
 fdk-aac = { workspace = true }
+
+[[bench]]
+name = "rtp_packetize"
+harness = false

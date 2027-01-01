@@ -12,7 +12,7 @@ use xiu_core::io::VectoredPacketQueue;
 use xiu_core::media::{
     AudioCodecConfig, FramePayload, MediaFrame, Rational, VideoCodecConfig,
 };
-use xiu_core::ring::{ReadBatch, RingReader, TrackCatalog};
+use xiu_core::ring::{default_merged_write_window, ReadBatch, RingReader, TrackCatalog};
 
 use crate::errors::HttpFlvError;
 
@@ -56,6 +56,7 @@ pub async fn stream_flv_session_with_pref(
     let mut catalog = Arc::new(TrackCatalog::default());
     let mut header_sent = false;
     let mut eof_probe = [0u8; 64];
+    let mw_window = default_merged_write_window();
 
     loop {
         tokio::select! {
@@ -66,7 +67,7 @@ pub async fn stream_flv_session_with_pref(
                     Ok(_) => {}
                 }
             }
-            batch = reader.next_batch(32) => {
+            batch = reader.next_batch_coalesced(32, mw_window, 32 * 1024) => {
                 match batch {
                     ReadBatch::TracksUpdated(new_cat) => {
                         if !header_sent {

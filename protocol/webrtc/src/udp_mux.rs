@@ -29,7 +29,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 use tracing::Instrument;
 
-const SESSION_CHANNEL_CAPACITY: usize = 512;
+pub const SESSION_CHANNEL_CAPACITY: usize = 128;
+pub const INGEST_SESSION_CHANNEL_CAPACITY: usize = 512;
 const MAX_STUN_CHECKS_PER_SEC: u32 = 512;
 const MAX_LEARNED_ADDRS_PER_SESSION: usize = 16;
 const RECV_SLAB_CAPACITY: usize = 64 * 1024;
@@ -179,6 +180,16 @@ impl UdpMuxRouter {
         pwd: String,
         candidates: SmallVec<[SocketAddr; 4]>,
     ) -> io::Result<(SessionMuxHandle, mpsc::Receiver<InboundDatagram>)> {
+        self.register_session_with_capacity(ufrag, pwd, candidates, SESSION_CHANNEL_CAPACITY)
+    }
+
+    pub fn register_session_with_capacity(
+        self: &Arc<Self>,
+        ufrag: String,
+        pwd: String,
+        candidates: SmallVec<[SocketAddr; 4]>,
+        channel_capacity: usize,
+    ) -> io::Result<(SessionMuxHandle, mpsc::Receiver<InboundDatagram>)> {
         validate_ufrag(&ufrag)?;
         if candidates.is_empty() {
             return Err(io::Error::new(
@@ -200,7 +211,7 @@ impl UdpMuxRouter {
         }
 
         let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel(channel_capacity.max(16));
         let entry = Arc::new(MuxSessionEntry {
             ufrag: ufrag.clone(),
             pwd,

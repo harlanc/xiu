@@ -1,5 +1,11 @@
 # xiu v2 configuration (StreamKey = "<app>/<stream>")
 
+[runtime]
+mode = "multi"           # "multi" (default, multi-thread Tokio) | "current" (single-thread Tokio, lowest CPU under single-core load)
+# worker_threads = 4     # Optional worker thread count when mode = "multi" (defaults to CPU core count)
+merged_write_ms = 100    # TCP egress (HTTP-FLV/RTMP/RTSP) steady-state coalescing window in ms (0 disables)
+gop_cache = true         # Retain recent GOPs when no readers are attached (false = 0-GOP cache, lowest idle RSS)
+
 [rtmp]
 enabled = true
 bind = "0.0.0.0"

@@ -370,8 +370,10 @@ async fn run_connection_driver(
 ) {
     let peer_addr = session.peer_addr;
     let peer_sockid = session.peer_socket_id;
-    let mut receiver = LiveReceiver::new(start_time, &session);
-    let mut sender = LiveSender::new(&session);
+    // Lazily allocate receiver/sender rings so unidirectional subscribers do not
+    // pay for an unused 8192-slot receive reorder buffer (and vice versa).
+    let mut receiver: Option<LiveReceiver> = None;
+    let mut sender: Option<LiveSender> = None;
 
     let mut last_peer_activity = start_time;
     let mut last_pkt_sent = start_time;
@@ -404,8 +406,12 @@ async fn run_connection_driver(
             });
         }
 
-        receiver.poll_timers(now, now_ts_us, &mut out_ctrl, &mut ready_app_data);
-        sender.poll_timers(now, now_ts_us, &mut out_ctrl);
+        if let Some(rx) = receiver.as_mut() {
+            rx.poll_timers(now, now_ts_us, &mut out_ctrl, &mut ready_app_data);
+        }
+        if let Some(tx) = sender.as_mut() {
+            tx.poll_timers(now, now_ts_us, &mut out_ctrl);
+        }
 
         if flush_wire(
             &socket,
@@ -431,10 +437,10 @@ async fn run_connection_driver(
         // Compute dynamic wakeup deadline across TSBPD/ARQ, sender DropReq, KeepAlive, and 5s timeout.
         let mut next_deadline =
             (last_pkt_sent + KEEPALIVE_INTERVAL).min(last_peer_activity + PEER_IDLE_TIMEOUT);
-        if let Some(rx_wake) = receiver.next_wakeup(now) {
+        if let Some(rx_wake) = receiver.as_ref().and_then(|rx| rx.next_wakeup(now)) {
             next_deadline = next_deadline.min(rx_wake);
         }
-        if let Some(tx_wake) = sender.next_wakeup() {
+        if let Some(tx_wake) = sender.as_ref().and_then(|tx| tx.next_wakeup()) {
             next_deadline = next_deadline.min(tx_wake);
         }
 
@@ -454,6 +460,7 @@ async fn run_connection_driver(
                 let peer_closed = handle_inbound_packet(
                     pkt_time,
                     pkt_ts_us,
+                    start_time,
                     pkt,
                     &mut session,
                     passphrase.as_deref(),
@@ -474,6 +481,7 @@ async fn run_connection_driver(
                     closed_in_batch = handle_inbound_packet(
                         t2,
                         ts2,
+                        start_time,
                         p2,
                         &mut session,
                         passphrase.as_deref(),
@@ -498,14 +506,15 @@ async fn run_connection_driver(
                     break;
                 };
                 let send_now = Instant::now();
-                if sender.send_payload(send_now, ts_us, payload, &session, &mut out_data, &mut out_ctrl).is_err() {
+                let tx = sender.get_or_insert_with(|| LiveSender::new(&session));
+                if tx.send_payload(send_now, ts_us, payload, &session, &mut out_data, &mut out_ctrl).is_err() {
                     break;
                 }
                 while out_data.len() < 32 {
                     let Ok((ts2, p2)) = outbound_rx.try_recv() else {
                         break;
                     };
-                    if sender.send_payload(send_now, ts2, p2, &session, &mut out_data, &mut out_ctrl).is_err() {
+                    if tx.send_payload(send_now, ts2, p2, &session, &mut out_data, &mut out_ctrl).is_err() {
                         break;
                     }
                 }
@@ -523,7 +532,8 @@ async fn run_connection_driver(
     // Drain any queued outbound payloads submitted immediately prior to `close()`.
     let drain_now = Instant::now();
     while let Ok((ts_us, payload)) = outbound_rx.try_recv() {
-        if sender
+        let tx = sender.get_or_insert_with(|| LiveSender::new(&session));
+        if tx
             .send_payload(
                 drain_now,
                 ts_us,
@@ -547,10 +557,10 @@ async fn run_connection_driver(
     .await;
 
     // Brief ARQ linger so tail packets dropped right before `close()` can still answer NAKs.
-    if send_shutdown_on_exit && sender.in_flight() > 0 {
+    if send_shutdown_on_exit && sender.as_ref().is_some_and(|tx| tx.in_flight() > 0) {
         let linger_dur = Duration::from_millis(u64::from(session.send_latency_ms).clamp(30, 160));
         let linger_deadline = tokio::time::Instant::now() + linger_dur;
-        while sender.in_flight() > 0 {
+        while sender.as_ref().is_some_and(|tx| tx.in_flight() > 0) {
             let Ok(Some((pkt_time, pkt))) =
                 tokio::time::timeout_at(linger_deadline, inbound_rx.recv()).await
             else {
@@ -560,6 +570,7 @@ async fn run_connection_driver(
             let peer_closed = handle_inbound_packet(
                 pkt_time,
                 pkt_ts_us,
+                start_time,
                 pkt,
                 &mut session,
                 passphrase.as_deref(),
@@ -599,11 +610,12 @@ async fn run_connection_driver(
 fn handle_inbound_packet(
     now: Instant,
     now_ts_us: u32,
+    start_time: Instant,
     pkt: SrtPacket,
     session: &mut NegotiatedSession,
     passphrase: Option<&str>,
-    receiver: &mut LiveReceiver,
-    sender: &mut LiveSender,
+    receiver: &mut Option<LiveReceiver>,
+    sender: &mut Option<LiveSender>,
     out_ctrl: &mut Vec<ControlPacket>,
     out_data: &mut Vec<Bytes>,
     ready_app_data: &mut Vec<(u32, Bytes)>,
@@ -611,7 +623,8 @@ fn handle_inbound_packet(
     match pkt {
         SrtPacket::Data(mut data_pkt) => {
             if session.open_data_packet(&mut data_pkt).is_ok() {
-                receiver.on_data_packet(now, now_ts_us, data_pkt, out_ctrl, ready_app_data);
+                let rx = receiver.get_or_insert_with(|| LiveReceiver::new(start_time, session));
+                rx.on_data_packet(now, now_ts_us, data_pkt, out_ctrl, ready_app_data);
             }
             false
         }
@@ -620,17 +633,23 @@ fn handle_inbound_packet(
                 false
             }
             ControlType::Ack(ack_info) => {
-                if let Some(ack2) = sender.on_ack(now_ts_us, &ack_info) {
-                    out_ctrl.push(ack2);
+                if let Some(tx) = sender.as_mut() {
+                    if let Some(ack2) = tx.on_ack(now_ts_us, &ack_info) {
+                        out_ctrl.push(ack2);
+                    }
                 }
                 false
             }
             ControlType::Nak(ranges) => {
-                sender.on_nak(now_ts_us, &ranges, out_data, out_ctrl);
+                if let Some(tx) = sender.as_mut() {
+                    tx.on_nak(now_ts_us, &ranges, out_data, out_ctrl);
+                }
                 false
             }
             ControlType::AckAck(ack_no) => {
-                receiver.on_ack_ack(now, ack_no);
+                if let Some(rx) = receiver.as_mut() {
+                    rx.on_ack_ack(now, ack_no);
+                }
                 false
             }
             ControlType::DropReq {
@@ -638,7 +657,8 @@ fn handle_inbound_packet(
                 last_seq,
                 ..
             } => {
-                receiver.on_drop_req(first_seq, last_seq, ready_app_data);
+                let rx = receiver.get_or_insert_with(|| LiveReceiver::new(start_time, session));
+                rx.on_drop_req(first_seq, last_seq, ready_app_data);
                 false
             }
             ControlType::Srt(SrtControlPacket::KeyRefreshRequest(km_req)) => {
@@ -657,7 +677,9 @@ fn handle_inbound_packet(
             }
             ControlType::Srt(_) => false,
             ControlType::Shutdown | ControlType::PeerError(_) => {
-                receiver.drain_on_shutdown(ready_app_data);
+                if let Some(rx) = receiver.as_mut() {
+                    rx.drain_on_shutdown(ready_app_data);
+                }
                 true
             }
         },

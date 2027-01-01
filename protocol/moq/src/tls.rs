@@ -42,6 +42,19 @@ pub const DEFAULT_MAX_BIDI_STREAMS: u32 = 256;
 /// Default QUIC keep-alive interval (`5s`).
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
+/// Default QUIC idle timeout (`15s`) so abruptly dropped clients release send buffers promptly.
+pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default QUIC connection-level send window (`512 KiB`, down from `quinn`'s 8 MiB default)
+/// to bound in-flight memory when many subscribers go black-hole simultaneously.
+pub const DEFAULT_QUIC_SEND_WINDOW: u64 = 512 * 1024;
+
+/// Default QUIC connection-level receive window (`1 MiB`).
+pub const DEFAULT_QUIC_RECEIVE_WINDOW: u32 = 1024 * 1024;
+
+/// Default QUIC per-stream receive window (`256 KiB`).
+pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW: u32 = 256 * 1024;
+
 /// Default QUIC datagram receive buffer (`64 KiB`), ensuring RFC 9297 `max_datagram_frame_size`
 /// is advertised when HTTP/3 `SETTINGS` announces `H3_DATAGRAM = 1`.
 const DEFAULT_DATAGRAM_RECV_BUF: usize = 65_536;
@@ -106,6 +119,12 @@ pub fn default_quic_transport_config() -> quinn::TransportConfig {
     transport.max_concurrent_uni_streams(DEFAULT_MAX_UNI_STREAMS.into());
     transport.max_concurrent_bidi_streams(DEFAULT_MAX_BIDI_STREAMS.into());
     transport.keep_alive_interval(Some(DEFAULT_KEEP_ALIVE));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(DEFAULT_MAX_IDLE_TIMEOUT) {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport.send_window(DEFAULT_QUIC_SEND_WINDOW);
+    transport.receive_window(DEFAULT_QUIC_RECEIVE_WINDOW.into());
+    transport.stream_receive_window(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW.into());
     transport.datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_RECV_BUF));
     transport
 }
