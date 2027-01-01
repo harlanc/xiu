@@ -816,4 +816,13 @@ mod tests {
         assert!(escaped.contains("a&lt;b"));
         assert!(escaped.contains("\\u003c"));
     }
+
+    #[test]
+    fn escape_markup_and_javascript_control_characters() {
+        assert_eq!(super::escape_html("<&>'"), "&lt;&amp;&gt;&#39;");
+        assert_eq!(
+            super::escape_js_string("\\\n\r\t>&\u{2028}\u{2029}\u{0001}"),
+            r#""\\\n\r\t\u003e\u0026\u2028\u2029\u0001""#,
+        );
+    }
 }

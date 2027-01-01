@@ -1311,3 +1311,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stream_io;

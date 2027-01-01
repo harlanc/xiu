@@ -222,3 +222,58 @@ impl<'a, W: AsyncWrite + Unpin> NetStreamWriter<'a, W> {
         self.write_chunk(1).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
+    use crate::messages::{define::RtmpMessageData, parser::MessageParser};
+    use xflv::amf0::define::Amf0ValueType::*;
+
+    #[tokio::test]
+    async fn stream_control_commands_keep_transaction_and_argument_order() {
+        let mut wire = Vec::new();
+        let mut writer = NetStreamWriter::new(&mut wire);
+        writer.write_delete_stream(&1., &42.).await.unwrap();
+        writer.write_close_stream(&2., &42.).await.unwrap();
+        writer.write_release_stream(&3., "live").await.unwrap();
+        writer.write_fcpublish(&4., "live").await.unwrap();
+        writer.write_receive_audio(&5., &true).await.unwrap();
+        writer.write_receive_video(&6., &false).await.unwrap();
+        writer.write_seek(&7., &30.).await.unwrap();
+        writer.write_pause(&8., &false, &31.).await.unwrap();
+        writer.write_on_bw_done(&9., &512.).await.unwrap();
+        let mut parser = ChunkUnpacketizer::new();
+        parser.extend_data(&wire);
+        let UnpackResult::Chunks(chunks) = parser.read_chunks().unwrap() else {
+            panic!("missing commands")
+        };
+        let expected = [
+            ("deleteStream", vec![Number(42.)]),
+            ("closeStream", vec![Number(42.)]),
+            ("releaseStream", vec![UTF8String("live".into())]),
+            ("FCPublish", vec![UTF8String("live".into())]),
+            ("receiveAudio", vec![Boolean(true)]),
+            ("receiveVideo", vec![Boolean(false)]),
+            ("seek", vec![Number(30.)]),
+            ("pause", vec![Boolean(false), Number(31.)]),
+            ("onBWDone", vec![Number(512.)]),
+        ];
+        assert_eq!(chunks.len(), expected.len());
+        for (i, (chunk, (name, args))) in chunks.into_iter().zip(expected).enumerate() {
+            let Some(RtmpMessageData::Amf0Command {
+                command_name,
+                transaction_id,
+                command_object,
+                others,
+            }) = MessageParser::new(chunk).parse().unwrap()
+            else {
+                panic!("expected {name}")
+            };
+            assert_eq!(command_name, UTF8String(name.into()));
+            assert_eq!(transaction_id, Number((i + 1) as f64));
+            assert_eq!(command_object, Null);
+            assert_eq!(others, args);
+        }
+    }
+}

@@ -553,3 +553,67 @@ fn discover_base_host_ips(bind_addr: SocketAddr, public_ips: &[IpAddr]) -> Vec<I
     }
     ips
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_discovery_normalizes_mapped_ips_and_ignores_duplicates() {
+        let mapped = "::ffff:192.0.2.42".parse().unwrap();
+        let native = "192.0.2.42".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        let candidates =
+            discover_base_host_ips("[::]:5000".parse().unwrap(), &[native, mapped, v6]);
+        assert!(candidates.contains(&v6));
+        assert!(candidates.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(candidates.iter().filter(|&&ip| ip == native).count(), 1);
+        assert!(!candidates.contains(&mapped));
+    }
+
+    #[test]
+    fn check_budget_resets_only_at_the_window_boundary() {
+        let mut limiter = CheckRateLimiter::new();
+        let now = limiter.window_start;
+        for _ in 0..MAX_STUN_CHECKS_PER_SEC {
+            assert!(limiter.allow(now));
+        }
+        assert!(!limiter.allow(now + Duration::from_millis(999)));
+        assert!(limiter.allow(now + Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn rebinding_evicts_old_routes_without_removing_the_new_owner() {
+        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let ctx = crate::SharedWebRtcContext::new(socket, vec![]).unwrap();
+        let mux = ctx.mux();
+        let local: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+        let register = |name: &str| {
+            let handle = mux
+                .register_session(name.into(), "password".into(), smallvec::smallvec![local])
+                .unwrap()
+                .0;
+            let entry = mux.sessions_by_id.lock()[&handle.id].clone();
+            (handle, entry)
+        };
+        let (a, first) = register("first");
+        let (b, second) = register("second");
+        let peer = |i| SocketAddr::from(([127, 0, 0, 1], 6000 + i));
+        assert_eq!(
+            mux.resolve_matched_local_addr(peer(0), &[]),
+            mux.bind_addr()
+        );
+        assert_eq!(mux.learn_route(peer(0), &first), local);
+        mux.learn_route(peer(0), &second);
+        for i in 1..=MAX_LEARNED_ADDRS_PER_SESSION as u16 + 1 {
+            mux.learn_route(peer(i), &first);
+        }
+        assert_eq!(mux.active_route_count(), MAX_LEARNED_ADDRS_PER_SESSION + 1);
+        assert!(!mux.address_map.lock().contains_key(&peer(1)));
+        drop(a);
+        assert_eq!(mux.active_route_count(), 1);
+        drop(b);
+        assert_eq!(mux.active_route_count(), 0);
+        mux.close();
+    }
+}

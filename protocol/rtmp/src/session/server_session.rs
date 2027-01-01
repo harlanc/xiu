@@ -734,3 +734,79 @@ impl ServerSession {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn publisher_release_and_reconnect_on_shutdown_or_kick() {
+        for reason in ["shutdown", "kick", "timeout", "eof"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (tx, rx) = watch::channel(false);
+            let hub = Hub::new();
+            let key = StreamKey::new("live", "x").unwrap();
+            let mut session = ServerSession::with_shutdown(
+                listener.accept().await.unwrap().0,
+                hub.clone(),
+                1,
+                None,
+                None,
+                Some(rx),
+            );
+            session.client_caps.caps_ex = xflv::eflv::caps_ex_mask::RECONNECT;
+            session.publisher = Some(
+                RtmpPublisher::start(&hub, "live", "x", 64, None)
+                    .await
+                    .unwrap(),
+            );
+            let expected = match reason {
+                "shutdown" => {
+                    tx.send(true).unwrap();
+                    Some("Server is shutting down.")
+                }
+                "kick" => {
+                    assert!(hub.kick(&key));
+                    Some("Stream terminated by administrator.")
+                }
+                "eof" => {
+                    tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+                    None
+                }
+                _ => {
+                    drop(tx);
+                    None
+                }
+            };
+            let err = session
+                .read_into_buf(if reason == "timeout" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(2)
+                })
+                .await
+                .unwrap_err();
+            if reason == "timeout" {
+                assert!(matches!(err.value, SessionErrorValue::Timeout));
+            } else {
+                assert!(matches!(err.value, SessionErrorValue::Finish));
+            }
+            assert!(session.publisher.is_none());
+            assert!(hub.get(&key).is_none());
+            drop(session);
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            if let Some(message) = expected {
+                let reply = String::from_utf8_lossy(&wire);
+                assert!(reply.contains("NetConnection.Connect.ReconnectRequest"));
+                assert!(reply.contains(message));
+            } else {
+                assert!(wire.is_empty())
+            }
+        }
+    }
+}

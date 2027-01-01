@@ -1459,3 +1459,6 @@ async fn web_ui_http_routes_serve_fingerprint_player_publisher_and_reject_traver
 
     srv.stop().await;
 }
+
+#[path = "session_e2e/lifecycle.rs"]
+mod lifecycle;

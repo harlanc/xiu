@@ -658,3 +658,66 @@ impl Hub {
         }
     }
 }
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    #[tokio::test]
+    async fn publish_admission_denial_and_duplicate_race() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut hooks: WebhookConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(hooks.timeout_ms, 3000);
+        hooks.on_publish = Some(format!("http://{}/publish", listener.local_addr().unwrap()));
+        let mut hub = Hub::with_webhooks(hooks);
+        // Keep local admission requests independent of the host's proxy settings.
+        Arc::get_mut(&mut hub).unwrap().http_client =
+            Some(reqwest::Client::builder().no_proxy().build().unwrap());
+        let key = StreamKey::new("app", "camera").unwrap();
+        let check = || async {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                assert_ne!(conn.read_buf(&mut data).await.unwrap(), 0);
+            }
+            assert!(data.starts_with(b"POST /publish "));
+            conn
+        };
+        let server = async {
+            let mut rejected = check().await;
+            rejected
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Wait for both admissions before accepting either to exercise the insert race.
+            let a = check().await;
+            let b = check().await;
+            for mut conn in [a, b] {
+                conn.write_all(b"HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        };
+        let publish = || hub.publish(key.clone(), "rtmp", 8, None);
+        let clients = async {
+            let err = publish().await.err().unwrap();
+            assert!(err.to_string().contains("403"), "{err}");
+            assert!(hub.get(&key).is_none());
+            let (a, b) = tokio::join!(publish(), publish());
+            assert_ne!(a.is_ok(), b.is_ok());
+            assert_eq!(hub.list_streams().len(), 1);
+            let err = a.err().or_else(|| b.err()).unwrap();
+            assert!(err.to_string().contains("already published"));
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(server, clients)
+        })
+        .await
+        .unwrap();
+    }
+}
